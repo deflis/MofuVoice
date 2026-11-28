@@ -1,5 +1,6 @@
 //! In-repository DSP implementations, independent of audio devices.
 //! Shared primitives and PSOLA-family pitch processing live here.
+pub(crate) mod aw_sb_lppsola;
 pub(crate) mod biquad;
 pub(crate) mod complex;
 pub(crate) mod envelope;
