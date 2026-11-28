@@ -330,7 +330,7 @@ impl HighBandProcessor {
 
     /// Test/inspection helper: OLA tag and weight at an absolute output time.
     #[cfg(test)]
-    fn ola_state_at(&self, output_time_high: u64) -> (Option<u64>, f64) {
+    pub(super) fn ola_state_at(&self, output_time_high: u64) -> (Option<u64>, f64) {
         let index = slot(output_time_high);
         (self.ola_tag[index], self.ola_weights[index])
     }

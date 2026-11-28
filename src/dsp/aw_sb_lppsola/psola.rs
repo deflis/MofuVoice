@@ -1104,6 +1104,16 @@ impl ResidualPsolaEngine {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn realized_pulse_blend(&self) -> f64 {
+        self.last_pulse_blend
+    }
+
+    #[cfg(test)]
+    pub(super) fn bridge_count(&self) -> u8 {
+        self.consecutive_bridges
+    }
+
     /// Resets all ring buffers, mark queues, and adaptive state without heap allocation.
     pub(crate) fn reset(&mut self) {
         self.periodic_ring.fill(0.0);
