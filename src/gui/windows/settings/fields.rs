@@ -127,6 +127,7 @@ pub(super) fn pitch_algorithm_choices(prefs: &Preferences) -> Vec<Choice<PitchAl
                 PitchAlgorithm::TdPsola => prefs.text("TD-PSOLA＋フェーズボコーダー"),
                 PitchAlgorithm::TdPsolaResampled => prefs.text("TD-PSOLA＋リサンプリング"),
                 PitchAlgorithm::FdPsola => "FD-PSOLA".into(),
+                PitchAlgorithm::AwSbLppsola => "AW-SB-LPPSOLA".into(),
             };
             Choice {
                 value,

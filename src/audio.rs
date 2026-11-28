@@ -131,7 +131,7 @@ impl DspChain {
             reverb: settings.reverb.build_with_sample_rate(rate)?,
             eq: settings.eq.build_with_sample_rate(rate)?,
             rumble: crate::rumble::RumbleFilter::with_sample_rate(settings.rumble_filter, rate),
-            pitch: settings.pitch.build()?,
+            pitch: settings.pitch.build_with_sample_rate(rate)?,
             gate: settings.gate.build_with_sample_rate(rate)?,
             level: settings.level.build_with_sample_rate(rate)?,
             deesser: crate::deesser::DeEsser::with_sample_rate(

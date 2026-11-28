@@ -29,16 +29,18 @@ pub enum PitchAlgorithm {
     TdPsolaResampled,
     /// Pitch-synchronous frame transform with complex-spectrum compression/expansion.
     FdPsola,
+    AwSbLppsola,
 }
 
 impl PitchAlgorithm {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::PhaseLocked,
         Self::Pvsola,
         Self::PvsolaSync,
         Self::TdPsola,
         Self::TdPsolaResampled,
         Self::FdPsola,
+        Self::AwSbLppsola,
     ];
     pub const SPECTRAL: [Self; 2] = [Self::PhaseLocked, Self::PvsolaSync];
 
@@ -49,6 +51,7 @@ impl PitchAlgorithm {
     pub fn latency(self) -> usize {
         match self {
             Self::Pvsola => crate::dsp::psola::PVSOLA_LATENCY,
+            Self::AwSbLppsola => crate::dsp::aw_sb_lppsola::AW_SB_LPPSOLA_LATENCY,
             Self::TdPsola | Self::TdPsolaResampled | Self::FdPsola => {
                 crate::dsp::psola::latency(SpectralWindows::default())
             }
@@ -71,6 +74,7 @@ impl PitchAlgorithm {
             Self::TdPsola => "td-psola",
             Self::TdPsolaResampled => "td-psola-resampled",
             Self::FdPsola => "fd-psola",
+            Self::AwSbLppsola => "aw-sb-lppsola",
         }
     }
 
@@ -82,8 +86,9 @@ impl PitchAlgorithm {
             "td-psola" => Ok(Self::TdPsola),
             "td-psola-resampled" => Ok(Self::TdPsolaResampled),
             "fd-psola" => Ok(Self::FdPsola),
+            "aw-sb-lppsola" => Ok(Self::AwSbLppsola),
             _ => {
-                Err("pitch algorithm must be phase-locked, pvsola, pvsola-sync, td-psola, td-psola-resampled or fd-psola")
+                Err("pitch algorithm must be phase-locked, pvsola, pvsola-sync, td-psola, td-psola-resampled, fd-psola or aw-sb-lppsola")
             }
         }
     }
@@ -229,13 +234,18 @@ impl PitchSettings {
     }
 
     pub fn build(self) -> Result<PitchShifter, Box<dyn Error>> {
-        let mut shifter = PitchShifter::new(
+        self.build_with_sample_rate(crate::RATE)
+    }
+
+    pub fn build_with_sample_rate(self, sample_rate: u32) -> Result<PitchShifter, Box<dyn Error>> {
+        let mut shifter = PitchShifter::new_with_sample_rate(
             self.semitones,
             self.preserve_formants,
             self.formant_shift,
             self.algorithm,
             self.windows,
             self.psola_windows,
+            sample_rate,
         )?;
         shifter.math_precision = self.math_precision;
         if let Some(pvsola) = &mut shifter.pvsola {
@@ -728,6 +738,8 @@ pub struct PitchShifter {
     custom_fft: Option<crate::dsp::fft::Fft>,
     psola: Option<crate::dsp::psola::PsolaStream>,
     pvsola: Option<crate::dsp::psola::PvsOla>,
+    aw_sb_lppsola: Option<Box<crate::dsp::aw_sb_lppsola::AwSbLppsola>>,
+    aw_sb_lppsola_idle: bool,
     algorithm: PitchAlgorithm,
     synchronizer: sync::Synchronizer,
     fft: Fft,
@@ -792,6 +804,29 @@ impl PitchShifter {
         windows: SpectralWindows,
         psola_windows: SpectralWindows,
     ) -> Result<Self, Box<dyn Error>> {
+        Self::new_with_sample_rate(
+            semitones,
+            preserve_formants,
+            formant_shift,
+            algorithm,
+            windows,
+            psola_windows,
+            crate::RATE,
+        )
+    }
+
+    pub fn new_with_sample_rate(
+        semitones: f64,
+        preserve_formants: bool,
+        formant_shift: f64,
+        algorithm: PitchAlgorithm,
+        windows: SpectralWindows,
+        psola_windows: SpectralWindows,
+        sample_rate: u32,
+    ) -> Result<Self, Box<dyn Error>> {
+        use crate::dsp::aw_sb_lppsola::{AwSbLppsola, AwSbLppsolaConfig};
+
+        crate::validate_sample_rate(sample_rate)?;
         windows.validate()?;
         psola_windows.validate()?;
         let window = windows.analysis;
@@ -844,6 +879,18 @@ impl PitchShifter {
             },
             pvsola: (algorithm == PitchAlgorithm::Pvsola)
                 .then(|| crate::dsp::psola::PvsOla::new(ratio, preserve_formants, formant_ratio)),
+            aw_sb_lppsola: if algorithm == PitchAlgorithm::AwSbLppsola {
+                Some(Box::new(AwSbLppsola::new(
+                    sample_rate,
+                    AwSbLppsolaConfig {
+                        enable_unity_bypass: false,
+                        ..AwSbLppsolaConfig::default()
+                    },
+                )?))
+            } else {
+                None
+            },
+            aw_sb_lppsola_idle: true,
             algorithm,
             synchronizer: sync::Synchronizer::new(window),
             fft: Fft::new(),
@@ -1391,31 +1438,46 @@ impl PitchShifter {
         for (&sample, out) in input.iter().zip(output) {
             let dry = if sample.is_finite() { sample } else { 0.0 };
             let mut wet_ready = true;
-            let pvsola_wet = self.pvsola.as_mut().map(|pvsola| {
-                wet_ready = pvsola.ready();
-                if self.ratio == 1.0 && self.formant_ratio == 1.0 {
-                    pvsola.reset();
+            let wet = if let Some(aw) = &mut self.aw_sb_lppsola {
+                if self.wet == 0.0 && self.target_wet == 0.0 {
+                    if !self.aw_sb_lppsola_idle {
+                        aw.reset();
+                        self.aw_sb_lppsola_idle = true;
+                    }
                     dry
                 } else {
-                    pvsola.push(dry, self.ratio, self.preserve_formants, self.formant_ratio)
+                    self.aw_sb_lppsola_idle = false;
+                    aw.push(dry, self.ratio, self.preserve_formants, self.formant_ratio)
                 }
-            });
-            let source = if let Some(psola) = &mut self.psola {
-                psola.push_with_formants(dry, self.ratio, self.preserve_formants)
             } else {
-                dry
+                let pvsola_wet = self.pvsola.as_mut().map(|pvsola| {
+                    wet_ready = pvsola.ready();
+                    if self.ratio == 1.0 && self.formant_ratio == 1.0 {
+                        pvsola.reset();
+                        dry
+                    } else {
+                        pvsola.push(dry, self.ratio, self.preserve_formants, self.formant_ratio)
+                    }
+                });
+                let source = if let Some(psola) = &mut self.psola {
+                    psola.push_with_formants(dry, self.ratio, self.preserve_formants)
+                } else {
+                    dry
+                };
+                self.input[self.clock & input_mask] = source;
+                let wet = if let Some(pvsola_wet) = pvsola_wet {
+                    pvsola_wet
+                } else if self.psola.is_some()
+                    && (self.algorithm == PitchAlgorithm::TdPsolaResampled
+                        || self.formant_shift == 0.0)
+                {
+                    source
+                } else {
+                    self.output[self.clock]
+                };
+                self.output[self.clock] = 0.0;
+                wet
             };
-            self.input[self.clock & input_mask] = source;
-            let wet = if let Some(pvsola_wet) = pvsola_wet {
-                pvsola_wet
-            } else if self.psola.is_some()
-                && (self.algorithm == PitchAlgorithm::TdPsolaResampled || self.formant_shift == 0.0)
-            {
-                source
-            } else {
-                self.output[self.clock]
-            };
-            self.output[self.clock] = 0.0;
             if self.remaining != 0 {
                 self.ratio += self.ratio_step;
                 self.remaining -= 1;
@@ -1435,6 +1497,9 @@ impl PitchShifter {
             } else {
                 (dry * (1.0 - self.wet) + wet * self.wet).clamp(-1.0, 1.0)
             };
+            if self.aw_sb_lppsola.is_some() {
+                continue;
+            }
             self.clock = (self.clock + 1) & output_mask;
             self.until_frame -= 1;
             if self.until_frame == 0 {

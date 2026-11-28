@@ -28,7 +28,10 @@ fn windows_validate_and_report_only_the_selected_algorithms_delay() {
             };
             let expected = if PitchAlgorithm::SPECTRAL.contains(&algorithm) {
                 windows.synthesis
-            } else if algorithm == PitchAlgorithm::Pvsola {
+            } else if matches!(
+                algorithm,
+                PitchAlgorithm::Pvsola | PitchAlgorithm::AwSbLppsola
+            ) {
                 algorithm.latency()
             } else {
                 let left = (1600.0 * 2.0
