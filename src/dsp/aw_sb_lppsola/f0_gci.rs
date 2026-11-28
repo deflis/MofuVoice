@@ -147,12 +147,49 @@ fn parabolic_extremum(y0: f64, y1: f64, y2: f64, expect_minimum: bool) -> (f64, 
 
 /// 4-point Catmull-Rom cubic interpolation between `y0` (`f = 0`) and `y1` (`f = 1`).
 #[inline]
+#[cfg(test)]
 fn catmull_rom(ym1: f64, y0: f64, y1: f64, y2: f64, f: f64) -> f64 {
+    let [c0, c1, c2, c3] = catmull_rom_coefficients(ym1, y0, y1, y2);
+    c0 + f * (c1 + f * (c2 + f * c3))
+}
+
+#[test]
+fn cached_fractional_stencils_preserve_difference_bits() {
+    let work: Vec<_> = (0..128)
+        .map(|i| (f64::from(i) * 1.731).sin() * 0.12)
+        .collect();
+    let mut cubic = [[0.0; 4]; 125];
+    F0Estimator::prepare_cubic(&work, &mut cubic);
+    let base = 64;
+    let span = 64;
+    for lag in [2.0_f64, 2.125, 7.0, 8.73, 55.001, 62.0] {
+        let mut error = 0.0;
+        let mut ref_energy = 0.0;
+        let mut lag_energy = 0.0;
+        let whole = lag.floor() as usize;
+        let fraction = lag - whole as f64;
+        for j in 0..span {
+            let r = work[base + j];
+            let p = base + j - whole;
+            let l = catmull_rom(work[p + 1], work[p], work[p - 1], work[p - 2], fraction);
+            let delta = r - l;
+            error += delta * delta;
+            ref_energy += r * r;
+            lag_energy += l * l;
+        }
+        let expected = (error / (ref_energy + lag_energy)).min(2.0);
+        let actual = F0Estimator::eval_frac_diff(&work, &cubic, base, span, lag);
+        assert_eq!(actual.to_bits(), expected.to_bits());
+    }
+}
+
+#[inline]
+fn catmull_rom_coefficients(ym1: f64, y0: f64, y1: f64, y2: f64) -> [f64; 4] {
     let c0 = y0;
     let c1 = 0.5 * (y1 - ym1);
     let c2 = ym1 - 2.5 * y0 + 2.0 * y1 - 0.5 * y2;
     let c3 = -0.5 * ym1 + 1.5 * y0 - 1.5 * y1 + 0.5 * y2;
-    c0 + f * (c1 + f * (c2 + f * c3))
+    [c0, c1, c2, c3]
 }
 
 #[inline]
@@ -203,6 +240,8 @@ pub(crate) struct F0Estimator {
 
     work_audio: Vec<f64>,
     work_res: Vec<f64>,
+    cubic_audio: Vec<[f64; 4]>,
+    cubic_res: Vec<[f64; 4]>,
     cmndf_audio: Vec<f64>,
     cmndf_res: Vec<f64>,
     cmndf_combined: Vec<f64>,
@@ -260,6 +299,8 @@ impl F0Estimator {
             hop_counter: 0,
             work_audio: vec![0.0; buf_len],
             work_res: vec![0.0; buf_len],
+            cubic_audio: vec![[0.0; 4]; buf_len - 3],
+            cubic_res: vec![[0.0; 4]; buf_len - 3],
             cmndf_audio: vec![1.0; max_lag_eval + 1],
             cmndf_res: vec![1.0; max_lag_eval + 1],
             cmndf_combined: vec![1.0; max_lag_eval + 1],
@@ -459,9 +500,21 @@ impl F0Estimator {
         (y1 + b * delta + a * delta * delta).clamp(0.0, 2.0)
     }
 
+    fn prepare_cubic(work: &[f64], output: &mut [[f64; 4]]) {
+        for (taps, coefficients) in work.windows(4).zip(output) {
+            *coefficients = catmull_rom_coefficients(taps[3], taps[2], taps[1], taps[0]);
+        }
+    }
+
     /// Computes energy-normalized fractional-lag squared difference using 4-point Catmull-Rom
     /// interpolation so half-integer fundamentals are evaluated without integer-grid bias.
-    fn eval_frac_diff(work: &[f64], ref_base: usize, window_len: usize, lag: f64) -> f64 {
+    fn eval_frac_diff(
+        work: &[f64],
+        cubic: &[[f64; 4]],
+        ref_base: usize,
+        window_len: usize,
+        lag: f64,
+    ) -> f64 {
         let max_safe = (ref_base - 2) as f64;
         let clamped_lag = lag.clamp(2.0, max_safe);
         let m = clamped_lag.floor() as usize;
@@ -470,10 +523,12 @@ impl F0Estimator {
         let mut diff_sum = 0.0;
         let mut e_ref = 0.0;
         let mut e_lag = 0.0;
-        for j in 0..window_len {
-            let r = work[ref_base + j];
-            let p = ref_base + j - m;
-            let l = catmull_rom(work[p + 1], work[p], work[p - 1], work[p - 2], f);
+        let reference = &work[ref_base..ref_base + window_len];
+        let start = ref_base - m - 2;
+        let delayed = &cubic[start..start + window_len];
+        // Slice the four taps once. The original accumulation order is retained.
+        for (&r, &[c0, c1, c2, c3]) in reference.iter().zip(delayed) {
+            let l = c0 + f * (c1 + f * (c2 + f * c3));
             let d = r - l;
             diff_sum += d * d;
             e_ref += r * r;
@@ -534,12 +589,24 @@ impl F0Estimator {
         w_res: f64,
     ) -> f64 {
         let d_a = if audio_active {
-            Self::eval_frac_diff(&self.work_audio, self.ref_base, self.window_len, lag)
+            Self::eval_frac_diff(
+                &self.work_audio,
+                &self.cubic_audio,
+                self.ref_base,
+                self.window_len,
+                lag,
+            )
         } else {
             1.0
         };
         let d_r = if res_active {
-            Self::eval_frac_diff(&self.work_res, self.ref_base, self.window_len, lag)
+            Self::eval_frac_diff(
+                &self.work_res,
+                &self.cubic_res,
+                self.ref_base,
+                self.window_len,
+                lag,
+            )
         } else {
             1.0
         };
@@ -560,12 +627,12 @@ impl F0Estimator {
     ) -> f64 {
         let recent_base = self.buf_len - span;
         let d_a = if audio_active {
-            Self::eval_frac_diff(&self.work_audio, recent_base, span, lag)
+            Self::eval_frac_diff(&self.work_audio, &self.cubic_audio, recent_base, span, lag)
         } else {
             1.0
         };
         let d_r = if res_active {
-            Self::eval_frac_diff(&self.work_res, recent_base, span, lag)
+            Self::eval_frac_diff(&self.work_res, &self.cubic_res, recent_base, span, lag)
         } else {
             1.0
         };
@@ -733,6 +800,12 @@ impl F0Estimator {
 
         let audio_active = rms_audio > MIN_RMS;
         let res_active = rms_res > MIN_RMS;
+
+        // Many candidates reuse the same interpolation stencils within this hop.
+        // Prepare the same Horner coefficients once, including inactive channels used
+        // by the candidate diagnostics.
+        Self::prepare_cubic(&self.work_audio, &mut self.cubic_audio);
+        Self::prepare_cubic(&self.work_res, &mut self.cubic_res);
 
         let min_audio = if audio_active {
             Self::compute_cmndf(
@@ -1065,10 +1138,20 @@ impl F0Estimator {
         // channel's random slope never biases final parabolic sub-sample refinement.
         let (rw_audio, rw_res) = match (audio_active, res_active) {
             (true, true) => {
-                let d_a =
-                    Self::eval_frac_diff(&self.work_audio, self.ref_base, self.window_len, lag_f0);
-                let d_r =
-                    Self::eval_frac_diff(&self.work_res, self.ref_base, self.window_len, lag_f0);
+                let d_a = Self::eval_frac_diff(
+                    &self.work_audio,
+                    &self.cubic_audio,
+                    self.ref_base,
+                    self.window_len,
+                    lag_f0,
+                );
+                let d_r = Self::eval_frac_diff(
+                    &self.work_res,
+                    &self.cubic_res,
+                    self.ref_base,
+                    self.window_len,
+                    lag_f0,
+                );
                 if d_a < 0.15 && (d_r > 0.35 || d_r > 4.0 * d_a + 0.15) {
                     (1.0, 0.0)
                 } else if d_r < 0.15 && (d_a > 0.35 || d_a > 4.0 * d_r + 0.15) {

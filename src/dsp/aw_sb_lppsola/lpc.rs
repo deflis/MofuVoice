@@ -65,6 +65,28 @@ const DEFAULT_WINDOW_FOCUS: f64 = 0.25;
 
 /// Frequency bins for cancellation-free spectral-envelope warping / conditioning.
 const WARP_SPEC_BINS: usize = 512;
+const WARP_COSINES: [f64; WARP_SPEC_BINS] = warp_cosines();
+
+const fn warp_cosines() -> [f64; WARP_SPEC_BINS] {
+    let mut output = [0.0; WARP_SPEC_BINS];
+    let mut i = 0;
+    while i < WARP_SPEC_BINS / 2 {
+        // Reflect across pi/2 so the cosine series is evaluated on [0, pi/2].
+        let x = (i as f64 + 0.5) * (PI / WARP_SPEC_BINS as f64);
+        let mut sum = 1.0;
+        let mut term = 1.0;
+        let mut k = 1;
+        while k <= 12 {
+            term *= -x * x / ((2 * k - 1) * 2 * k) as f64;
+            sum += term;
+            k += 1;
+        }
+        output[i] = sum;
+        output[WARP_SPEC_BINS - 1 - i] = -sum;
+        i += 1;
+    }
+    output
+}
 
 /// 60 dB spectral dynamic-range cap (`-6 * ln(10)`) preventing extreme resonance blowups.
 const MAX_WARP_LOG_DYNAMIC_RANGE: f64 = 6.0 * LN_10;
@@ -841,7 +863,56 @@ fn isolate_chebyshev_roots_rolle(f: &[f64; HALF_ORDER + 1], out: &mut [f64; HALF
 }
 
 fn find_single_polynomial_roots(f: &[f64; HALF_ORDER + 1], out: &mut [f64; HALF_ORDER]) -> bool {
+    if grid_chebyshev_roots(f, out) {
+        return true;
+    }
     isolate_chebyshev_roots_rolle(f, out)
+}
+
+/// Find distinct sign-changing brackets in cosine space. A degree-14 polynomial
+/// with 14 disjoint brackets has exactly one root in each. Closely clustered or
+/// grid-aligned roots use the derivative ladder if any bracket is missing.
+fn grid_chebyshev_roots(f: &[f64; HALF_ORDER + 1], out: &mut [f64; HALF_ORDER]) -> bool {
+    let mut hi = 1.0;
+    let mut v_hi = eval_chebyshev(f, hi);
+    let mut count = 0;
+    let scale = f.iter().map(|v| v.abs()).sum::<f64>().max(1.0);
+    for lo in WARP_COSINES.iter().copied().step_by(4).chain([-1.0]) {
+        let v_lo = eval_chebyshev(f, lo);
+        if opposite_nonzero_signs(v_lo, v_hi) {
+            let Some(slot) = out.get_mut(count) else {
+                return false;
+            };
+            let (mut a, mut b, mut va) = (lo, hi, v_lo);
+            for _ in 0..42 {
+                let mid = (a + b) * 0.5;
+                let value = eval_chebyshev(f, mid);
+                if value == 0.0 {
+                    a = mid;
+                    b = mid;
+                    break;
+                }
+                if (value > 0.0) == (va > 0.0) {
+                    a = mid;
+                    va = value;
+                } else {
+                    b = mid;
+                }
+            }
+            let root = ((a + b) * 0.5).acos();
+            let residual = eval_chebyshev(f, root.cos()).abs();
+            if !(0.0..PI).contains(&root) || !residual.is_finite() || residual >= 1e-9 * scale {
+                return false;
+            }
+            *slot = root;
+            count += 1;
+        } else if v_lo == 0.0 || !v_lo.is_finite() {
+            return false;
+        }
+        hi = lo;
+        v_hi = v_lo;
+    }
+    count == HALF_ORDER
 }
 
 /// Converts strictly minimum-phase LPC coefficients to raw interleaved LSP frequencies
@@ -873,6 +944,25 @@ pub(crate) fn lpc_to_raw_lsp(lpc: &LpcCoeffs) -> Result<LspFreqs, &'static str> 
         return Err("failed to isolate all P/Q LSP roots");
     }
 
+    let result = validate_lsp_roots(&f1, &f2, &p_roots, &q_roots);
+    if result.is_ok() {
+        return result;
+    }
+    // Near an ambiguous P/Q interleave, prefer the original angular bisection.
+    if !isolate_chebyshev_roots_rolle(&f1, &mut p_roots)
+        || !isolate_chebyshev_roots_rolle(&f2, &mut q_roots)
+    {
+        return Err("failed to isolate all P/Q LSP roots");
+    }
+    validate_lsp_roots(&f1, &f2, &p_roots, &q_roots)
+}
+
+fn validate_lsp_roots(
+    f1: &[f64; HALF_ORDER + 1],
+    f2: &[f64; HALF_ORDER + 1],
+    p_roots: &[f64; HALF_ORDER],
+    q_roots: &[f64; HALF_ORDER],
+) -> Result<LspFreqs, &'static str> {
     // Validate Chebyshev residual accuracy and strict raw P/Q interleaving BEFORE
     // any spacing projection; never hide mis-ordered roots behind sorting.
     let scale_p = f1.iter().map(|v| v.abs()).sum::<f64>().max(1.0);
@@ -881,8 +971,8 @@ pub(crate) fn lpc_to_raw_lsp(lpc: &LpcCoeffs) -> Result<LspFreqs, &'static str> 
     for k in 0..HALF_ORDER {
         let p_w = p_roots[k];
         let q_w = q_roots[k];
-        let p_res = eval_chebyshev(&f1, p_w.cos()).abs();
-        let q_res = eval_chebyshev(&f2, q_w.cos()).abs();
+        let p_res = eval_chebyshev(f1, p_w.cos()).abs();
+        let q_res = eval_chebyshev(f2, q_w.cos()).abs();
         if !p_res.is_finite()
             || !q_res.is_finite()
             || p_res > 1e-9 * scale_p
@@ -975,14 +1065,26 @@ fn impulse_response_bounded(a: &[f64; LPC_ORDER], max_peak: f64, max_tail_ratio:
     peak > 0.0 && tail_peak < max_tail_ratio * peak
 }
 
-/// Evaluates `ln(|A(e^{jw})|^2)` directly from LSP cosines without polynomial expansion,
-/// eliminating degree-28 cancellation and overflow/underflow even on tightly clustered LSPs.
+/// Evaluates `ln(|A(e^{jw})|^2)` directly from LSP cosines without polynomial expansion.
 #[inline]
 fn eval_log_lsp_mag_sq(cos_p: &[f64; HALF_ORDER], cos_q: &[f64; HALF_ORDER], omega: f64) -> f64 {
     let cos_w = omega.cos();
     let half = 0.5 * omega;
-    let mut log_p = half.cos().abs().ln();
-    let mut log_q = half.sin().abs().ln();
+    let (sin_half, cos_half) = half.sin_cos();
+    let mut p = cos_half;
+    let mut q = sin_half;
+    for pair in 0..HALF_ORDER {
+        p *= 2.0 * (cos_w - cos_p[pair]);
+        q *= 2.0 * (cos_w - cos_q[pair]);
+    }
+    // Each factor is bounded by four and each product has only 14 factors.
+    // Use log-domain accumulation if both terms approach underflow.
+    let magnitude_sq = p * p + q * q;
+    if magnitude_sq.is_normal() {
+        return magnitude_sq.ln();
+    }
+    let mut log_p = cos_half.abs().ln();
+    let mut log_q = sin_half.abs().ln();
     for pair in 0..HALF_ORDER {
         log_p += (2.0 * (cos_w - cos_p[pair])).abs().ln();
         log_q += (2.0 * (cos_w - cos_q[pair])).abs().ln();
@@ -1012,16 +1114,13 @@ fn solve_conditioned_lpc_from_log_spectrum(
     }
 
     let mut autocorr = [0.0; LPC_ORDER + 1];
-    let step = PI / WARP_SPEC_BINS as f64;
-    for (m, &ls) in log_power.iter().enumerate() {
+    for (&ls, &cos_w) in log_power.iter().zip(&WARP_COSINES) {
         let clamped_rel = if ls.is_finite() {
             (ls - max_log_s).max(-MAX_WARP_LOG_DYNAMIC_RANGE)
         } else {
             -MAX_WARP_LOG_DYNAMIC_RANGE
         };
         let power = clamped_rel.exp();
-        let w = (m as f64 + 0.5) * step;
-        let cos_w = w.cos();
         let two_cos_w = 2.0 * cos_w;
 
         let mut c_prev2 = 1.0;
