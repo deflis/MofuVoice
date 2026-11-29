@@ -117,6 +117,8 @@ impl SettingsView {
                 }
                 if algorithm == PitchAlgorithm::Pvsola {
                     body = body.child(model.text("PVSOLAのウィンドウ長は固定です。"));
+                } else if algorithm == PitchAlgorithm::AwSbLppsola {
+                    body = body.child(model.text("AW-SB-LPPSOLAのウィンドウ長は固定です。"));
                 }
             }
             Section::Deesser => {

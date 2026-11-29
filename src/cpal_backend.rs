@@ -516,6 +516,7 @@ struct Metrics {
     queue_depth: AtomicUsize,
     queue_peak: AtomicUsize,
     prime_frames: AtomicUsize,
+    first_input_ns: AtomicU64,
     last_input_ns: AtomicU64,
     last_output_ns: AtomicU64,
     origin: Instant,
@@ -544,13 +545,20 @@ impl Metrics {
             queue_depth: AtomicUsize::new(0),
             queue_peak: AtomicUsize::new(0),
             prime_frames: AtomicUsize::new(prime_frames),
+            first_input_ns: AtomicU64::new(0),
             last_input_ns: AtomicU64::new(0),
             last_output_ns: AtomicU64::new(0),
             origin: Instant::now(),
         }
     }
     fn now_ns(&self) -> u64 {
-        self.origin.elapsed().as_nanos().min(u64::MAX as u128) as u64
+        self.timestamp_ns(Instant::now())
+    }
+    fn timestamp_ns(&self, instant: Instant) -> u64 {
+        instant
+            .duration_since(self.origin)
+            .as_nanos()
+            .min(u64::MAX as u128) as u64
     }
     fn processing(&self) -> bool {
         self.active.load(Ordering::Acquire) && self.faults.load(Ordering::Relaxed) == 0
@@ -599,6 +607,15 @@ struct Capture<I: Sample, O> {
 }
 impl<I: Sample, O: Sample> Capture<I, O> {
     fn process(&mut self, data: &[I]) {
+        self.process_before_publish(data, Instant::now(), || {});
+    }
+
+    fn process_before_publish(
+        &mut self,
+        data: &[I],
+        started: Instant,
+        mut before_publish: impl FnMut(),
+    ) {
         if !self.metrics.processing() || data.is_empty() {
             return;
         }
@@ -623,6 +640,13 @@ impl<I: Sample, O: Sample> Capture<I, O> {
         self.metrics
             .max_input_frames
             .fetch_max(frames, Ordering::Relaxed);
+        if self.metrics.input_blocks.load(Ordering::Relaxed) == 0 {
+            // Reserve zero for playback callbacks that precede the first capture.
+            self.metrics.first_input_ns.store(
+                self.metrics.timestamp_ns(started).saturating_add(1),
+                Ordering::Release,
+            );
+        }
         // Never drop or overwrite queued speech. An xrun terminates this session.
         if frames > self.queue.free() {
             self.metrics.overruns.fetch_add(1, Ordering::Relaxed);
@@ -648,15 +672,16 @@ impl<I: Sample, O: Sample> Capture<I, O> {
                     .fetch_or(INVALID_BUFFER, Ordering::Relaxed);
                 return;
             };
+            before_publish();
+            if !self.queue.push_block(&self.processed[..count]) {
+                self.metrics.faults.fetch_or(OVERRUN, Ordering::Relaxed);
+                return;
+            }
             self.metrics.nonzero.fetch_add(nonzero, Ordering::Relaxed);
             if let Some(preview) = &mut self.preview {
                 for sample in &self.processed[..count] {
                     preview.push(sample.normalized());
                 }
-            }
-            if !self.queue.push_block(&self.processed[..count]) {
-                self.metrics.faults.fetch_or(OVERRUN, Ordering::Relaxed);
-                return;
             }
         }
         self.metrics.input_blocks.fetch_add(1, Ordering::Relaxed);
@@ -773,13 +798,47 @@ struct Playback<T> {
     queue: Consumer<T>,
     metrics: Arc<Metrics>,
     primed: bool,
+    prime_output_periods: u8,
+    first_capture_pending: bool,
+    observe_input_period: bool,
+    late_frames: Option<usize>,
 }
+
+const MONITORING_PERIOD_FRAMES: u32 = 20;
+
+fn preserve_monitoring_timeline(input: &StreamConfig, output: &StreamConfig) -> bool {
+    input.sample_rate == 48_000
+        && output.sample_rate == 48_000
+        && matches!(
+            input.buffer_size,
+            cpal::BufferSize::Fixed(MONITORING_PERIOD_FRAMES)
+        )
+        && matches!(
+            output.buffer_size,
+            cpal::BufferSize::Fixed(MONITORING_PERIOD_FRAMES)
+        )
+}
+
 impl<T: Sample> Playback<T> {
     fn process(&mut self, data: &mut [T]) {
-        self.process_with_meter(data, crate::spectrum::push_output_samples);
+        self.process_at(data, Instant::now());
     }
 
+    fn process_at(&mut self, data: &mut [T], started: Instant) {
+        self.process_with_meter_at(data, started, crate::spectrum::push_output_samples);
+    }
+
+    #[cfg(test)]
     fn process_with_meter(&mut self, data: &mut [T], mut meter: impl FnMut(&[T])) {
+        self.process_with_meter_at(data, Instant::now(), &mut meter);
+    }
+
+    fn process_with_meter_at(
+        &mut self,
+        data: &mut [T],
+        started: Instant,
+        mut meter: impl FnMut(&[T]),
+    ) {
         let start = Instant::now();
         data.fill(T::default());
         if !self.metrics.processing() || data.is_empty() {
@@ -799,14 +858,23 @@ impl<T: Sample> Playback<T> {
         self.metrics
             .last_output_ns
             .store(self.metrics.now_ns(), Ordering::Relaxed);
-        let queued = self.queue.len();
+        let mut queued = self.queue.len();
         self.metrics.queue_peak.fetch_max(queued, Ordering::Relaxed);
         if !self.primed {
+            // Keep a period of queued speech after the first read so the next
+            // output can run before its matching capture publishes.
+            let input_frames = self.metrics.max_input_frames.load(Ordering::Relaxed);
+            let observed = if self.observe_input_period {
+                frames.max(input_frames)
+            } else {
+                frames
+            }
+            .saturating_mul(2);
             let target = self
                 .metrics
                 .prime_frames
-                .fetch_max(frames.saturating_mul(2), Ordering::Relaxed)
-                .max(frames.saturating_mul(2));
+                .fetch_max(observed, Ordering::Relaxed)
+                .max(observed);
             self.metrics.queue_depth.store(queued, Ordering::Relaxed);
             if target > self.queue.capacity() {
                 self.metrics
@@ -814,20 +882,90 @@ impl<T: Sample> Playback<T> {
                     .fetch_or(INVALID_BUFFER, Ordering::Relaxed);
                 return;
             }
-            if queued < target {
+            let mut wait_periods = 2;
+            if let Some(late) = self
+                .late_frames
+                .as_mut()
+                .filter(|_| frames == MONITORING_PERIOD_FRAMES as usize && target == 2 * frames)
+            {
+                // Output before capture starts does not advance the input timeline.
+                let Some(input_start_ns) = self
+                    .metrics
+                    .first_input_ns
+                    .load(Ordering::Acquire)
+                    .checked_sub(1)
+                else {
+                    return;
+                };
+                let Some(elapsed_ns) = self
+                    .metrics
+                    .timestamp_ns(started)
+                    .checked_sub(input_start_ns)
+                else {
+                    return;
+                };
+                let elapsed_ns = u128::from(elapsed_ns);
+                let rate = self.metrics.sample_rate as u128;
+                let period = frames as u128 * 1_000_000_000;
+                // The 440-frame DSP delay leaves two 20-frame periods for startup.
+                let prime_deadline_ns = (2 * period).div_ceil(rate);
+                let expired_periods =
+                    (elapsed_ns.saturating_sub(prime_deadline_ns) * rate).div_ceil(period);
+                let expired_frames =
+                    usize::try_from(expired_periods * frames as u128).unwrap_or(usize::MAX);
+                if self.prime_output_periods == 0 {
+                    self.first_capture_pending = queued == 0;
+                }
+                self.prime_output_periods += 1;
+                // A first capture already in flight shares this output period.
+                // Leave one period of headroom for the offset between their starts.
+                if self.first_capture_pending {
+                    wait_periods = 1;
+                }
+                if elapsed_ns >= prime_deadline_ns {
+                    wait_periods = 0;
+                }
+                let startup_limit = target.max(usize::from(self.prime_output_periods) * frames);
+                // Account for expired positions even when capture has yet to publish them.
+                *late = queued.saturating_sub(startup_limit).max(expired_frames);
+            }
+            if queued < target && self.prime_output_periods <= wait_periods {
                 return;
             }
             self.primed = true;
         }
-        if queued < frames {
+        if let Some(late) = &mut self.late_frames {
+            // Every output period advances the monitoring timeline. Discard
+            // samples that arrive after their scheduled playback position.
+            let expired = queued.min(*late);
+            for _ in 0..expired {
+                self.queue.pop();
+            }
+            *late -= expired;
+            queued -= expired;
+        }
+        let available = queued.min(frames);
+        if available < frames {
             self.metrics.underruns.fetch_add(1, Ordering::Relaxed);
-            self.metrics.faults.fetch_or(UNDERRUN, Ordering::Relaxed);
-            return;
+            if let Some(late) = &mut self.late_frames {
+                *late = late.saturating_add(frames - available);
+            } else {
+                self.metrics.faults.fetch_or(UNDERRUN, Ordering::Relaxed);
+                return;
+            }
         }
         let mut mono = [T::default(); 128];
         for chunk in data.chunks_mut(mono.len() * self.channels) {
             let count = chunk.len() / self.channels;
-            for (frame, mono_sample) in chunk.chunks_exact_mut(self.channels).zip(&mut mono) {
+            mono[..count].fill(T::default());
+            for (index, (frame, mono_sample)) in chunk
+                .chunks_exact_mut(self.channels)
+                .zip(&mut mono)
+                .enumerate()
+            {
+                if index >= available {
+                    break;
+                }
                 // The unique consumer checked availability and the producer only adds samples.
                 let sample = self.queue.pop().unwrap_or_default();
                 *mono_sample = sample;
@@ -1194,6 +1332,19 @@ fn build<
         queue: consumer,
         metrics: metrics.clone(),
         primed: false,
+        prime_output_periods: 0,
+        first_capture_pending: false,
+        late_frames: (rate == 48_000
+            && preserve_monitoring_timeline(&prepared.input_config, &prepared.output_config))
+        .then_some(0),
+        // A host can supply a larger period than requested even for fixed buffers.
+        observe_input_period: prepared.input_config.sample_rate == rate
+            && prepared.output_config.sample_rate == rate
+            && matches!(
+                (&prepared.input_config.buffer_size, &prepared.output_config.buffer_size),
+                (cpal::BufferSize::Fixed(input), cpal::BufferSize::Fixed(output))
+                    if input == output && *input <= 128
+            ),
     };
     let errors = metrics.clone();
     let input = prepared.input.build_input_stream(
@@ -1427,6 +1578,13 @@ mod tests {
     use super::*;
     use crate::cli::Options;
 
+    fn sample_tick(metrics: &Metrics, tick: usize) -> Instant {
+        metrics.origin
+            + std::time::Duration::from_nanos(
+                (tick as u64 * 1_000_000_000).div_ceil(metrics.sample_rate as u64),
+            )
+    }
+
     #[test]
     fn preview_tap_duplicates_mono_without_consuming_main_output() {
         let (mut capture, mut main, _) = callbacks::<f32>(64, 1, &[]);
@@ -1444,6 +1602,10 @@ mod tests {
             queue: consumer,
             metrics: metrics.clone(),
             primed: false,
+            prime_output_periods: 0,
+            first_capture_pending: false,
+            observe_input_period: false,
+            late_frames: None,
         };
         capture.preview = Some(tap);
         capture.process(&[0.25; 64]);
@@ -1899,6 +2061,10 @@ mod tests {
             queue: consumer,
             metrics,
             primed: false,
+            prime_output_periods: 0,
+            first_capture_pending: false,
+            observe_input_period: false,
+            late_frames: None,
         };
         let input: [f32; 4800] = std::array::from_fn(|i| {
             (0.7 * (std::f64::consts::TAU * i as f64 / 8.0).sin()
@@ -1989,14 +2155,21 @@ mod tests {
         let options = Options::parse(args.iter().map(|s| s.to_string())).unwrap();
         let (producer, consumer) =
             audio_queue::channel((max_frames * 8).max(32).next_power_of_two());
-        let metrics = Arc::new(Metrics::new(max_frames * 2));
+        let metrics = Arc::new(Metrics::with_sample_rate(
+            max_frames * 2,
+            options.sample_rate,
+        ));
         metrics.active.store(true, Ordering::Release);
         (
             Capture {
                 input_channel: options.input_channel,
                 process_block,
-                processor: AudioProcessor::new(RATE, max_frames, DspSettings::from(&options))
-                    .unwrap(),
+                processor: AudioProcessor::new(
+                    options.sample_rate,
+                    max_frames,
+                    DspSettings::from(&options),
+                )
+                .unwrap(),
                 mono: vec![I::default(); max_frames],
                 processed: vec![O::default(); max_frames],
                 channels,
@@ -2010,6 +2183,10 @@ mod tests {
                 queue: consumer,
                 metrics: metrics.clone(),
                 primed: false,
+                prime_output_periods: 0,
+                first_capture_pending: false,
+                observe_input_period: false,
+                late_frames: None,
             },
             metrics,
         )
@@ -2588,6 +2765,10 @@ mod tests {
                 queue: consumer,
                 metrics: metrics.clone(),
                 primed: false,
+                prime_output_periods: 0,
+                first_capture_pending: false,
+                observe_input_period: false,
+                late_frames: None,
             };
             let delay = (crate::dsp::resample::RateConverter::delay_ms(input_rate, dsp_rate)
                 + crate::dsp::resample::RateConverter::delay_ms(dsp_rate, output_rate))
@@ -2639,6 +2820,375 @@ mod tests {
                     >= input_reserve(input_period, input_rate, output_rate)
             );
         }
+    }
+
+    #[test]
+    fn fixed_native_aw_monitoring_delay_across_callback_orders() {
+        for (rate, frames) in [(48_000, 20), (44_100, 128), (48_000, 128)] {
+            let args = [
+                "--backend",
+                "cpal",
+                "--frames",
+                &frames.to_string(),
+                "--sample-rate",
+                &rate.to_string(),
+                "--pitch-algorithm",
+                "aw-sb-lppsola",
+                "--pitch",
+                "3",
+            ];
+            let options = Options::parse(args.map(String::from)).unwrap();
+            let config = StreamConfig {
+                channels: 1,
+                sample_rate: rate,
+                buffer_size: cpal::BufferSize::Fixed(frames as u32),
+            };
+            let mut reference: Option<Vec<f32>> = None;
+            // Each pattern specifies whether output or input runs first in its period.
+            // [false, true] starts with I1 → O1 → O2 → I2.
+            // Input and output share the same sample ticks; order breaks ties.
+            for order in [
+                &[false][..],
+                &[true],
+                &[false, true],
+                &[true, false],
+                &[false, true, true, false],
+            ] {
+                let (mut capture, mut playback, metrics) = callbacks::<f32>(frames, 1, &args);
+                playback.observe_input_period = true;
+                playback.late_frames = preserve_monitoring_timeline(&config, &config).then_some(0);
+                let mut rendered = Vec::new();
+                let mut input = vec![0.0; frames];
+                let mut output = vec![0.0; frames * 3];
+                let periods = 4096 / frames;
+                let startup_periods = if order[1 % order.len()] { 2 } else { 1 };
+                for period in 0..periods {
+                    for (offset, sample) in input.iter_mut().enumerate() {
+                        let time = period * frames + offset;
+                        *sample = match time {
+                            0 => 0.15,
+                            1024.. => 0.12 * (time as f32 * 0.014).sin(),
+                            _ => 0.0,
+                        };
+                    }
+                    let output_first = order[period % order.len()];
+                    let instant = sample_tick(&metrics, period * frames);
+                    if output_first {
+                        playback.process_at(&mut output, instant);
+                        capture.process_before_publish(&input, instant, || {});
+                    } else {
+                        capture.process_before_publish(&input, instant, || {});
+                        playback.process_at(&mut output, instant);
+                    }
+                    rendered.extend(output.as_chunks::<3>().0.iter().map(|frame| frame[0]));
+                    assert_eq!(
+                        metrics.faults.load(Ordering::Relaxed),
+                        0,
+                        "{order:?}, period {period}"
+                    );
+                    assert_eq!(
+                        metrics.played_frames.load(Ordering::Relaxed) as usize,
+                        (period + 1).saturating_sub(startup_periods) * frames
+                    );
+                }
+                assert_eq!(metrics.underruns.load(Ordering::Relaxed), 0);
+                let (peak_index, peak) = rendered[..1024]
+                    .iter()
+                    .enumerate()
+                    .max_by(|(_, a), (_, b)| a.abs().total_cmp(&b.abs()))
+                    .unwrap();
+                assert!(peak.abs() > 0.05);
+                assert_eq!(
+                    peak_index,
+                    options.pitch.latency() + startup_periods * frames
+                );
+                assert_eq!(
+                    peak_index * 100 <= rate as usize,
+                    rate == 48_000 && frames == 20
+                );
+                let audio = &rendered[startup_periods * frames..];
+                if let Some(reference) = &reference {
+                    assert_eq!(audio, &reference[..audio.len()]);
+                } else {
+                    assert!(audio[2000..].iter().any(|sample| sample.abs() > 0.01));
+                    reference = Some(audio.to_vec());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fixed_native_aw_monitoring_discards_input_lead_at_startup() {
+        const RATE: u32 = 48_000;
+        const FRAMES: usize = 20;
+        let args = [
+            "--backend",
+            "cpal",
+            "--frames",
+            "20",
+            "--sample-rate",
+            "48000",
+            "--pitch-algorithm",
+            "aw-sb-lppsola",
+            "--pitch",
+            "3",
+        ];
+        let options = Options::parse(args.map(String::from)).unwrap();
+        let config = StreamConfig {
+            channels: 1,
+            sample_rate: RATE,
+            buffer_size: cpal::BufferSize::Fixed(FRAMES as u32),
+        };
+        let render = |first_output_tick| {
+            let (mut capture, mut playback, metrics) = callbacks::<f32>(FRAMES, 1, &args);
+            playback.observe_input_period = true;
+            playback.late_frames = preserve_monitoring_timeline(&config, &config).then_some(0);
+            let mut rendered = vec![0.0; first_output_tick];
+            // Input starts at tick 0 and publishes at ticks 1, 21, 41, 61, …
+            // A first output at tick 62 therefore sees four published periods.
+            for period in 0..160 {
+                let input = std::array::from_fn::<_, FRAMES, _>(|offset| {
+                    let sample = period * FRAMES + offset;
+                    match sample {
+                        0 => 0.15,
+                        1024.. => 0.12 * (sample as f32 * 0.014).sin(),
+                        _ => 0.0,
+                    }
+                });
+                capture.process_before_publish(
+                    &input,
+                    sample_tick(&metrics, period * FRAMES),
+                    || {},
+                );
+                let output_tick = period * FRAMES + 2;
+                if output_tick >= first_output_tick {
+                    let mut output = [f32::NAN; FRAMES * 3];
+                    playback.process_at(&mut output, sample_tick(&metrics, output_tick));
+                    rendered.extend(output.as_chunks::<3>().0.iter().map(|frame| frame[0]));
+                }
+            }
+            assert_eq!(metrics.faults.load(Ordering::Relaxed), 0);
+            assert_eq!(metrics.underruns.load(Ordering::Relaxed), 0);
+            (rendered, playback.queue.len())
+        };
+        let (reference, _) = render(FRAMES + 2);
+        let first_output_tick = 3 * FRAMES + 2;
+        let (rendered, queued) = render(first_output_tick);
+        let (peak_tick, peak) = rendered[..1024]
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.abs().total_cmp(&b.abs()))
+            .unwrap();
+        assert!(peak.abs() > 0.05);
+        assert!(peak_tick <= RATE as usize / 100, "peak at tick {peak_tick}");
+        assert_eq!(peak_tick, options.pitch.latency() + FRAMES + 2);
+        assert_eq!(queued, FRAMES);
+        assert_eq!(
+            rendered[first_output_tick..],
+            reference[first_output_tick..]
+        );
+        assert!(rendered[2000..].iter().any(|sample| sample.abs() > 0.01));
+    }
+
+    #[test]
+    fn fixed_native_aw_monitoring_keeps_its_timeline_when_publication_is_late() {
+        const RATE: u32 = 48_000;
+        const FRAMES: usize = 20;
+        const PERIODS: usize = 160;
+        // One-period late publish drains the remaining primed period (O2 empty → O3 soft
+        // underrun). A 65-tick stall covers O1–O2 drain plus O3/O4 before the next input.
+        const ONE_PERIOD_LATE: usize = 23;
+        const MULTI_PERIOD_LATE: usize = 65;
+        let args = [
+            "--backend",
+            "cpal",
+            "--frames",
+            "20",
+            "--sample-rate",
+            "48000",
+            "--pitch-algorithm",
+            "aw-sb-lppsola",
+            "--pitch",
+            "3",
+        ];
+        let options = Options::parse(args.map(String::from)).unwrap();
+        let config = StreamConfig {
+            channels: 1,
+            sample_rate: RATE,
+            buffer_size: cpal::BufferSize::Fixed(FRAMES as u32),
+        };
+        let mut reference = Vec::new();
+        for (
+            late_at,
+            late_ticks,
+            preroll_periods,
+            first_output_tick,
+            processing_ticks,
+            expected_underruns,
+        ) in [
+            (&[][..], 0, 0, 2, 1, 0),
+            (&[2, 100][..], ONE_PERIOD_LATE, 0, 2, 1, 2),
+            (&[40][..], MULTI_PERIOD_LATE, 0, 2, 1, 3),
+            (&[0][..], MULTI_PERIOD_LATE, 0, 2, 1, 3),
+            (&[0][..], MULTI_PERIOD_LATE, 5, 2, 1, 3),
+            (&[0][..], MULTI_PERIOD_LATE, 0, FRAMES - 1, 1, 2),
+            (&[0][..], MULTI_PERIOD_LATE, 0, FRAMES + 2, 1, 2),
+            (&[][..], 0, 0, FRAMES + 2, 3, 0),
+        ] {
+            let startup_late = late_at.first() == Some(&0);
+            let (mut capture, mut playback, metrics) = callbacks::<f32>(FRAMES, 1, &args);
+            playback.observe_input_period = true;
+            playback.late_frames = preserve_monitoring_timeline(&config, &config).then_some(0);
+            for _ in 0..preroll_periods {
+                let mut output = [f32::NAN; FRAMES * 3];
+                playback.process(&mut output);
+                assert_eq!(output, [0.0; FRAMES * 3]);
+            }
+            assert!(!playback.primed);
+            assert_eq!(metrics.underruns.load(Ordering::Relaxed), 0);
+            // Index 0 is the start of input, including time before the first output.
+            let mut rendered = vec![0.0; first_output_tick];
+            let mut next_output = first_output_tick;
+            let mut capture_ready = 0;
+            let mut silent_output_periods = Vec::new();
+            for period in 0..PERIODS {
+                let input = std::array::from_fn::<_, FRAMES, _>(|offset| {
+                    let sample = period * FRAMES + offset;
+                    match sample {
+                        0 => 0.15,
+                        1024.. => 0.12 * (sample as f32 * 0.014).sin(),
+                        _ => 0.0,
+                    }
+                });
+                // The virtual clock counts 48 kHz sample ticks. Capture callbacks
+                // serialize with one another, while output stays on its own clock.
+                let ticks = if late_at.contains(&period) {
+                    late_ticks
+                } else {
+                    processing_ticks
+                };
+                let capture_start = capture_ready.max(period * FRAMES);
+                capture_ready = capture_start + ticks;
+                capture.process_before_publish(
+                    &input,
+                    sample_tick(&metrics, capture_start),
+                    || {
+                        while next_output < capture_ready {
+                            let before_underruns = metrics.underruns.load(Ordering::Relaxed);
+                            let mut output = [f32::NAN; FRAMES * 3];
+                            playback.process_at(&mut output, sample_tick(&metrics, next_output));
+                            if metrics.underruns.load(Ordering::Relaxed) > before_underruns {
+                                silent_output_periods.push(next_output);
+                            }
+                            rendered.extend(output.as_chunks::<3>().0.iter().map(|frame| frame[0]));
+                            next_output += FRAMES;
+                        }
+                    },
+                );
+            }
+            assert_eq!(metrics.input_blocks.load(Ordering::Relaxed), PERIODS as u64);
+            assert_eq!(metrics.faults.load(Ordering::Relaxed), 0);
+            assert_eq!(
+                metrics.underruns.load(Ordering::Relaxed),
+                expected_underruns
+            );
+            assert_eq!(playback.late_frames, Some(0));
+            assert!(playback.primed);
+            assert!(metrics.played_frames.load(Ordering::Relaxed) > 0);
+            let (peak_tick, peak) = rendered[..1024]
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| a.abs().total_cmp(&b.abs()))
+                .unwrap();
+            assert!(peak.abs() > 0.05);
+            assert!(peak_tick <= RATE as usize / 100, "peak at tick {peak_tick}");
+            let output_phase = first_output_tick % FRAMES;
+            assert_eq!(peak_tick, options.pitch.latency() + FRAMES + output_phase);
+            if late_at.is_empty() {
+                assert_eq!(
+                    metrics.output_blocks.load(Ordering::Relaxed),
+                    (PERIODS - 1) as u64
+                );
+                assert_eq!(
+                    metrics.played_frames.load(Ordering::Relaxed),
+                    ((PERIODS - 2) * FRAMES) as u64
+                );
+                reference = rendered[first_output_tick..].to_vec();
+            } else {
+                assert_eq!(silent_output_periods.len() as u64, expected_underruns);
+                for &tick in &silent_output_periods {
+                    assert_eq!(&rendered[tick..tick + FRAMES], &[0.0; FRAMES]);
+                }
+                // Late samples are discarded to the playback timeline, so speech returns
+                // after the soft-underrun gap without growing monitoring delay.
+                let resume_at = silent_output_periods.last().unwrap() + 3 * FRAMES;
+                assert!(
+                    rendered[resume_at..]
+                        .iter()
+                        .any(|sample| sample.abs() > 0.01),
+                    "expected speech after soft-underrun catch-up"
+                );
+                if startup_late {
+                    assert_eq!(
+                        silent_output_periods,
+                        (1..=expected_underruns as usize)
+                            .map(|period| first_output_tick + period * FRAMES)
+                            .collect::<Vec<_>>()
+                    );
+                    assert_eq!(
+                        &rendered[resume_at..],
+                        &reference[resume_at - output_phase..rendered.len() - output_phase]
+                    );
+                } else if expected_underruns == 2 {
+                    for (period, (actual, expected)) in rendered[first_output_tick..]
+                        .as_chunks::<FRAMES>()
+                        .0
+                        .iter()
+                        .zip(reference.as_chunks::<FRAMES>().0)
+                        .enumerate()
+                    {
+                        if silent_output_periods.contains(&(first_output_tick + period * FRAMES)) {
+                            assert_eq!(actual, &[0.0; FRAMES], "period {period}");
+                        } else {
+                            assert_eq!(actual, expected, "period {period}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hard_underrun_still_stops_non_monitoring_periods() {
+        let (mut capture, mut playback, metrics) = callbacks::<f32>(20, 1, &[]);
+        playback.observe_input_period = true;
+        let mut output = [0.0; 60];
+        capture.process(&[0.25; 20]);
+        capture.process(&[0.25; 20]);
+        playback.process(&mut output);
+        assert!(playback.primed);
+        playback.process(&mut output);
+        assert_eq!(playback.queue.len(), 0);
+        playback.process(&mut output); // O3 runs before the next input publishes.
+        assert_eq!(metrics.faults.load(Ordering::Relaxed), UNDERRUN);
+        assert_eq!(metrics.underruns.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn playback_primes_for_observed_host_period() {
+        let (mut capture, mut playback, metrics) = callbacks::<f32>(32, 1, &[]);
+        playback.observe_input_period = true;
+
+        let mut output = [0.0; 32 * 3];
+        capture.process(&[0.25; 64]);
+        playback.process(&mut output);
+        assert!(!playback.primed);
+        assert_eq!(metrics.prime_frames.load(Ordering::Relaxed), 128);
+        capture.process(&[0.25; 64]);
+        playback.process(&mut output);
+        assert!(playback.primed);
+        assert_eq!(output[0], 0.25);
+        assert_eq!(metrics.faults.load(Ordering::Relaxed), 0);
     }
 
     #[test]
