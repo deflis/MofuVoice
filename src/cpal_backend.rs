@@ -828,6 +828,7 @@ impl<T: Sample> Playback<T> {
         self.process_with_meter_at(data, started, crate::spectrum::push_output_samples);
     }
 
+    #[cfg(test)]
     fn process_with_meter(&mut self, data: &mut [T], mut meter: impl FnMut(&[T])) {
         self.process_with_meter_at(data, Instant::now(), &mut meter);
     }
@@ -2060,6 +2061,10 @@ mod tests {
             queue: consumer,
             metrics,
             primed: false,
+            prime_output_periods: 0,
+            first_capture_pending: false,
+            observe_input_period: false,
+            late_frames: None,
         };
         let input: [f32; 4800] = std::array::from_fn(|i| {
             (0.7 * (std::f64::consts::TAU * i as f64 / 8.0).sin()

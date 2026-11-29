@@ -670,7 +670,7 @@ impl F0Estimator {
         // delayed origins that stay inside `history` for every sample index.
         unsafe {
             let mut tau_base = 1;
-            while tau_base + 1 <= max_tau {
+            while tau_base < max_tau {
                 let mut diff = vdupq_n_f64(0.0);
                 let origin = max_tau - tau_base - 1;
                 for (i, &sample) in reference.iter().enumerate() {

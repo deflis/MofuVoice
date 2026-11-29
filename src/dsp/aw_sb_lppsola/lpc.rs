@@ -731,7 +731,7 @@ unsafe fn autocorrelate_neon(windowed: &[f64], output: &mut [f64]) {
     // SAFETY: selected after NEON detection; two-lag batches stay inside the frame.
     unsafe {
         let mut lag_base = 1;
-        while lag_base + 1 <= batches {
+        while lag_base < batches {
             // Seed each lane with its scalar prefix so later adds keep serial order.
             // Memory lane order is [lag+1, lag].
             let mut prefix = [0.0; 2];
