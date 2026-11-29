@@ -436,13 +436,7 @@ impl LpcAnalyzer {
 
         // Compute autocorrelation R[0..=P] with white-noise floor stabilization.
         self.autocorr[0] = energy * (1.0 + LPC_DIAGONAL_LOAD) + WHITE_NOISE_FLOOR * energy.min(1.0);
-        for lag in 1..=LPC_ORDER {
-            let mut sum = 0.0;
-            for n in lag..win_len {
-                sum += self.windowed[n] * self.windowed[n - lag];
-            }
-            self.autocorr[lag] = sum;
-        }
+        autocorrelate(&self.windowed[..win_len], &mut self.autocorr[1..=LPC_ORDER]);
 
         let (ac_a, ac_err, ac_max_k) = self.solve_levinson_durbin();
         let (mut a, max_k) = match self.method {
@@ -642,6 +636,131 @@ impl LpcAnalyzer {
             }
         }
         err.max(0.0)
+    }
+}
+
+/// Fills `output[0..LPC_ORDER]` with R[1..=LPC_ORDER] for the windowed frame.
+/// Lag-parallel SIMD matches the serial scalar accumulation order bit-exactly.
+fn autocorrelate(windowed: &[f64], output: &mut [f64]) {
+    assert_eq!(output.len(), LPC_ORDER);
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 support was detected on the current host.
+        unsafe {
+            autocorrelate_avx2(windowed, output);
+        }
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if std::arch::is_aarch64_feature_detected!("neon") {
+        // SAFETY: NEON is required on aarch64 and was confirmed at runtime.
+        unsafe {
+            autocorrelate_neon(windowed, output);
+        }
+        return;
+    }
+    autocorrelate_scalar(windowed, output);
+}
+
+fn autocorrelate_scalar(windowed: &[f64], output: &mut [f64]) {
+    let win_len = windowed.len();
+    for (lag_idx, slot) in output.iter_mut().enumerate() {
+        let lag = lag_idx + 1;
+        let mut sum = 0.0;
+        for n in lag..win_len {
+            sum += windowed[n] * windowed[n - lag];
+        }
+        *slot = sum;
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn autocorrelate_avx2(windowed: &[f64], output: &mut [f64]) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let win_len = windowed.len();
+    let batches = LPC_ORDER / 4 * 4;
+    // SAFETY: selected after AVX2 detection. For lag_base..lag_base+3 and n >= lag_base+3,
+    // the four-wide load at windowed[n - lag_base - 3] stays inside the frame.
+    unsafe {
+        let mut lag_base = 1;
+        while lag_base + 3 <= batches {
+            // Seed each lane with its scalar prefix so later adds keep serial order.
+            // Memory lane order is [lag+3, lag+2, lag+1, lag].
+            let mut prefix = [0.0; 4];
+            for lane in 0..4 {
+                let lag = lag_base + lane;
+                for n in lag..(lag_base + 3) {
+                    prefix[3 - lane] += windowed[n] * windowed[n - lag];
+                }
+            }
+            let mut sum = _mm256_loadu_pd(prefix.as_ptr());
+            for n in (lag_base + 3)..win_len {
+                let a = _mm256_set1_pd(windowed[n]);
+                let b = _mm256_loadu_pd(windowed.as_ptr().add(n - lag_base - 3));
+                sum = _mm256_add_pd(sum, _mm256_mul_pd(a, b));
+            }
+            let mut lanes = [0.0; 4];
+            _mm256_storeu_pd(lanes.as_mut_ptr(), sum);
+            for lane in 0..4 {
+                output[lag_base + lane - 1] = lanes[3 - lane];
+            }
+            lag_base += 4;
+        }
+        for lag in (batches + 1)..=LPC_ORDER {
+            let mut sum = 0.0;
+            for n in lag..win_len {
+                sum += windowed[n] * windowed[n - lag];
+            }
+            output[lag - 1] = sum;
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn autocorrelate_neon(windowed: &[f64], output: &mut [f64]) {
+    use std::arch::aarch64::*;
+
+    let win_len = windowed.len();
+    let batches = LPC_ORDER / 2 * 2;
+    // SAFETY: selected after NEON detection; two-lag batches stay inside the frame.
+    unsafe {
+        let mut lag_base = 1;
+        while lag_base + 1 <= batches {
+            // Seed each lane with its scalar prefix so later adds keep serial order.
+            // Memory lane order is [lag+1, lag].
+            let mut prefix = [0.0; 2];
+            for lane in 0..2 {
+                let lag = lag_base + lane;
+                for n in lag..(lag_base + 1) {
+                    prefix[1 - lane] += windowed[n] * windowed[n - lag];
+                }
+            }
+            let mut sum = vld1q_f64(prefix.as_ptr());
+            for n in (lag_base + 1)..win_len {
+                let a = vdupq_n_f64(windowed[n]);
+                let b = vld1q_f64(windowed.as_ptr().add(n - lag_base - 1));
+                sum = vaddq_f64(sum, vmulq_f64(a, b));
+            }
+            let mut lanes = [0.0; 2];
+            vst1q_f64(lanes.as_mut_ptr(), sum);
+            for lane in 0..2 {
+                output[lag_base + lane - 1] = lanes[1 - lane];
+            }
+            lag_base += 2;
+        }
+        for lag in (batches + 1)..=LPC_ORDER {
+            let mut sum = 0.0;
+            for n in lag..win_len {
+                sum += windowed[n] * windowed[n - lag];
+            }
+            output[lag - 1] = sum;
+        }
     }
 }
 
@@ -2889,5 +3008,41 @@ mod tests {
         let com_focused = com(&w_focused);
         assert!(com_broad > 0.55 * LPC_WINDOW_LEN as f64);
         assert!(com_focused > com_broad);
+    }
+
+    #[test]
+    fn autocorrelate_selected_kernel_matches_scalar_bits() {
+        let mut seed = 41u32;
+        for win_len in [32usize, 64, 128, 551, 600] {
+            for offset in [0usize, 1, 2, 3] {
+                let storage: Vec<_> = (0..win_len + offset)
+                    .map(|_| {
+                        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                        (seed as f64 / u32::MAX as f64 - 0.5) * 0.25
+                    })
+                    .collect();
+                let windowed = &storage[offset..offset + win_len];
+                let mut expected = [0.0; LPC_ORDER];
+                let mut actual = [0.0; LPC_ORDER];
+                autocorrelate_scalar(windowed, &mut expected);
+                autocorrelate(windowed, &mut actual);
+                for lag in 0..LPC_ORDER {
+                    assert_eq!(
+                        expected[lag].to_bits(),
+                        actual[lag].to_bits(),
+                        "win_len={win_len} offset={offset} lag={}",
+                        lag + 1
+                    );
+                }
+            }
+        }
+        for value in [0.0, 1e-15, 0.1, -0.1] {
+            let windowed = vec![value; 600];
+            let mut expected = [0.0; LPC_ORDER];
+            let mut actual = [0.0; LPC_ORDER];
+            autocorrelate_scalar(&windowed, &mut expected);
+            autocorrelate(&windowed, &mut actual);
+            assert_eq!(expected.map(f64::to_bits), actual.map(f64::to_bits));
+        }
     }
 }

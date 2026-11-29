@@ -192,6 +192,103 @@ fn cached_fractional_stencils_match_scalar_difference() {
     }
 }
 
+#[test]
+fn cmndf_selected_kernel_matches_portable_bits() {
+    let mut seed = 17u32;
+    for window in [1usize, 2, 3, 4, 5, 7, 63, 64, 65, 223] {
+        for max_lag in [1usize, 2, 3, 4, 8, 17, window.min(32)] {
+            let history_len = window + max_lag - 1;
+            for offset in [0usize, 1] {
+                let storage: Vec<_> = (0..history_len + offset + 1)
+                    .map(|_| {
+                        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                        (seed as f64 / u32::MAX as f64 - 0.5) * 0.15
+                    })
+                    .collect();
+                let history = &storage[offset..offset + history_len];
+                let reference = &history[history.len() - window..];
+                let min_lag = 1.min(max_lag);
+                let lag_range = min_lag..=max_lag;
+                let mut expected = vec![0.0; max_lag + 1];
+                let mut actual = expected.clone();
+                let expected_min =
+                    F0Estimator::cmndf(reference, history, lag_range.clone(), &mut expected);
+                let actual_min =
+                    F0Estimator::cmndf_dispatch(reference, history, lag_range, &mut actual);
+                assert_eq!(
+                    expected_min.to_bits(),
+                    actual_min.to_bits(),
+                    "window={window} max_lag={max_lag} offset={offset} min"
+                );
+                for (tau, (a, b)) in expected.iter().zip(&actual).enumerate() {
+                    assert_eq!(
+                        a.to_bits(),
+                        b.to_bits(),
+                        "window={window} max_lag={max_lag} offset={offset} tau={tau}"
+                    );
+                }
+            }
+        }
+    }
+    for value in [0.0, 1e-15, 0.1, -0.1] {
+        let window = 64;
+        let max_lag = 16;
+        let history = vec![value; window + max_lag - 1];
+        let reference = &history[history.len() - window..];
+        let lag_range = 1..=max_lag;
+        let mut expected = vec![0.0; max_lag + 1];
+        let mut actual = expected.clone();
+        let expected_min =
+            F0Estimator::cmndf(reference, &history, lag_range.clone(), &mut expected);
+        let actual_min = F0Estimator::cmndf_dispatch(reference, &history, lag_range, &mut actual);
+        assert_eq!(expected_min.to_bits(), actual_min.to_bits());
+        assert_eq!(
+            expected.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            actual.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
+fn fractional_difference_selected_kernel_matches_portable_bits() {
+    let mut seed = 29u32;
+    for span in [1usize, 2, 3, 4, 5, 7, 63, 64, 65, 223] {
+        for offset in [0usize, 1, 2, 3] {
+            let work_len = span + offset + 8;
+            let work: Vec<_> = (0..work_len)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (seed as f64 / u32::MAX as f64 - 0.5) * 0.2
+                })
+                .collect();
+            let mut cubic = std::array::from_fn(|_| vec![0.0; work_len.saturating_sub(3)]);
+            if work_len >= 4 {
+                F0Estimator::prepare_cubic(&work, &mut cubic);
+            }
+            let base = offset + 4;
+            if base + span > work.len() || base < 2 {
+                continue;
+            }
+            for fraction in [0.0_f64, 0.125, 0.5, 0.875, 1.0 - f64::EPSILON] {
+                let start = base - 2;
+                if start + span > cubic[0].len() {
+                    continue;
+                }
+                let reference = &work[base..base + span];
+                let delayed = cubic.each_ref().map(|c| &c[start..start + span]);
+                let portable = F0Estimator::fractional_difference(reference, delayed, fraction);
+                let selected =
+                    F0Estimator::fractional_difference_dispatch(reference, delayed, fraction);
+                assert_eq!(
+                    portable.to_bits(),
+                    selected.to_bits(),
+                    "span={span} offset={offset} fraction={fraction}"
+                );
+            }
+        }
+    }
+}
+
 #[inline]
 fn catmull_rom_coefficients(ym1: f64, y0: f64, y1: f64, y2: f64) -> [f64; 4] {
     let c0 = y0;
@@ -474,10 +571,24 @@ impl F0Estimator {
         let lag_range = min_lag..=max_lag;
         let history = &work[ref_base - max_lag_eval..ref_base + window_len - 1];
         let curve = &mut cmndf[..=max_lag_eval];
+        Self::cmndf_dispatch(reference, history, lag_range, curve)
+    }
+
+    fn cmndf_dispatch(
+        reference: &[f64],
+        history: &[f64],
+        lag_range: std::ops::RangeInclusive<usize>,
+        curve: &mut [f64],
+    ) -> f64 {
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 support was detected on the current host.
             return unsafe { Self::cmndf_avx2(reference, history, lag_range, curve) };
+        }
+        #[cfg(target_arch = "aarch64")]
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON is required on aarch64 and was confirmed at runtime.
+            return unsafe { Self::cmndf_neon(reference, history, lag_range, curve) };
         }
         Self::cmndf(reference, history, lag_range, curve)
     }
@@ -490,11 +601,105 @@ impl F0Estimator {
         lag_range: std::ops::RangeInclusive<usize>,
         curve: &mut [f64],
     ) -> f64 {
-        // AVX2 target feature lets LLVM widen the portable 4-lane loop.
-        Self::cmndf(reference, history, lag_range, curve)
+        #[cfg(target_arch = "x86")]
+        use std::arch::x86::*;
+        #[cfg(target_arch = "x86_64")]
+        use std::arch::x86_64::*;
+
+        // Lag-parallel squared differences: each AVX2 lane owns one tau and accumulates
+        // samples in scalar order, then a serial pass forms the cumulative CMNDF.
+        curve[0] = 1.0;
+        let n = reference.len();
+        let max_tau = curve.len() - 1;
+        debug_assert_eq!(history.len() + 1, n + max_tau);
+        let history_base = history.as_ptr();
+        // SAFETY: selected after AVX2 detection. For tau_base..tau_base+3 the delayed
+        // origins are history[(max_tau - tau_base - 3)..] through history[(max_tau - tau_base)..],
+        // so an unaligned four-wide load at history_base + (max_tau - tau_base - 3) + i stays
+        // inside `history` for every sample index i < n.
+        unsafe {
+            let mut tau_base = 1;
+            while tau_base + 3 <= max_tau {
+                let mut diff = _mm256_setzero_pd();
+                let origin = max_tau - tau_base - 3;
+                for (i, &sample) in reference.iter().enumerate() {
+                    let a = _mm256_set1_pd(sample);
+                    let b = _mm256_loadu_pd(history_base.add(origin + i));
+                    let d = _mm256_sub_pd(a, b);
+                    diff = _mm256_add_pd(diff, _mm256_mul_pd(d, d));
+                }
+                let mut lanes = [0.0; 4];
+                _mm256_storeu_pd(lanes.as_mut_ptr(), diff);
+                // Memory order is [tau+3, tau+2, tau+1, tau]; reverse into ascending tau.
+                curve[tau_base] = lanes[3];
+                curve[tau_base + 1] = lanes[2];
+                curve[tau_base + 2] = lanes[1];
+                curve[tau_base + 3] = lanes[0];
+                tau_base += 4;
+            }
+            while tau_base <= max_tau {
+                let delayed = history.windows(n).nth(max_tau - tau_base).unwrap();
+                let mut diff_sum = 0.0;
+                for (&r, &l) in reference.iter().zip(delayed) {
+                    let d = r - l;
+                    diff_sum += d * d;
+                }
+                curve[tau_base] = diff_sum;
+                tau_base += 1;
+            }
+        }
+        Self::cmndf_normalize(curve, lag_range)
     }
 
-    #[inline(always)]
+    #[cfg(target_arch = "aarch64")]
+    #[target_feature(enable = "neon")]
+    unsafe fn cmndf_neon(
+        reference: &[f64],
+        history: &[f64],
+        lag_range: std::ops::RangeInclusive<usize>,
+        curve: &mut [f64],
+    ) -> f64 {
+        use std::arch::aarch64::*;
+
+        curve[0] = 1.0;
+        let n = reference.len();
+        let max_tau = curve.len() - 1;
+        debug_assert_eq!(history.len() + 1, n + max_tau);
+        let history_base = history.as_ptr();
+        // SAFETY: selected after NEON detection; each two-lag batch loads contiguous
+        // delayed origins that stay inside `history` for every sample index.
+        unsafe {
+            let mut tau_base = 1;
+            while tau_base + 1 <= max_tau {
+                let mut diff = vdupq_n_f64(0.0);
+                let origin = max_tau - tau_base - 1;
+                for (i, &sample) in reference.iter().enumerate() {
+                    let a = vdupq_n_f64(sample);
+                    let b = vld1q_f64(history_base.add(origin + i));
+                    let d = vsubq_f64(a, b);
+                    diff = vaddq_f64(diff, vmulq_f64(d, d));
+                }
+                let mut lanes = [0.0; 2];
+                vst1q_f64(lanes.as_mut_ptr(), diff);
+                curve[tau_base] = lanes[1];
+                curve[tau_base + 1] = lanes[0];
+                tau_base += 2;
+            }
+            while tau_base <= max_tau {
+                let delayed = history.windows(n).nth(max_tau - tau_base).unwrap();
+                let mut diff_sum = 0.0;
+                for (&r, &l) in reference.iter().zip(delayed) {
+                    let d = r - l;
+                    diff_sum += d * d;
+                }
+                curve[tau_base] = diff_sum;
+                tau_base += 1;
+            }
+        }
+        Self::cmndf_normalize(curve, lag_range)
+    }
+
+    /// Portable CMNDF: serial-per-lag squared differences (bit-identical with lag-parallel SIMD).
     fn cmndf(
         reference: &[f64],
         history: &[f64],
@@ -502,30 +707,28 @@ impl F0Estimator {
         curve: &mut [f64],
     ) -> f64 {
         curve[0] = 1.0;
-        let mut running_sum = 0.0;
-        let mut min_val = 1.0_f64;
-        const LANES: usize = 4;
-        let (reference_chunks, tail) = reference.as_chunks::<LANES>();
-
         for (offset, (value, delayed)) in curve[1..]
             .iter_mut()
             .zip(history.windows(reference.len()).rev())
             .enumerate()
         {
-            let tau = offset + 1;
-            let (delayed_chunks, delayed_tail) = delayed.as_chunks::<LANES>();
-            let mut diff = [0.0; LANES];
-            for (r, l) in reference_chunks.iter().zip(delayed_chunks) {
-                for lane in 0..LANES {
-                    let d = r[lane] - l[lane];
-                    diff[lane] += d * d;
-                }
-            }
-            let mut diff_sum: f64 = diff.into_iter().sum();
-            for (&r, &l) in tail.iter().zip(delayed_tail) {
+            let _tau = offset + 1;
+            let mut diff_sum = 0.0;
+            for (&r, &l) in reference.iter().zip(delayed) {
                 let d = r - l;
                 diff_sum += d * d;
             }
+            *value = diff_sum;
+        }
+        Self::cmndf_normalize(curve, lag_range)
+    }
+
+    #[inline]
+    fn cmndf_normalize(curve: &mut [f64], lag_range: std::ops::RangeInclusive<usize>) -> f64 {
+        let mut running_sum = 0.0;
+        let mut min_val = 1.0_f64;
+        for (tau, value) in curve.iter_mut().enumerate().skip(1) {
+            let diff_sum = *value;
             running_sum += diff_sum;
             let val = if running_sum <= 1e-18 {
                 1.0
@@ -578,23 +781,173 @@ impl F0Estimator {
         let reference = &work[ref_base..ref_base + window_len];
         let start = ref_base - m - 2;
         let delayed = cubic.each_ref().map(|c| &c[start..start + window_len]);
+        Self::fractional_difference_dispatch(reference, delayed, f)
+    }
+
+    fn fractional_difference_dispatch(
+        reference: &[f64],
+        delayed: [&[f64]; 4],
+        fraction: f64,
+    ) -> f64 {
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 support was detected on the current host.
-            return unsafe { Self::fractional_difference_avx2(reference, delayed, f) };
+            return unsafe { Self::fractional_difference_avx2(reference, delayed, fraction) };
         }
-        Self::fractional_difference(reference, delayed, f)
+        #[cfg(target_arch = "aarch64")]
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON is required on aarch64 and was confirmed at runtime.
+            return unsafe { Self::fractional_difference_neon(reference, delayed, fraction) };
+        }
+        Self::fractional_difference(reference, delayed, fraction)
     }
 
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     #[target_feature(enable = "avx2")]
     unsafe fn fractional_difference_avx2(
         reference: &[f64],
-        delayed: [&[f64]; 4],
+        [c0, c1, c2, c3]: [&[f64]; 4],
         fraction: f64,
     ) -> f64 {
-        // AVX2 target feature lets LLVM widen the portable 4-lane loop.
-        Self::fractional_difference(reference, delayed, fraction)
+        #[cfg(target_arch = "x86")]
+        use std::arch::x86::*;
+        #[cfg(target_arch = "x86_64")]
+        use std::arch::x86_64::*;
+
+        let n = reference.len();
+        let batches = n / 4 * 4;
+        // SAFETY: selected after AVX2 detection; each four-wide load stays inside
+        // equal-length coefficient/reference slices, preserving portable Horner order.
+        unsafe {
+            let f = _mm256_set1_pd(fraction);
+            let mut diff = _mm256_setzero_pd();
+            let mut ref_energy = _mm256_setzero_pd();
+            let mut lag_energy = _mm256_setzero_pd();
+            let mut i = 0;
+            while i < batches {
+                let r = _mm256_loadu_pd(reference.as_ptr().add(i));
+                let a = _mm256_loadu_pd(c0.as_ptr().add(i));
+                let b = _mm256_loadu_pd(c1.as_ptr().add(i));
+                let c = _mm256_loadu_pd(c2.as_ptr().add(i));
+                let d = _mm256_loadu_pd(c3.as_ptr().add(i));
+                let l = _mm256_add_pd(
+                    a,
+                    _mm256_mul_pd(
+                        f,
+                        _mm256_add_pd(b, _mm256_mul_pd(f, _mm256_add_pd(c, _mm256_mul_pd(f, d)))),
+                    ),
+                );
+                let delta = _mm256_sub_pd(r, l);
+                diff = _mm256_add_pd(diff, _mm256_mul_pd(delta, delta));
+                ref_energy = _mm256_add_pd(ref_energy, _mm256_mul_pd(r, r));
+                lag_energy = _mm256_add_pd(lag_energy, _mm256_mul_pd(l, l));
+                i += 4;
+            }
+            let mut diff_lanes = [0.0; 4];
+            let mut ref_lanes = [0.0; 4];
+            let mut lag_lanes = [0.0; 4];
+            _mm256_storeu_pd(diff_lanes.as_mut_ptr(), diff);
+            _mm256_storeu_pd(ref_lanes.as_mut_ptr(), ref_energy);
+            _mm256_storeu_pd(lag_lanes.as_mut_ptr(), lag_energy);
+            let mut diff_sum: f64 = diff_lanes.into_iter().sum();
+            let mut e_ref: f64 = ref_lanes.into_iter().sum();
+            let mut e_lag: f64 = lag_lanes.into_iter().sum();
+            for j in batches..n {
+                let r = reference[j];
+                let l = c0[j] + fraction * (c1[j] + fraction * (c2[j] + fraction * c3[j]));
+                let delta = r - l;
+                diff_sum += delta * delta;
+                e_ref += r * r;
+                e_lag += l * l;
+            }
+            let denom = e_ref + e_lag;
+            if denom <= 1e-18 {
+                1.0
+            } else {
+                (diff_sum / denom).min(2.0)
+            }
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[target_feature(enable = "neon")]
+    unsafe fn fractional_difference_neon(
+        reference: &[f64],
+        [c0, c1, c2, c3]: [&[f64]; 4],
+        fraction: f64,
+    ) -> f64 {
+        use std::arch::aarch64::*;
+
+        let n = reference.len();
+        let batches = n / 4 * 4;
+        // SAFETY: selected after NEON detection; dual float64x2 registers keep the
+        // same four-lane Horner accumulation as the portable scalar path.
+        unsafe {
+            let f = vdupq_n_f64(fraction);
+            let mut diff0 = vdupq_n_f64(0.0);
+            let mut diff1 = vdupq_n_f64(0.0);
+            let mut ref0 = vdupq_n_f64(0.0);
+            let mut ref1 = vdupq_n_f64(0.0);
+            let mut lag0 = vdupq_n_f64(0.0);
+            let mut lag1 = vdupq_n_f64(0.0);
+            let mut i = 0;
+            while i < batches {
+                let r = vld1q_f64(reference.as_ptr().add(i));
+                let a = vld1q_f64(c0.as_ptr().add(i));
+                let b = vld1q_f64(c1.as_ptr().add(i));
+                let c = vld1q_f64(c2.as_ptr().add(i));
+                let d = vld1q_f64(c3.as_ptr().add(i));
+                let l = vaddq_f64(
+                    a,
+                    vmulq_f64(f, vaddq_f64(b, vmulq_f64(f, vaddq_f64(c, vmulq_f64(f, d))))),
+                );
+                let delta = vsubq_f64(r, l);
+                diff0 = vaddq_f64(diff0, vmulq_f64(delta, delta));
+                ref0 = vaddq_f64(ref0, vmulq_f64(r, r));
+                lag0 = vaddq_f64(lag0, vmulq_f64(l, l));
+
+                let r = vld1q_f64(reference.as_ptr().add(i + 2));
+                let a = vld1q_f64(c0.as_ptr().add(i + 2));
+                let b = vld1q_f64(c1.as_ptr().add(i + 2));
+                let c = vld1q_f64(c2.as_ptr().add(i + 2));
+                let d = vld1q_f64(c3.as_ptr().add(i + 2));
+                let l = vaddq_f64(
+                    a,
+                    vmulq_f64(f, vaddq_f64(b, vmulq_f64(f, vaddq_f64(c, vmulq_f64(f, d))))),
+                );
+                let delta = vsubq_f64(r, l);
+                diff1 = vaddq_f64(diff1, vmulq_f64(delta, delta));
+                ref1 = vaddq_f64(ref1, vmulq_f64(r, r));
+                lag1 = vaddq_f64(lag1, vmulq_f64(l, l));
+                i += 4;
+            }
+            let mut diff_lanes = [0.0; 4];
+            let mut ref_lanes = [0.0; 4];
+            let mut lag_lanes = [0.0; 4];
+            vst1q_f64(diff_lanes.as_mut_ptr(), diff0);
+            vst1q_f64(diff_lanes.as_mut_ptr().add(2), diff1);
+            vst1q_f64(ref_lanes.as_mut_ptr(), ref0);
+            vst1q_f64(ref_lanes.as_mut_ptr().add(2), ref1);
+            vst1q_f64(lag_lanes.as_mut_ptr(), lag0);
+            vst1q_f64(lag_lanes.as_mut_ptr().add(2), lag1);
+            let mut diff_sum: f64 = diff_lanes.into_iter().sum();
+            let mut e_ref: f64 = ref_lanes.into_iter().sum();
+            let mut e_lag: f64 = lag_lanes.into_iter().sum();
+            for j in batches..n {
+                let r = reference[j];
+                let l = c0[j] + fraction * (c1[j] + fraction * (c2[j] + fraction * c3[j]));
+                let delta = r - l;
+                diff_sum += delta * delta;
+                e_ref += r * r;
+                e_lag += l * l;
+            }
+            let denom = e_ref + e_lag;
+            if denom <= 1e-18 {
+                1.0
+            } else {
+                (diff_sum / denom).min(2.0)
+            }
+        }
     }
 
     #[inline(always)]
