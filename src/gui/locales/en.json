@@ -198,7 +198,7 @@
   "図は圧縮の設定静特性です。有効な音量処理が動作する場合、内部ピークガード（−1 dBFS）を適用します。": "The chart shows the configured static compression curve. An internal peak guard (−1 dBFS) applies when level processing is active.",
   "上から下が音声の処理順です。各ボタンで個別に切り替えられ、無効中は詳細を表示しません。図と値は個別設定と共通で、実測メーターではありません。": "Audio flows from top to bottom. Use the buttons to toggle stages individually. Disabled stages hide their details. Charts and values reflect the settings for each stage.",
   "PVSOLAのウィンドウ長は固定です。": "PVSOLA uses fixed window sizes.",
-  "AW-SB-LPPSOLAのウィンドウは固定で、遅延は480サンプルです。": "AW-SB-LPPSOLA uses fixed windows and a 480-sample delay.",
+  "AW-SB-LPPSOLAのウィンドウ長は固定です。": "AW-SB-LPPSOLA uses fixed window lengths.",
   "ボコーダーの計算精度": "Phase vocoder math precision",
   "標準（高速近似）": "Standard (fast approximation)",
   "精度優先": "Accuracy first",

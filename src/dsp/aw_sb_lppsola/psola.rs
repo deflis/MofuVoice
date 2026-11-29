@@ -466,8 +466,14 @@ enum LeftFlankFallback {
     /// Nominal adaptive/symmetric `base_left` fits without clipping `next_output_time`.
     Nominal,
     /// Explicit deadline fallback: left flank was clamped into `[min_feasible_left, avail_out_left]`
-    /// to avoid clipping already-emitted samples while staying inside `[MIN_ASYM_ALPHA, MAX_ASYM_ALPHA]`.
+    /// to avoid clipping already-emitted samples.
     DeadlineClamped,
+}
+
+/// Minimum feasible left flank. For long periods, reserve up to 16 ticks
+/// between the synthesis-clock crossing and the start of the shortened grain.
+pub(super) fn adaptive_left_budget(period: f64, delay: usize) -> f64 {
+    (MIN_ASYM_ALPHA * period).min(delay.saturating_sub(16).max(1) as f64)
 }
 
 /// Resolves a feasible left flank against `emitted_i64` without silent truncation.
@@ -1212,7 +1218,9 @@ impl ResidualPsolaEngine {
 
             let min_feasible_left = match self.window_mode {
                 WindowMode::SymmetricHann => mark.period_prev,
-                WindowMode::AdaptiveAsymmetric => MIN_ASYM_ALPHA * mark.period_prev,
+                WindowMode::AdaptiveAsymmetric => {
+                    adaptive_left_budget(mark.period_prev, self.fixed_delay_low)
+                }
             };
 
             let ramp_active = self.mode_ramp_step < self.mode_ramp_total;

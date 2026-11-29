@@ -9,22 +9,22 @@ use super::lpc::{
     LpcMethod, LspFreqs, LspSmoother, SynthesisFilter, DEFAULT_MIN_LSP_SPACING, LPC_WINDOW_LEN,
 };
 use super::psola::{
-    ContinuousPitchClock, ResidualPsolaEngine, SourcePulseMark, SynthesisMark, SynthesisMode,
-    WindowMode,
+    adaptive_left_budget, ContinuousPitchClock, ResidualPsolaEngine, SourcePulseMark,
+    SynthesisMark, SynthesisMode, WindowMode,
 };
 use super::separation::{CausalPeriodicSeparator, SeparatedResidual};
-use super::subband::{DeEmphasis, PreEmphasis, SubbandRecombiner, SubbandSplitter};
+use super::subband::{DeEmphasis, PreEmphasis, SubbandRecombiner, SubbandSplitter, FIR_RADIUS};
 
-const FIXED_DELAY_LOW: usize = 217;
+const FIXED_DELAY_LOW: usize = 197;
 const FIXED_DELAY_HIGH: usize = 2 * FIXED_DELAY_LOW;
-pub(crate) const LATENCY: usize = 480;
+pub(crate) const LATENCY: usize = FIXED_DELAY_HIGH + 2 * FIR_RADIUS;
 
 const ALIGN_RING: usize = 1024;
 const ALIGN_MASK: usize = ALIGN_RING - 1;
 const UNITY_EPS: f64 = 1e-12;
 // Low tick k is emitted at 2*k + 1 and represents input time 2*k + 1 - 23.
 // The same event reaches the complementary high stream at input time + 46.
-// For output tick k + 217 this mapping also includes the interpolation delay of 23.
+// For output tick k + FIXED_DELAY_LOW this mapping also includes the interpolation delay of 23.
 const HIGH_ALIGNMENT_OFFSET: f64 = 24.0;
 const PENDING_CAPACITY: usize = 16;
 const LPC_SUBFRAME: u64 = 32;
@@ -406,9 +406,7 @@ impl AwSbLppsola {
             let lpc = self.analyzer.analyze(&self.analysis_scratch[..len]);
             // Reject a numerically unusable analysis frame and keep the last stable trajectory.
             if let Ok(lsp) = lpc_to_lsp(&lpc, DEFAULT_MIN_LSP_SPACING) {
-                self.smoother
-                    .set_target(lsp, LPC_HOP as usize)
-                    .expect("LPC-to-LSP supplies valid constrained frequencies");
+                let _ = self.smoother.set_target(lsp, LPC_HOP as usize);
             }
         }
         if time.is_multiple_of(LPC_SUBFRAME) {
@@ -423,9 +421,9 @@ impl AwSbLppsola {
             return tract.lpc;
         }
         if !self.warp_active {
-            self.warp_smoother
-                .reset(tract.lsp)
-                .expect("aligned inverse LSP spacing is valid");
+            if self.warp_smoother.reset(tract.lsp).is_err() {
+                return self.warped_tract.lpc;
+            }
             self.warped_tract = tract;
             self.warp_active = true;
         }
@@ -439,9 +437,7 @@ impl AwSbLppsola {
                 DEFAULT_MIN_LSP_SPACING,
                 self.low_rate,
             ) {
-                self.warp_smoother
-                    .set_target(target, LPC_HOP as usize)
-                    .expect("formant warp supplies constrained frequencies");
+                let _ = self.warp_smoother.set_target(target, LPC_HOP as usize);
             }
         }
         if output_time % LPC_SUBFRAME == LPC_SUBFRAME / 2 {
@@ -457,18 +453,22 @@ impl AwSbLppsola {
             .advance(time, f0.period_low, pitch, &mut self.clock_marks);
         if f0.voiced && gci_confidence > 0.0 && !is_unity(pitch) {
             if let Some((gci, _)) = self.latest_gci {
-                // The asymmetric scheduler can shorten its left flank to 0.6 periods.
                 // Reserve extra samples for differences between tracked and measured periods.
+                // For long periods, attempt immediately and let the asymmetric grain
+                // fit its left flank inside the available output history.
                 // Symmetric windows longer than the budget are attempted immediately. The
                 // scheduler rejects infeasible windows and uncovered output uses aligned dry.
                 let (left, right) = match self.config.window_mode {
-                    WindowMode::AdaptiveAsymmetric => (0.62, 0.5),
-                    WindowMode::SymmetricHann => (1.0, 1.0),
+                    WindowMode::AdaptiveAsymmetric => (
+                        adaptive_left_budget(f0.period_low, FIXED_DELAY_LOW) + 4.0,
+                        0.5,
+                    ),
+                    WindowMode::SymmetricHann => (f0.period_low, 1.0),
                 };
                 let ready = (gci + right * f0.period_low).ceil() as u64 + 2;
                 for target in self.clock_marks[..count].iter().copied() {
                     let deadline =
-                        (target + FIXED_DELAY_LOW as f64 - left * f0.period_low).floor() as u64;
+                        (target + (FIXED_DELAY_LOW as f64 - left).max(0.0)).floor() as u64;
                     if self.pending_low.len() < PENDING_CAPACITY {
                         self.pending_low.push_back(PendingPulse {
                             target,
@@ -487,7 +487,9 @@ impl AwSbLppsola {
             .iter()
             .rposition(|mark| time >= mark.ready.min(mark.deadline));
         for _ in 0..due.map_or(0, |index| index + 1) {
-            let mark = self.pending_low.pop_front().unwrap();
+            let Some(mark) = self.pending_low.pop_front() else {
+                break;
+            };
             if let Some(synth) = self.psola.schedule_at(mark.target, mark.pitch, time) {
                 // Only primary grains carry a source/output mark. PSOLA's bounded local
                 // bridges remain low-band-only; uncovered high output uses its delayed dry.
@@ -545,7 +547,9 @@ impl AwSbLppsola {
                 // Preserve source order and let the future source center arrive.
                 break;
             }
-            let pulse = self.pending_high.pop_front().unwrap();
+            let Some(pulse) = self.pending_high.pop_front() else {
+                break;
+            };
             // If support exceeds the latency budget, use only resident source taps and
             // writable output. HighBandProcessor softens the mix at incomplete coverage.
             if pulse.mark.output_time_high >= time as f64 {
@@ -578,9 +582,7 @@ impl AwSbLppsola {
         self.analysis_history.fill(0.0);
         self.analysis_scratch.fill(0.0);
         self.analysis_cursor = 0;
-        self.smoother
-            .reset(self.initial_tract.lsp)
-            .expect("initial LSPs are valid");
+        self.smoother.reset_to_initial();
         self.inverse_tract = self.initial_tract;
         self.warp_active = false;
         self.warped_tract = self.initial_tract;
@@ -714,7 +716,7 @@ mod tests {
     fn unity_bypass_preserves_exact_bits_at_fixed_latency() {
         for rate in [44_100, 48_000] {
             let mut dsp = AwSbLppsola::new(rate, AwSbLppsolaConfig::default()).unwrap();
-            assert_eq!(dsp.latency(), 480);
+            assert_eq!(dsp.latency(), LATENCY);
             for mut signal in identity_signals(rate) {
                 dsp.reset();
                 signal[9] = -0.0;
@@ -1233,6 +1235,39 @@ mod tests {
     }
 
     #[test]
+    fn changing_formants_through_unity_pitch_preserves_voiced_clock_phase() {
+        for rate in [44_100, 48_000] {
+            let input = vowel(rate, 16_384, F0);
+            let mut dsp = AwSbLppsola::new(rate, AwSbLppsolaConfig::default()).unwrap();
+            let mut previous = 0.0;
+            for (i, &sample) in input.iter().enumerate() {
+                let (pitch, formant) = match i {
+                    0..8192 => (semitones(3.0), semitones(2.0)),
+                    8192..10_240 => (1.0, semitones(-2.0)),
+                    _ => (semitones(-3.0), semitones(3.0)),
+                };
+                let phase_before = dsp.clock.phase();
+                let output = dsp.push(sample, pitch, true, formant);
+                if i >= 8_000 {
+                    let f0 = dsp.f0.latest();
+                    assert!(f0.voiced, "{rate} Hz at {i}");
+                    let expected_step = if i % 2 == 1 {
+                        pitch / f0.period_low
+                    } else {
+                        0.0
+                    };
+                    let error = (dsp.clock.phase() - phase_before - expected_step + 0.5)
+                        .rem_euclid(1.0)
+                        - 0.5;
+                    assert!(error.abs() < 1e-12, "{rate} Hz at {i}: {error} cycles");
+                    assert!((output - previous).abs() < 0.15, "{rate} Hz at {i}");
+                }
+                previous = output;
+            }
+        }
+    }
+
+    #[test]
     fn parameters_are_validated_and_active_bypass_transitions_settle() {
         let config = AwSbLppsolaConfig::default();
         for rate in [0, 22_050, 44_099, 96_000] {
@@ -1299,10 +1334,12 @@ mod tests {
     #[test]
     fn scheduler_has_no_steady_state_low_fallback_within_budget() {
         for rate in [44_100, 48_000] {
+            // A full-period symmetric flank must fit the half-rate delay.
+            let symmetric_f0 = if rate == 44_100 { 120.0 } else { 125.0 };
             for (f0, shift, mode) in [
                 (70.0, 12.0, WindowMode::AdaptiveAsymmetric),
                 (75.0, 12.0, WindowMode::AdaptiveAsymmetric),
-                (120.0, 6.0, WindowMode::SymmetricHann),
+                (symmetric_f0, 6.0, WindowMode::SymmetricHann),
             ] {
                 assert_eq!(
                     steady_low_coverage(rate, f0, shift, mode),
@@ -1330,8 +1367,9 @@ mod tests {
                 let run = |sentinel: bool| {
                     let mut dsp = AwSbLppsola::new(48_000, AwSbLppsolaConfig::default()).unwrap();
                     let source = (event as f64 + 22.0) / 2.0;
-                    // The downshift's long left flank forces a deadline before right readiness.
-                    let period = 150.0;
+                    // At this period the upshift becomes resident before its deadline,
+                    // while the wider downshift flank reaches its deadline first.
+                    let period = 135.0;
                     let out = source + FIXED_DELAY_LOW as f64;
                     let slot = source.round() as usize & ALIGN_MASK;
                     dsp.aligned[slot].voicing = 1.0;
@@ -1395,7 +1433,8 @@ mod tests {
         let mut dsp = AwSbLppsola::new(48_000, config).unwrap();
         let pitch = semitones(-6.0);
         let period = 100.0;
-        let source = 250.0;
+        // Fix the grain center relative to the output cursor at tick 399.
+        let source = 460.0 - FIXED_DELAY_LOW as f64;
         let original = |time: u64| 0.05 * (TAU * time as f64 / (period * 2.0)).sin();
         for time in 0..400_u64 {
             dsp.psola.push_periodic_sample(time, original(2 * time));

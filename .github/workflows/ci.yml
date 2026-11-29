@@ -144,6 +144,8 @@ jobs:
           shared-key: dsp-release
       - name: Validate DSP in release mode
         run: cargo test --no-default-features --release --locked
+      - name: Measure AW processing time in 128-frame blocks
+        run: cargo test --no-default-features --release --locked --test aw_sb_lppsola_quality aw_block_timing_distribution -- --ignored --nocapture
       - name: Measure processing time per window and pitch
         run: cargo bench --no-default-features --locked --bench window_settings
       - name: Measure DSP performance

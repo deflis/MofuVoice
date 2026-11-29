@@ -732,14 +732,124 @@ struct Lobe {
     peak: usize,
 }
 
+const AW_COLD_BYPASS_SAMPLES: usize = 64;
+const AW_DRY_TRANSITION_SAMPLES: usize = 24;
+const AW_FULL_WET: usize = AW_DRY_TRANSITION_SAMPLES + FADE_SAMPLES;
+
+struct AwPitch {
+    engine: crate::dsp::aw_sb_lppsola::AwSbLppsola,
+    dry_history: Vec<f64>,
+    dry_cursor: usize,
+    warmup: usize,
+    fade: usize,
+    cold_output: f64,
+    cold_bypass_remaining: usize,
+}
+
+impl AwPitch {
+    fn push(
+        &mut self,
+        sample: f64,
+        dry: f64,
+        ratio: f64,
+        preserve_formants: bool,
+        formant_ratio: f64,
+        active: bool,
+    ) -> f64 {
+        // A cold wet start may be canceled before its first aligned output.
+        // Return from the last rendered value instead of waiting for the delay.
+        if !active && self.fade != 0 && self.warmup <= self.dry_history.len() {
+            self.engine.reset();
+            self.warmup = 0;
+            self.fade = 0;
+            self.cold_bypass_remaining = AW_COLD_BYPASS_SAMPLES;
+        }
+        if self.cold_bypass_remaining != 0 {
+            self.cold_bypass_remaining -= 1;
+            if active {
+                self.push_engine(dry, ratio, preserve_formants, formant_ratio);
+                self.warmup += 1;
+            } else if self.warmup != 0 {
+                self.engine.reset();
+                self.warmup = 0;
+            }
+            if self.cold_bypass_remaining == 0 {
+                return sample;
+            }
+            let blend = self.cold_bypass_remaining as f64 / AW_COLD_BYPASS_SAMPLES as f64;
+            return (self.cold_output * blend + dry * (1.0 - blend)).clamp(-1.0, 1.0);
+        }
+        if !active && self.fade == 0 {
+            if self.warmup != 0 {
+                self.engine.reset();
+                self.warmup = 0;
+            }
+            return sample;
+        }
+
+        let (delayed_dry, wet) = self.push_engine(dry, ratio, preserve_formants, formant_ratio);
+        if self.warmup < self.dry_history.len() {
+            self.warmup += 1;
+            // Cold active construction starts at full wet with the advertised delay.
+            return if self.fade == 0 {
+                sample
+            } else {
+                self.cold_output = wet.clamp(-1.0, 1.0);
+                self.cold_output
+            };
+        }
+
+        // Count the first aligned output as well as the initial history fill.
+        self.warmup = (self.warmup + 1).min(self.dry_history.len() + 1);
+        let fade = if active {
+            let fade = self.fade;
+            self.fade = (fade + 1).min(AW_FULL_WET);
+            fade
+        } else {
+            self.fade -= 1;
+            self.fade
+        };
+        // Keep overlap of unaligned dry taps brief. The wet fade uses aligned taps.
+        let mixed = match fade {
+            0 => return sample,
+            AW_FULL_WET => wet,
+            1..AW_DRY_TRANSITION_SAMPLES => {
+                let t = fade as f64 / AW_DRY_TRANSITION_SAMPLES as f64;
+                let blend = t * t * (3.0 - 2.0 * t);
+                dry * (1.0 - blend) + delayed_dry * blend
+            }
+            fade => {
+                let blend = (fade - AW_DRY_TRANSITION_SAMPLES) as f64 / FADE_SAMPLES as f64;
+                delayed_dry * (1.0 - blend) + wet * blend
+            }
+        };
+        mixed.clamp(-1.0, 1.0)
+    }
+
+    fn push_engine(
+        &mut self,
+        dry: f64,
+        ratio: f64,
+        preserve_formants: bool,
+        formant_ratio: f64,
+    ) -> (f64, f64) {
+        let delayed_dry = self.dry_history[self.dry_cursor];
+        self.dry_history[self.dry_cursor] = dry;
+        self.dry_cursor = (self.dry_cursor + 1) % self.dry_history.len();
+        let wet = self
+            .engine
+            .push(dry, ratio, preserve_formants, formant_ratio);
+        (delayed_dry, wet)
+    }
+}
+
 pub struct PitchShifter {
     math_precision: MathPrecision,
     windows: SpectralWindows,
     custom_fft: Option<crate::dsp::fft::Fft>,
     psola: Option<crate::dsp::psola::PsolaStream>,
     pvsola: Option<crate::dsp::psola::PvsOla>,
-    aw_sb_lppsola: Option<Box<crate::dsp::aw_sb_lppsola::AwSbLppsola>>,
-    aw_sb_lppsola_idle: bool,
+    aw_sb_lppsola: Option<Box<AwPitch>>,
     algorithm: PitchAlgorithm,
     synchronizer: sync::Synchronizer,
     fft: Fft,
@@ -880,17 +990,26 @@ impl PitchShifter {
             pvsola: (algorithm == PitchAlgorithm::Pvsola)
                 .then(|| crate::dsp::psola::PvsOla::new(ratio, preserve_formants, formant_ratio)),
             aw_sb_lppsola: if algorithm == PitchAlgorithm::AwSbLppsola {
-                Some(Box::new(AwSbLppsola::new(
+                let engine = AwSbLppsola::new(
                     sample_rate,
                     AwSbLppsolaConfig {
+                        // PitchShifter owns the bypass transition.
                         enable_unity_bypass: false,
                         ..AwSbLppsolaConfig::default()
                     },
-                )?))
+                )?;
+                Some(Box::new(AwPitch {
+                    dry_history: vec![0.0; engine.latency()],
+                    engine,
+                    dry_cursor: 0,
+                    warmup: 0,
+                    fade: if wet == 0.0 { 0 } else { AW_FULL_WET },
+                    cold_output: 0.0,
+                    cold_bypass_remaining: 0,
+                }))
             } else {
                 None
             },
-            aw_sb_lppsola_idle: true,
             algorithm,
             synchronizer: sync::Synchronizer::new(window),
             fft: Fft::new(),
@@ -1426,6 +1545,16 @@ impl PitchShifter {
         }
     }
 
+    fn advance_ratio(&mut self) {
+        if self.remaining != 0 {
+            self.ratio += self.ratio_step;
+            self.remaining -= 1;
+            if self.remaining == 0 {
+                self.ratio = self.target_ratio;
+            }
+        }
+    }
+
     /// Equal-length blocks; callback storage and FFT tables are never allocated here.
     pub fn process_block(&mut self, input: &[f64], output: &mut [f64]) {
         let window = self.windows.analysis;
@@ -1437,19 +1566,20 @@ impl PitchShifter {
         assert_eq!(input.len(), output.len());
         for (&sample, out) in input.iter().zip(output) {
             let dry = if sample.is_finite() { sample } else { 0.0 };
+            if let Some(aw) = &mut self.aw_sb_lppsola {
+                *out = aw.push(
+                    sample,
+                    dry,
+                    self.ratio,
+                    self.preserve_formants,
+                    self.formant_ratio,
+                    self.target_wet != 0.0,
+                );
+                self.advance_ratio();
+                continue;
+            }
             let mut wet_ready = true;
-            let wet = if let Some(aw) = &mut self.aw_sb_lppsola {
-                if self.wet == 0.0 && self.target_wet == 0.0 {
-                    if !self.aw_sb_lppsola_idle {
-                        aw.reset();
-                        self.aw_sb_lppsola_idle = true;
-                    }
-                    dry
-                } else {
-                    self.aw_sb_lppsola_idle = false;
-                    aw.push(dry, self.ratio, self.preserve_formants, self.formant_ratio)
-                }
-            } else {
+            let wet = {
                 let pvsola_wet = self.pvsola.as_mut().map(|pvsola| {
                     wet_ready = pvsola.ready();
                     if self.ratio == 1.0 && self.formant_ratio == 1.0 {
@@ -1478,13 +1608,7 @@ impl PitchShifter {
                 self.output[self.clock] = 0.0;
                 wet
             };
-            if self.remaining != 0 {
-                self.ratio += self.ratio_step;
-                self.remaining -= 1;
-                if self.remaining == 0 {
-                    self.ratio = self.target_ratio;
-                }
-            }
+            self.advance_ratio();
             let step = 1.0 / FADE_SAMPLES as f64;
             if self.wet < self.target_wet && wet_ready {
                 self.wet = (self.wet + step).min(self.target_wet);
@@ -1497,9 +1621,6 @@ impl PitchShifter {
             } else {
                 (dry * (1.0 - self.wet) + wet * self.wet).clamp(-1.0, 1.0)
             };
-            if self.aw_sb_lppsola.is_some() {
-                continue;
-            }
             self.clock = (self.clock + 1) & output_mask;
             self.until_frame -= 1;
             if self.until_frame == 0 {

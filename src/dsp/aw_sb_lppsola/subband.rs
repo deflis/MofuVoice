@@ -17,7 +17,7 @@ use std::f64::consts::{PI, TAU};
 
 /// Odd FIR length for the primary 2:1 halfband; group delay `M = (FIR_TAPS - 1) / 2`.
 const FIR_TAPS: usize = 47;
-const FIR_RADIUS: usize = (FIR_TAPS - 1) / 2;
+pub(crate) const FIR_RADIUS: usize = (FIR_TAPS - 1) / 2;
 /// Cutoff as a fraction of the stage sample rate: `0.45 * fs_out / fs_in` for 2:1.
 const FIR_CUTOFF: f64 = 0.225;
 /// Low-rate history length for the polyphase interpolator.

@@ -10,9 +10,9 @@ const MIN_LOW_SAMPLE_RATE: f64 = 16_000.0;
 const MAX_LOW_SAMPLE_RATE: f64 = 26_000.0;
 
 /// Minimum supported fundamental frequency (Hz).
-const MIN_F0_HZ: f64 = 70.0;
+pub(super) const MIN_F0_HZ: f64 = 55.0;
 /// Maximum supported fundamental frequency (Hz).
-const MAX_F0_HZ: f64 = 1_000.0;
+pub(super) const MAX_F0_HZ: f64 = 1_000.0;
 
 /// Length of the low-delay 2x anti-alias FIR decimator (group delay = 4 low-rate samples).
 const DECIM_TAPS: usize = 9;
@@ -31,15 +31,18 @@ const GCI_LOOKAHEAD_SAMPLES: usize = 3;
 const GCI_EARLY_CONFIRM_MARGIN: u64 = 6;
 /// Confirmation margin (in low-rate samples) after a strong onset peak during cold start.
 const GCI_ONSET_CONFIRM_MARGIN: u64 = 4;
+/// Amplitude floor for voiced residual peaks. LPC can leave a low-amplitude
+/// excitation even when the input has strong periodicity.
+const GCI_MIN_RESIDUAL_AMP: f64 = 1e-7;
 /// Maximum tolerated forward timestamp step before treating the stream as discontinuous
 /// and resetting/reacquiring cleanly.
 const GCI_MAX_CONTIGUOUS_GAP: u64 = 6;
 
 /// Power-of-two ring buffer length for low-rate LPC residual history.
-/// 1024 samples covers ~42.7 ms at 24 kHz (~3 cycles at 70 Hz).
+/// 1024 samples covers ~42.7 ms at 24 kHz (>2 cycles at 55 Hz).
 const GCI_RING_LEN: usize = 1024;
 const GCI_RING_MASK: usize = GCI_RING_LEN - 1;
-/// Fixed maximum pulse template capacity covering 70 Hz cycles.
+/// Fixed capacity for the GCI-centered pulse template.
 const GCI_TEMPLATE_LEN: usize = 512;
 const GCI_TEMPLATE_CENTER: usize = GCI_TEMPLATE_LEN / 2;
 /// Maximum consecutive predicted fallback cycles before resetting GCI tracking.
@@ -54,7 +57,7 @@ const MAX_EARLY_EVALS_PER_WINDOW: u8 = 3;
 pub(crate) struct F0Estimate {
     /// Estimated fundamental period in low-rate samples (e.g. at 24 kHz or 22.05 kHz).
     pub period_low: f64,
-    /// Estimated fundamental frequency in Hz (70.0..=1000.0 when voiced).
+    /// Estimated fundamental frequency in Hz (55.0..=1000.0 when voiced).
     pub f0_hz: f64,
     /// Voicing confidence in [0.0, 1.0], distinct from GCI confidence.
     pub voicing_confidence: f64,
@@ -101,7 +104,7 @@ fn validate_low_sample_rate(low_sample_rate: f64) -> Result<(), &'static str> {
 
 /// Build a normalized symmetric 9-tap Hamming-windowed sinc lowpass FIR for 2x decimation.
 /// Cutoff is `0.16 * low_sample_rate`, which equals `0.32 * f0_rate` (`0.64 * f0_nyquist`),
-/// keeping 70..1000 Hz and its lower harmonics flat while attenuating aliasing energy and
+/// keeping 55..1000 Hz and its lower harmonics flat while attenuating aliasing energy and
 /// smoothing half-sample CMNDF dips.
 fn build_decim_fir() -> [f64; DECIM_TAPS] {
     let mut coeffs = [0.0_f64; DECIM_TAPS];
@@ -154,32 +157,38 @@ fn catmull_rom(ym1: f64, y0: f64, y1: f64, y2: f64, f: f64) -> f64 {
 }
 
 #[test]
-fn cached_fractional_stencils_preserve_difference_bits() {
+fn cached_fractional_stencils_match_scalar_difference() {
     let work: Vec<_> = (0..128)
         .map(|i| (f64::from(i) * 1.731).sin() * 0.12)
         .collect();
-    let mut cubic = [[0.0; 4]; 125];
+    let mut cubic = std::array::from_fn(|_| vec![0.0; 125]);
     F0Estimator::prepare_cubic(&work, &mut cubic);
     let base = 64;
-    let span = 64;
-    for lag in [2.0_f64, 2.125, 7.0, 8.73, 55.001, 62.0] {
-        let mut error = 0.0;
-        let mut ref_energy = 0.0;
-        let mut lag_energy = 0.0;
-        let whole = lag.floor() as usize;
-        let fraction = lag - whole as f64;
-        for j in 0..span {
-            let r = work[base + j];
-            let p = base + j - whole;
-            let l = catmull_rom(work[p + 1], work[p], work[p - 1], work[p - 2], fraction);
-            let delta = r - l;
-            error += delta * delta;
-            ref_energy += r * r;
-            lag_energy += l * l;
+    for span in [63, 64] {
+        for lag in [2.0_f64, 2.125, 7.0, 8.73, 55.001, 62.0] {
+            let mut error = 0.0;
+            let mut ref_energy = 0.0;
+            let mut lag_energy = 0.0;
+            let whole = lag.floor() as usize;
+            let fraction = lag - whole as f64;
+            for j in 0..span {
+                let r = work[base + j];
+                let p = base + j - whole;
+                let l = catmull_rom(work[p + 1], work[p], work[p - 1], work[p - 2], fraction);
+                let delta = r - l;
+                error += delta * delta;
+                ref_energy += r * r;
+                lag_energy += l * l;
+            }
+            let expected = (error / (ref_energy + lag_energy)).min(2.0);
+            let actual = F0Estimator::eval_frac_diff(&work, &cubic, base, span, lag);
+            assert!((actual - expected).abs() < 1e-14);
+            let start = base - whole - 2;
+            let delayed = cubic.each_ref().map(|c| &c[start..start + span]);
+            let portable =
+                F0Estimator::fractional_difference(&work[base..base + span], delayed, fraction);
+            assert_eq!(actual.to_bits(), portable.to_bits());
         }
-        let expected = (error / (ref_energy + lag_energy)).min(2.0);
-        let actual = F0Estimator::eval_frac_diff(&work, &cubic, base, span, lag);
-        assert_eq!(actual.to_bits(), expected.to_bits());
     }
 }
 
@@ -240,8 +249,8 @@ pub(crate) struct F0Estimator {
 
     work_audio: Vec<f64>,
     work_res: Vec<f64>,
-    cubic_audio: Vec<[f64; 4]>,
-    cubic_res: Vec<[f64; 4]>,
+    cubic_audio: [Vec<f64>; 4],
+    cubic_res: [Vec<f64>; 4],
     cmndf_audio: Vec<f64>,
     cmndf_res: Vec<f64>,
     cmndf_combined: Vec<f64>,
@@ -269,7 +278,7 @@ impl F0Estimator {
         // 2 extra samples of past padding ensure 4-point Catmull-Rom interpolation
         // at lag <= max_lag_eval is always strictly in bounds.
         let ref_base = max_lag_eval + 2;
-        // 15 ms integration window, guaranteed to exceed max_lag across 16..=26 kHz.
+        // Integrate for at least 15 ms and include a full cycle at the pitch floor.
         let window_len = ((f0_rate * 0.015).round() as usize).max(max_lag + 4);
         let buf_len = window_len + ref_base;
         let hop_f0 = ((f0_rate * 0.0025).round() as usize).max(1);
@@ -299,8 +308,8 @@ impl F0Estimator {
             hop_counter: 0,
             work_audio: vec![0.0; buf_len],
             work_res: vec![0.0; buf_len],
-            cubic_audio: vec![[0.0; 4]; buf_len - 3],
-            cubic_res: vec![[0.0; 4]; buf_len - 3],
+            cubic_audio: std::array::from_fn(|_| vec![0.0; buf_len - 3]),
+            cubic_res: std::array::from_fn(|_| vec![0.0; buf_len - 3]),
             cmndf_audio: vec![1.0; max_lag_eval + 1],
             cmndf_res: vec![1.0; max_lag_eval + 1],
             cmndf_combined: vec![1.0; max_lag_eval + 1],
@@ -461,15 +470,59 @@ impl F0Estimator {
         window_len: usize,
         cmndf: &mut [f64],
     ) -> f64 {
-        cmndf[0] = 1.0;
+        let reference = &work[ref_base..ref_base + window_len];
+        let lag_range = min_lag..=max_lag;
+        let history = &work[ref_base - max_lag_eval..ref_base + window_len - 1];
+        let curve = &mut cmndf[..=max_lag_eval];
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 support was detected on the current host.
+            return unsafe { Self::cmndf_avx2(reference, history, lag_range, curve) };
+        }
+        Self::cmndf(reference, history, lag_range, curve)
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[target_feature(enable = "avx2")]
+    unsafe fn cmndf_avx2(
+        reference: &[f64],
+        history: &[f64],
+        lag_range: std::ops::RangeInclusive<usize>,
+        curve: &mut [f64],
+    ) -> f64 {
+        // AVX2 target feature lets LLVM widen the portable 4-lane loop.
+        Self::cmndf(reference, history, lag_range, curve)
+    }
+
+    #[inline(always)]
+    fn cmndf(
+        reference: &[f64],
+        history: &[f64],
+        lag_range: std::ops::RangeInclusive<usize>,
+        curve: &mut [f64],
+    ) -> f64 {
+        curve[0] = 1.0;
         let mut running_sum = 0.0;
         let mut min_val = 1.0_f64;
+        const LANES: usize = 4;
+        let (reference_chunks, tail) = reference.as_chunks::<LANES>();
 
-        for tau in 1..=max_lag_eval {
-            let mut diff_sum = 0.0;
-            let ref_slice = &work[ref_base..ref_base + window_len];
-            let lag_slice = &work[ref_base - tau..ref_base - tau + window_len];
-            for (&r, &l) in ref_slice.iter().zip(lag_slice.iter()) {
+        for (offset, (value, delayed)) in curve[1..]
+            .iter_mut()
+            .zip(history.windows(reference.len()).rev())
+            .enumerate()
+        {
+            let tau = offset + 1;
+            let (delayed_chunks, delayed_tail) = delayed.as_chunks::<LANES>();
+            let mut diff = [0.0; LANES];
+            for (r, l) in reference_chunks.iter().zip(delayed_chunks) {
+                for lane in 0..LANES {
+                    let d = r[lane] - l[lane];
+                    diff[lane] += d * d;
+                }
+            }
+            let mut diff_sum: f64 = diff.into_iter().sum();
+            for (&r, &l) in tail.iter().zip(delayed_tail) {
                 let d = r - l;
                 diff_sum += d * d;
             }
@@ -479,8 +532,8 @@ impl F0Estimator {
             } else {
                 (diff_sum * (tau as f64) / running_sum).min(2.0)
             };
-            cmndf[tau] = val;
-            if (min_lag..=max_lag).contains(&tau) && val < min_val {
+            *value = val;
+            if lag_range.contains(&tau) && val < min_val {
                 min_val = val;
             }
         }
@@ -500,9 +553,11 @@ impl F0Estimator {
         (y1 + b * delta + a * delta * delta).clamp(0.0, 2.0)
     }
 
-    fn prepare_cubic(work: &[f64], output: &mut [[f64; 4]]) {
-        for (taps, coefficients) in work.windows(4).zip(output) {
-            *coefficients = catmull_rom_coefficients(taps[3], taps[2], taps[1], taps[0]);
+    fn prepare_cubic(work: &[f64], output: &mut [Vec<f64>; 4]) {
+        let [c0, c1, c2, c3] = output;
+        for (i, taps) in work.windows(4).enumerate() {
+            [c0[i], c1[i], c2[i], c3[i]] =
+                catmull_rom_coefficients(taps[3], taps[2], taps[1], taps[0]);
         }
     }
 
@@ -510,7 +565,7 @@ impl F0Estimator {
     /// interpolation so half-integer fundamentals are evaluated without integer-grid bias.
     fn eval_frac_diff(
         work: &[f64],
-        cubic: &[[f64; 4]],
+        cubic: &[Vec<f64>; 4],
         ref_base: usize,
         window_len: usize,
         lag: f64,
@@ -520,17 +575,61 @@ impl F0Estimator {
         let m = clamped_lag.floor() as usize;
         let f = clamped_lag - (m as f64);
 
-        let mut diff_sum = 0.0;
-        let mut e_ref = 0.0;
-        let mut e_lag = 0.0;
         let reference = &work[ref_base..ref_base + window_len];
         let start = ref_base - m - 2;
-        let delayed = &cubic[start..start + window_len];
-        // Slice the four taps once. The original accumulation order is retained.
-        for (&r, &[c0, c1, c2, c3]) in reference.iter().zip(delayed) {
-            let l = c0 + f * (c1 + f * (c2 + f * c3));
-            let d = r - l;
-            diff_sum += d * d;
+        let delayed = cubic.each_ref().map(|c| &c[start..start + window_len]);
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 support was detected on the current host.
+            return unsafe { Self::fractional_difference_avx2(reference, delayed, f) };
+        }
+        Self::fractional_difference(reference, delayed, f)
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[target_feature(enable = "avx2")]
+    unsafe fn fractional_difference_avx2(
+        reference: &[f64],
+        delayed: [&[f64]; 4],
+        fraction: f64,
+    ) -> f64 {
+        // AVX2 target feature lets LLVM widen the portable 4-lane loop.
+        Self::fractional_difference(reference, delayed, fraction)
+    }
+
+    #[inline(always)]
+    fn fractional_difference(reference: &[f64], [c0, c1, c2, c3]: [&[f64]; 4], f: f64) -> f64 {
+        // Independent accumulators allow vectorization of the Horner evaluations and
+        // avoid serial floating-point addition across adjacent samples.
+        const LANES: usize = 4;
+        let mut diff = [0.0; LANES];
+        let mut ref_energy = [0.0; LANES];
+        let mut lag_energy = [0.0; LANES];
+        let (reference_chunks, tail) = reference.as_chunks::<LANES>();
+        let [c0_chunks, c1_chunks, c2_chunks, c3_chunks] =
+            [c0, c1, c2, c3].map(|c| c.as_chunks::<LANES>().0);
+        for (r, (((a, b), c), d)) in reference_chunks.iter().zip(
+            c0_chunks
+                .iter()
+                .zip(c1_chunks)
+                .zip(c2_chunks)
+                .zip(c3_chunks),
+        ) {
+            for lane in 0..LANES {
+                let l = a[lane] + f * (b[lane] + f * (c[lane] + f * d[lane]));
+                let delta = r[lane] - l;
+                diff[lane] += delta * delta;
+                ref_energy[lane] += r[lane] * r[lane];
+                lag_energy[lane] += l * l;
+            }
+        }
+        let mut diff_sum: f64 = diff.into_iter().sum();
+        let mut e_ref: f64 = ref_energy.into_iter().sum();
+        let mut e_lag: f64 = lag_energy.into_iter().sum();
+        for (i, &r) in (reference.len() - tail.len()..).zip(tail) {
+            let l = c0[i] + f * (c1[i] + f * (c2[i] + f * c3[i]));
+            let delta = r - l;
+            diff_sum += delta * delta;
             e_ref += r * r;
             e_lag += l * l;
         }
@@ -1250,13 +1349,11 @@ impl F0Estimator {
             }
         }
 
-        // Compute raw periodicity confidence from the winning candidate's periodicity error.
-        let win_tau = (lag_f0.round() as usize).clamp(self.min_lag, self.max_lag);
-        let err_for_conf = d_refined
-            .min(best.d_frac)
-            .min(best.y_cmndf)
-            .min(self.cmndf_combined[win_tau]);
-        let raw_periodicity = ((UNVOICED_CMNDF - err_for_conf) / UNVOICED_CMNDF).clamp(0.0, 1.0);
+        // CMNDF ranks candidates well, but its cumulative denominator can give
+        // noise an artificially low score at long lags. Base voicing confidence
+        // on the symmetric energy-normalized difference at the refined period.
+        const MAX_VOICING_DIFF: f64 = 0.48;
+        let raw_periodicity = ((MAX_VOICING_DIFF - d_refined) / MAX_VOICING_DIFF).clamp(0.0, 1.0);
         let raw_conf = raw_periodicity * energy_gate;
 
         let alpha = if raw_conf >= self.smoothed_confidence {
@@ -2054,7 +2151,7 @@ impl GciDetector {
                     if eval_time >= win_confirm && early_evals < MAX_EARLY_EVALS_PER_WINDOW {
                         let confirm_end = eval_time - GCI_EARLY_CONFIRM_MARGIN;
                         let scan_from = next_early_check.max(win.win_start);
-                        let min_early_amp = (0.45 * self.recent_peak_amp).max(1e-5);
+                        let min_early_amp = (0.45 * self.recent_peak_amp).max(GCI_MIN_RESIDUAL_AMP);
                         let polarity = self.dominant_polarity;
                         if scan_from <= confirm_end {
                             for t in scan_from..=confirm_end {
@@ -2120,7 +2217,6 @@ impl GciDetector {
         best_peak: &mut Option<(u64, f64)>,
         f0: &F0Estimate,
     ) -> Option<GciMark> {
-        const MIN_SEED_AMP: f64 = 1e-5;
         const MIN_HISTORY_SAMPLES: usize = 32;
 
         if eval_time < start_time.saturating_add(GCI_ONSET_CONFIRM_MARGIN) {
@@ -2141,7 +2237,7 @@ impl GciDetector {
                 }
                 let r = self.sample_at(t);
                 let a_cur = r.abs();
-                if a_cur <= MIN_SEED_AMP {
+                if a_cur <= GCI_MIN_RESIDUAL_AMP {
                     continue;
                 }
                 let a_prev = self.sample_before(t).abs();
@@ -2229,8 +2325,6 @@ impl GciDetector {
         max_onset_delay: f64,
         f0: &F0Estimate,
     ) -> Option<GciMark> {
-        const MIN_SEED_AMP: f64 = 1e-5;
-
         let t0 = f0
             .period_low
             .clamp(self.min_period_low, self.max_period_low);
@@ -2277,7 +2371,7 @@ impl GciDetector {
             }
             let r = self.sample_at(t);
             let a_cur = r.abs();
-            if a_cur <= MIN_SEED_AMP {
+            if a_cur <= GCI_MIN_RESIDUAL_AMP {
                 continue;
             }
             let a_prev = self.sample_before(t).abs();
@@ -2392,7 +2486,6 @@ impl GciDetector {
         f0: &F0Estimate,
         early_mode: bool,
     ) -> Option<(TrackedCandidate, f64)> {
-        const MIN_RESIDUAL_AMP: f64 = 1e-5;
         const W_PEAK: f64 = 0.50;
         const W_CORR: f64 = 0.35;
         const W_TIMING: f64 = 0.25;
@@ -2476,7 +2569,7 @@ impl GciDetector {
             }
             let r_cur = self.sample_at(t);
             let abs_amp = r_cur.abs();
-            if abs_amp <= MIN_RESIDUAL_AMP || abs_amp < 0.18 * self.recent_peak_amp {
+            if abs_amp <= GCI_MIN_RESIDUAL_AMP || abs_amp < 0.18 * self.recent_peak_amp {
                 continue;
             }
             if !self.is_local_peak(t, polarity) {
@@ -2814,7 +2907,9 @@ mod tests {
 
     #[test]
     fn f0_accuracy_across_full_range() {
-        let freqs = [70.0, 100.0, 150.0, 250.0, 400.0, 800.0, 1_000.0];
+        let freqs = [
+            55.0, 60.0, 65.0, 70.0, 100.0, 150.0, 250.0, 400.0, 800.0, 1_000.0,
+        ];
         let rates = [24_000.0, 22_050.0];
 
         for &sr in &rates {

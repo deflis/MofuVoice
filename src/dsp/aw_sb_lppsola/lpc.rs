@@ -57,6 +57,10 @@ const SILENCE_ENERGY_FLOOR: f64 = 1e-24;
 /// White-noise diagonal stabilization added to autocorrelation R[0].
 const WHITE_NOISE_FLOOR: f64 = 1e-12;
 
+/// Relative diagonal load for low-band LPC. This limits narrow spectral peaks
+/// fitted to individual harmonics and keeps the periodic residual observable.
+const LPC_DIAGONAL_LOAD: f64 = 1e-5;
+
 /// Ridge stabilization for the residual-weighted Gram matrix in Weighted LPC.
 const WEIGHTED_GRAM_RIDGE: f64 = 1e-8;
 
@@ -431,7 +435,7 @@ impl LpcAnalyzer {
         }
 
         // Compute autocorrelation R[0..=P] with white-noise floor stabilization.
-        self.autocorr[0] = energy * (1.0 + WHITE_NOISE_FLOOR) + WHITE_NOISE_FLOOR * energy.min(1.0);
+        self.autocorr[0] = energy * (1.0 + LPC_DIAGONAL_LOAD) + WHITE_NOISE_FLOOR * energy.min(1.0);
         for lag in 1..=LPC_ORDER {
             let mut sum = 0.0;
             for n in lag..win_len {
@@ -1594,14 +1598,22 @@ impl LspSmoother {
         })
     }
 
-    pub(crate) fn reset(&mut self, mut initial: LspFreqs) -> Result<(), &'static str> {
-        validate_lsp(&initial)?;
-        constrain_lsp(&mut initial, self.min_spacing)?;
+    pub(crate) fn reset_to_initial(&mut self) {
+        self.hold(LspFreqs::uniform());
+    }
+
+    fn hold(&mut self, initial: LspFreqs) {
         self.current = initial;
         self.start = initial;
         self.target = initial;
         self.ramp_samples = 1;
         self.elapsed = 1;
+    }
+
+    pub(crate) fn reset(&mut self, mut initial: LspFreqs) -> Result<(), &'static str> {
+        validate_lsp(&initial)?;
+        constrain_lsp(&mut initial, self.min_spacing)?;
+        self.hold(initial);
         Ok(())
     }
 
@@ -1633,13 +1645,17 @@ impl LspSmoother {
         let alpha = self.elapsed as f64 / self.ramp_samples as f64;
         let max_delta = self.max_slew_per_sample * steps as f64;
 
+        let mut candidate = self.current;
         for i in 0..LPC_ORDER {
             let desired = (1.0 - alpha) * self.start.omega[i] + alpha * self.target.omega[i];
             let step = (desired - self.current.omega[i]).clamp(-max_delta, max_delta);
-            self.current.omega[i] += step;
+            candidate.omega[i] += step;
         }
-        project_nondecreasing_lsp(&mut self.current, self.min_spacing)
-            .expect("LspSmoother internal invariant guarantees valid in-domain LSPs");
+        if project_nondecreasing_lsp(&mut candidate, self.min_spacing).is_ok() {
+            self.current = candidate;
+        } else {
+            self.hold(self.current);
+        }
         self.current
     }
 
@@ -1649,15 +1665,30 @@ impl LspSmoother {
     }
 
     /// Advances one sample and converts the smoothed LSP vector to conditioned LPC coefficients.
-    pub(crate) fn next_lpc(&mut self) -> LpcCoeffs {
-        let lsp = self.advance(1);
-        lsp_to_lpc(&lsp).expect("LspSmoother internal invariant guarantees valid LSPs")
+    #[cfg(test)]
+    fn next_lpc(&mut self) -> Result<LpcCoeffs, &'static str> {
+        lsp_to_lpc(&self.advance(1))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn smoother_discards_unprojectable_update_and_accepts_next_target() {
+        let mut smoother = LspSmoother::new(0.01, DEFAULT_MIN_LSP_SPACING).unwrap();
+        let previous = smoother.current();
+        let mut next = previous;
+        next.omega[0] += 0.01;
+        smoother.set_target(next, 32).unwrap();
+        smoother.target.omega[0] = f64::NAN;
+
+        assert_eq!(smoother.advance(32), previous);
+        assert_eq!(smoother.advance(32), previous);
+        smoother.set_target(next, 32).unwrap();
+        assert_eq!(smoother.advance(32), next);
+    }
 
     const TEST_SR: f64 = 24_000.0;
     const TEST_SR_22K: f64 = 22_050.0;
@@ -2279,7 +2310,7 @@ mod tests {
                 smoother.set_target(lsp_a, 240).unwrap();
             }
 
-            let coeffs = smoother.next_lpc();
+            let coeffs = smoother.next_lpc().unwrap();
             let t = n as f64 / TEST_SR;
             lcg = lcg.wrapping_mul(6364136223846793005).wrapping_add(1);
             let noise = ((lcg >> 11) as f64 / (1u64 << 53) as f64 - 0.5) * 0.02;
@@ -2568,7 +2599,7 @@ mod tests {
                     let next = warped_lsps[(n / 32) % warped_lsps.len()];
                     smoother.set_target(next, 16).unwrap();
                 }
-                let coeffs = smoother.next_lpc();
+                let coeffs = smoother.next_lpc().unwrap();
                 let exc = if n < 1200 {
                     if n.is_multiple_of(60) {
                         0.08

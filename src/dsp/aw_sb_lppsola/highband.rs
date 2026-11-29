@@ -3,6 +3,8 @@
 //! Shares low-band F0 / GCI / synthesis marks (converted to full-rate fractional
 //! timestamps). Does not run an independent high-band F0 estimator.
 
+use super::f0_gci::{MAX_F0_HZ, MIN_F0_HZ};
+
 const RING: usize = 16384;
 const RING_MASK: usize = RING - 1;
 const UNITY_EPS: f64 = 1e-12;
@@ -26,9 +28,6 @@ const LEFT_FRAC: f64 = 0.7;
 const RIGHT_FRAC: f64 = 0.3;
 /// Correlation window length as a fraction of the source period.
 const CORR_FRAC: f64 = 0.4;
-/// Supported F0 range used to bound high-band periods (design §2).
-const MIN_F0_HZ: f64 = 70.0;
-const MAX_F0_HZ: f64 = 1000.0;
 /// Pitch-ratio envelope around ±12 semitones with a small margin.
 const MIN_PITCH_RATIO: f64 = 0.45;
 const MAX_PITCH_RATIO: f64 = 2.25;
@@ -377,10 +376,7 @@ impl HighBandProcessor {
         }
         let expected = mark.source_period_high / mark.pitch_ratio;
         let denom = expected.abs().max(1e-12);
-        if (mark.synthesis_period_high - expected).abs() / denom > SYNTH_PERIOD_TOL {
-            return false;
-        }
-        true
+        (mark.synthesis_period_high - expected).abs() / denom <= SYNTH_PERIOD_TOL
     }
 
     fn dry_sample(&self, output_time_high: u64) -> f64 {
