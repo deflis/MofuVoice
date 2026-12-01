@@ -138,7 +138,7 @@ fn time_hops(input: &[f32], mode: Mode, pitch: f64) -> [f64; 5] {
     let mut output = [0.0; H];
     let mut timings = Vec::with_capacity(TIMED_HOPS);
     let warmup = WARMUP.div_ceil(H);
-    for (i, hop) in input.chunks_exact(H).enumerate() {
+    for (i, hop) in input.as_chunks::<H>().0.iter().enumerate() {
         let start = Instant::now();
         engine.process(hop, &mut output).unwrap();
         let elapsed = start.elapsed();

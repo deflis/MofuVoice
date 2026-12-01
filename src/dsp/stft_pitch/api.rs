@@ -37,7 +37,10 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match *self {
             Self::UnsupportedSampleRate(rate) => {
-                write!(f, "asymmetric STFT requires {SAMPLE_RATE} Hz, received {rate} Hz")
+                write!(
+                    f,
+                    "asymmetric STFT requires {SAMPLE_RATE} Hz, received {rate} Hz"
+                )
             }
             Self::BlockLengthMismatch { input, output } => {
                 write!(
@@ -45,7 +48,9 @@ impl std::fmt::Display for Error {
                     "input has {input} samples and output has {output} samples"
                 )
             }
-            Self::SampleTimeOverflow => f.write_str("asymmetric STFT absolute sample time overflow"),
+            Self::SampleTimeOverflow => {
+                f.write_str("asymmetric STFT absolute sample time overflow")
+            }
             Self::InvalidParameter(name) => write!(f, "invalid asymmetric STFT parameter: {name}"),
         }
     }

@@ -86,10 +86,7 @@ fn regression_recovers_low_f0_am_fm_and_reports_both_solvers() {
     );
     assert!(diagnostics.weighted_rms < 1e-14);
     assert!(svd_weighted_rms < 1e-14);
-    for (model, (qr, svd)) in models
-        .iter()
-        .zip(fit.harmonics.iter().zip(svd_reference))
-    {
+    for (model, (qr, svd)) in models.iter().zip(fit.harmonics.iter().zip(svd_reference)) {
         for (&expected, (&qr, &svd)) in model
             .coefficients
             .iter()
@@ -158,13 +155,8 @@ fn ill_conditioned_orders_degrade_and_invalid_data_is_rejected() {
             ..model.carrier
         },
     ];
-    let (fit, diagnostics, _, _) = regression
-        .compare_solvers(view, &close, AM, None)
-        .unwrap();
-    assert!(
-        diagnostics.requested_condition > 1e6,
-        "{diagnostics:?}"
-    );
+    let (fit, diagnostics, _, _) = regression.compare_solvers(view, &close, AM, None).unwrap();
+    assert!(diagnostics.requested_condition > 1e6, "{diagnostics:?}");
     assert_eq!(diagnostics.order, Order::Stationary);
     assert!(fit.harmonics.iter().all(|model| model.valid()));
     assert!(matches!(
