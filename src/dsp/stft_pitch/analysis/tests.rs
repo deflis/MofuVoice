@@ -214,6 +214,48 @@ fn low_f0_and_even_dominance_resist_false_selected_octaves() {
 }
 
 #[test]
+fn dense_low_f0_harmonics_keep_peak_confidence() {
+    let windows = Windows::new();
+    let f0 = 60.0;
+    // Glottal pulse train: equal amplitudes with aligned phases.
+    let input: Vec<_> = (0..N + 16 * H)
+        .map(|n| {
+            (1..=40)
+                .map(|h| 0.05 * (TAU * f64::from(h) * f0 * n as f64 / RATE).cos())
+                .sum::<f64>()
+        })
+        .collect();
+    let mut analysis = Analysis::new();
+    let mut previous_failed = false;
+    let mut failed_hops = 0;
+    for end in (N..=input.len()).step_by(H) {
+        let o = analyze(
+            &mut analysis,
+            &input,
+            end,
+            ShortWindow::Samples512,
+            &windows,
+        );
+        let mut failed = false;
+        for h in 2..=39 {
+            let hz = f64::from(h) * f0;
+            let peak = o
+                .long_peaks
+                .iter()
+                .find(|p| (p.spectral_hz - hz).abs() < 0.25 * f0)
+                .unwrap_or_else(|| panic!("harmonic {h} missing at {end}"));
+            assert!(peak.confidence > 0.25, "harmonic {h} at {end}: {peak:?}");
+            failed |= peak.confidence <= 0.35;
+        }
+        // A single dropped hop is bridged by track release.
+        assert!(!(failed && previous_failed), "consecutive drops at {end}");
+        previous_failed = failed;
+        failed_hops += usize::from(failed);
+    }
+    assert!(failed_hops <= 3, "{failed_hops} hops below threshold");
+}
+
+#[test]
 fn chirp_tracks_separate_observation_time_from_prediction() {
     let windows = Windows::new();
     let (start, slope) = (110.0, 350.0);

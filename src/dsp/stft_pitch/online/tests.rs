@@ -142,7 +142,11 @@ fn formant_only_keeps_pitch_and_changes_tracked_amplitudes() {
         let before = amplitude(original, 1200.0);
         let after = amplitude(steady, 1200.0);
         eprintln!("{mode:?}: formant-only at 1200 Hz {before:.5} -> {after:.5}");
-        assert!(after < before - 0.002, "{mode:?}");
+        // Formant 1.3 should pull the 1200 Hz peak down toward ~923 Hz (~-3 dB).
+        assert!(
+            after < before * 0.85,
+            "{mode:?}: formant attenuation too weak {before:.5} -> {after:.5}"
+        );
         assert!(amplitude(steady, 1_250.0) < 0.015, "{mode:?}");
     }
 }

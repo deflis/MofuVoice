@@ -6,16 +6,17 @@ use std::{
 
 use crate::dsp::complex::Complex;
 
+#[cfg(test)]
+use super::api::{Render, Synthesis};
 use super::{
     api::{Frame, BINS, H, K},
     time::FFT_ORIGIN,
 };
-#[cfg(test)]
-use super::api::{Render, Synthesis};
 
 const NYQUIST: usize = BINS - 1;
 const RADIUS: isize = 8;
-const EDGE_TAPER: f64 = 8.0;
+/// Nyquist-side rolloff width in bins, matching Path B's alias transition.
+const ALIAS_TRANSITION: f64 = 8.0;
 
 /// All frequencies and ROI widths are on the K-point bin grid. Input phase
 /// is measured at the frame's FFT origin. Activity controls the partition
@@ -208,7 +209,7 @@ impl PathA {
     pub(super) fn shift(
         &mut self,
         bins: &mut [Complex; BINS],
-        ratio: f64,
+        _ratio: f64,
         peaks: &[Peak],
         periodic: Option<&[f64; BINS]>,
         roi_gain: impl Fn(f64, f64) -> f64,
@@ -223,27 +224,21 @@ impl PathA {
         }
         for (peak, phase) in peaks.iter().zip(&self.phases) {
             let target = phase.target_bin;
-            let gain = if ratio == 1.0 { 1.0 } else { edge_gain(target) };
             let support = peak.support();
-            if gain == 0.0 || support.is_empty() || peak.activity == 0.0 {
+            if support.is_empty() || peak.activity == 0.0 {
                 continue;
             }
             let shift = target - peak.local_bin;
             let rotation = wrap_phase(phase.output_phase - peak.input_phase);
             if shift.fract() == 0.0 {
                 let shift = shift as isize;
-                let rotor = Complex::polar(gain, rotation);
+                let rotor = Complex::polar(1.0, rotation);
                 for k in support {
                     let dest = k as isize + shift;
                     if (1..NYQUIST as isize).contains(&dest) {
-                        let edge = if ratio == 1.0 {
-                            1.0
-                        } else {
-                            edge_gain(dest as f64)
-                        };
                         let weight = self.weights[k]
                             * peak.weight(k)
-                            * edge
+                            * edge_gain(dest as f64)
                             * roi_gain(dest as f64, shift as f64);
                         accumulate(
                             &mut bins[dest as usize],
@@ -266,7 +261,7 @@ impl PathA {
             }
             let whole = shift.ceil() as isize;
             let weights = sinc_weights(whole as f64 - shift);
-            let rotor = Complex::polar(gain, rotation - shift * self.slope);
+            let rotor = Complex::polar(1.0, rotation - shift * self.slope);
             let first = (support.start as isize + whole - RADIUS).max(1);
             let end = (support.end as isize + whole + RADIUS - 1).min(NYQUIST as isize);
             for dest in first..end {
@@ -295,8 +290,9 @@ fn raised_cosine(position: f64) -> f64 {
     0.5 - 0.5 * (PI * position.clamp(0.0, 1.0)).cos()
 }
 
+/// Nyquist-side anti-alias taper only; usable low frequencies stay at unity.
 fn edge_gain(bin: f64) -> f64 {
-    raised_cosine(bin.min(NYQUIST as f64 - bin) / EDGE_TAPER)
+    raised_cosine((NYQUIST as f64 - bin) / ALIAS_TRANSITION)
 }
 
 fn wrap_phase(phase: f64) -> f64 {

@@ -126,6 +126,12 @@ impl Phase {
         self.harmonic
     }
 
+    /// Stationary model continuing the last synthesized envelope during release.
+    pub(in crate::dsp::stft_pitch) fn release_harmonic(self) -> Harmonic {
+        self.harmonic
+            .stationary_at(offset(self.center, self.harmonic.origin))
+    }
+
     pub(in crate::dsp::stft_pitch) fn frequency_hz(self) -> f64 {
         self.harmonic
             .omega(offset(self.center, self.harmonic.origin))

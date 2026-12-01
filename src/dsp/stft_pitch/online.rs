@@ -14,7 +14,7 @@ use super::{
     path_b::{
         regression::{FitOptions, Regression},
         synthesis::{Controls, MergeSpectra, Phase, RatioHistory, Strength, MAX_RATIO},
-        Carrier, Order,
+        Carrier, Harmonic, Order,
     },
 };
 
@@ -122,8 +122,9 @@ impl PathB {
             merge: MergeSpectra::new(),
             carriers: Vec::with_capacity(PEAK_CAPACITY),
             ids: Vec::with_capacity(PEAK_CAPACITY),
-            previous: Vec::with_capacity(TRACK_CAPACITY),
-            next: Vec::with_capacity(TRACK_CAPACITY),
+            // Room for releasing models of tracks the analysis already dropped.
+            previous: Vec::with_capacity(2 * TRACK_CAPACITY),
+            next: Vec::with_capacity(2 * TRACK_CAPACITY),
         }
     }
 
@@ -136,7 +137,6 @@ impl PathB {
         pitch: f64,
     ) {
         let center = frame.time.origin();
-        let start = frame.time.finalized().start;
         self.carriers.clear();
         self.ids.clear();
         for track in obs.tracks {
@@ -180,57 +180,84 @@ impl PathB {
                 .iter()
                 .find(|model| model.id == track.id)
                 .copied();
-            let model = fitted.next_if(|(id, _)| **id == track.id);
-            let (harmonic, target) = match model {
+            let harmonic = match fitted.next_if(|(id, _)| **id == track.id) {
                 Some((_, harmonic)) => {
                     let Some(harmonic) = harmonic.stabilize(AMPLITUDE_FLOOR) else {
                         continue;
                     };
-                    (harmonic, 1.0)
+                    Some(harmonic)
                 }
-                None => {
-                    let Some(previous) = previous else { continue };
-                    if previous.strength.at(start) == 0.0 {
-                        continue;
-                    }
-                    (previous.phase.harmonic(), 0.0)
+                None => None,
+            };
+            if let Some(model) = step(track.id, previous, harmonic, frame, ratios, pitch) {
+                self.next.push(model);
+            }
+        }
+        // Release lasts fewer hops than the M-sample fade, so finish fades
+        // for tracks the analysis has already dropped.
+        for &previous in &self.previous {
+            if self.next.len() < self.next.capacity()
+                && obs.tracks.iter().all(|track| track.id != previous.id)
+            {
+                if let Some(model) = step(previous.id, Some(previous), None, frame, ratios, pitch) {
+                    self.next.push(model);
                 }
-            };
-            let (phase, was_aligned) = if let Some(previous) = previous {
-                let Ok(phase) = previous
-                    .phase
-                    .advance(center, harmonic, ratios, AMPLITUDE_FLOOR)
-                else {
-                    continue;
-                };
-                (phase, previous.aligned)
-            } else {
-                (Phase::seed(harmonic), true)
-            };
-            let (phase, aligned) = if pitch == 1.0 {
-                phase.resync(was_aligned)
-            } else {
-                (phase, false)
-            };
-            let strength = match previous {
-                Some(previous) if previous.strength.to == target => previous.strength,
-                _ => Strength {
-                    start,
-                    end: frame.time.end,
-                    from: previous.map_or(0.0, |model| model.strength.at(start)),
-                    to: target,
-                },
-            };
-            self.next.push(Model {
-                id: track.id,
-                phase,
-                aligned,
-                strength,
-            });
+            }
         }
         std::mem::swap(&mut self.previous, &mut self.next);
         self.next.clear();
     }
+}
+
+fn step(
+    id: u64,
+    previous: Option<Model>,
+    fitted: Option<Harmonic>,
+    frame: Frame<'_>,
+    ratios: RatioHistory<'_>,
+    pitch: f64,
+) -> Option<Model> {
+    let center = frame.time.origin();
+    let start = frame.time.finalized().start;
+    let (harmonic, target) = match fitted {
+        Some(harmonic) => (harmonic, 1.0),
+        None => {
+            let previous = previous?;
+            if previous.strength.at(start) == 0.0 {
+                return None;
+            }
+            (previous.phase.release_harmonic(), 0.0)
+        }
+    };
+    let (phase, was_aligned) = if let Some(previous) = previous {
+        let phase = previous
+            .phase
+            .advance(center, harmonic, ratios, AMPLITUDE_FLOOR)
+            .ok()?;
+        (phase, previous.aligned)
+    } else {
+        (Phase::seed(harmonic), true)
+    };
+    let (phase, aligned) = if pitch == 1.0 {
+        phase.resync(was_aligned)
+    } else {
+        (phase, false)
+    };
+    let strength = match previous {
+        Some(previous) if previous.strength.to == target => previous.strength,
+        _ => Strength {
+            start,
+            end: frame.time.end,
+            from: previous.map_or(0.0, |model| model.strength.at(start)),
+            to: target,
+        },
+    };
+    Some(Model {
+        id,
+        phase,
+        aligned,
+        strength,
+    })
 }
 
 pub(super) struct Online {
@@ -252,6 +279,7 @@ pub(super) struct Online {
     amplitude: Box<[f64; BINS]>,
     noise: Box<[f64; BINS]>,
     band_floor: [f64; 4],
+    spacing: f64,
 }
 
 pub(crate) struct OnlineEngine<T>(Engine<T, Online>);
@@ -291,6 +319,7 @@ impl<T: Sample> OnlineEngine<T> {
                 amplitude: Box::new([0.0; BINS]),
                 noise: Box::new([0.0; BINS]),
                 band_floor: [0.0; 4],
+                spacing: f64::INFINITY,
             },
         )
         .map(Self)
@@ -364,7 +393,12 @@ impl FrameProcessor for Online {
         self.a_eligible.fill(1.0);
         self.confidence.fill(0.0);
         self.a_peaks.clear();
-        let spacing = obs.f0.map_or(f64::INFINITY, |f0| f0.hz / BIN_HZ);
+        // Without F0 the tracker only releases existing tracks, so keep their
+        // last harmonic ROI instead of widening it.
+        if let Some(f0) = obs.f0 {
+            self.spacing = f0.hz / BIN_HZ;
+        }
+        let spacing = self.spacing;
         let core_width = (0.43 * spacing).min(7.0);
         let outer_width = (0.8 * spacing).min(14.0);
         for track in obs.tracks {
@@ -395,7 +429,7 @@ impl FrameProcessor for Online {
                 let coverage = peak.weight(k);
                 self.periodic[k] = (self.periodic[k] + coverage).min(1.0);
                 if assigned_b {
-                    self.a_eligible[k] = self.a_eligible[k].min(1.0 - coverage);
+                    self.a_eligible[k] = (self.a_eligible[k] - coverage).max(0.0);
                 }
             }
             if self.mode.has_a() && !assigned_b {
@@ -418,7 +452,7 @@ impl FrameProcessor for Online {
                 (*floor * 1.01).min(energy)
             };
             let excess = ((energy - *floor) / energy.max(1e-20)).clamp(0.0, 1.0);
-            let change = (flux / energy.max(1e-20)).clamp(0.0, 1.0);
+            let change = flux.clamp(0.0, 1.0);
             speech[band] = excess * (1.0 - change);
             onset |= change > 0.5 && excess > 0.5;
         }
@@ -427,10 +461,30 @@ impl FrameProcessor for Online {
         for (amplitude, bin) in self.amplitude.iter_mut().zip(obs.long_spectrum) {
             *amplitude = bin.re.hypot(bin.im);
         }
+        // Search the inter-harmonic valleys near half the spacing; without F0
+        // stay within the long window's main lobe.
+        let (inner, outer) = obs.f0.map_or((1, 2 * K / N), |f0| {
+            let spacing = f0.hz / BIN_HZ;
+            (
+                ((0.25 * spacing).floor() as usize).max(1),
+                ((0.75 * spacing).ceil() as usize).max(2),
+            )
+        });
+        let valley = |range: std::ops::RangeInclusive<usize>| {
+            self.amplitude[range]
+                .iter()
+                .copied()
+                .fold(f64::INFINITY, f64::min)
+        };
         for (k, floor) in self.noise.iter_mut().enumerate() {
-            let left = k.saturating_sub(8);
-            let right = (k + 8).min(BINS - 1);
-            *floor = self.amplitude[left].min(self.amplitude[right]);
+            // The envelope reads the floor only at tracked peaks.
+            *floor = if self.confidence[k] == 0.0 {
+                0.0
+            } else {
+                let left = valley(k.saturating_sub(outer)..=k.saturating_sub(inner));
+                let right = valley((k + inner).min(BINS - 1)..=(k + outer).min(BINS - 1));
+                left.min(right)
+            };
         }
         self.envelope.update(envelope::Observation {
             amplitude: &self.amplitude,

@@ -66,10 +66,7 @@ fn exact_shift(
         }
         fft.forward(work);
         for k in 1..NYQUIST {
-            accumulate(
-                &mut bins[k],
-                work[k].scale(edge_gain(phase.target_bin) * edge_gain(k as f64)),
-            );
+            accumulate(&mut bins[k], work[k].scale(edge_gain(k as f64)));
         }
     }
 }

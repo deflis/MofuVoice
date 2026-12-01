@@ -77,6 +77,15 @@ impl Harmonic {
         self.valid_interval(start, end, floor).then_some(self)
     }
 
+    /// Freeze the envelope at `q` so release cannot extrapolate AM through zero.
+    pub(super) fn stationary_at(self, q: f64) -> Self {
+        let (re, im) = self.envelope(q);
+        Self {
+            coefficients: [re, -im, 0.0, 0.0],
+            ..self
+        }
+    }
+
     fn envelope(self, q: f64) -> (f64, f64) {
         let [a, b, d, e] = self.coefficients;
         let u = q / N as f64;

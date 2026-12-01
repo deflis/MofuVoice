@@ -120,15 +120,23 @@ impl Spectrum {
         for &(k, magnitude) in &self.candidates {
             let [left, center, right] =
                 [k - 1, k, k + 1].map(|i| self.magnitude[i].max(1e-30).ln());
-            let fraction = (0.5 * (left - right) / (left + right - 2.0 * center)).clamp(-0.5, 0.5);
+            let curvature = left + right - 2.0 * center;
+            let fraction = 0.5 * (left - right) / curvature;
+            let fraction = if curvature < 0.0 && fraction.is_finite() {
+                fraction.clamp(-0.5, 0.5)
+            } else {
+                0.0
+            };
             let source_bin = k as f64 + fraction;
             let spectral_hz = source_bin * BIN_HZ;
             let (amplitude, phase) = sinusoid(samples, window, gain, timing, spectral_hz);
 
-            // Estimate the floor outside the first lobe, using the quieter side near a neighbor.
+            // Use the deepest valley within one main-lobe width so a close
+            // low-F0 neighbor cannot stand in for the floor.
             let wing = 2 * K / samples.len();
-            let floor = self.magnitude[k.saturating_sub(wing)]
-                .min(self.magnitude[(k + wing).min(BINS - 1)]);
+            let valley = |side: &[f64]| side.iter().copied().fold(f64::INFINITY, f64::min);
+            let floor = valley(&self.magnitude[k.saturating_sub(wing)..k])
+                .min(valley(&self.magnitude[k + 1..=(k + wing).min(BINS - 1)]));
             let mut confidence = (1.0 - floor / magnitude).clamp(0.0, 1.0);
             let previous = self.previous[k];
             let current = self.bins[k];
