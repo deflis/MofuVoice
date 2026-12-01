@@ -442,12 +442,18 @@ impl FrameProcessor for Online {
         for (band, floor) in self.band_floor.iter_mut().enumerate() {
             let energy = obs.short_band_energy[band];
             let flux = obs.short_band_flux[band];
-            // Score excess against the previous floor so the first attack after
-            // silence can still raise onset, then crawl upward (~+1.3 dB/s).
+            // Keep a tiny floor through digital silence and seed attacks below
+            // the hop energy so later speech keeps excess/onset headroom.
             let prior = *floor;
-            let excess = ((energy - prior) / energy.max(1e-20)).clamp(0.0, 1.0);
-            *floor = if prior == 0.0 {
-                energy
+            let excess = if energy <= 0.0 {
+                0.0
+            } else {
+                ((energy - prior) / energy).clamp(0.0, 1.0)
+            };
+            *floor = if energy <= 0.0 {
+                1e-12
+            } else if prior <= 1e-12 {
+                (0.25 * energy).max(1e-12)
             } else {
                 (prior * 1.0004).min(energy)
             };
