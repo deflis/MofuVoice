@@ -160,7 +160,16 @@ impl Envelope {
         if amplitudes.iter().any(|a| !a.is_finite() || *a < 0.0) {
             return None;
         }
-        let peak = amplitudes.iter().copied().fold(0.0, f64::max);
+        // Untracked spikes must not set the -50 dB gate or log floor (§10.1).
+        let peak = match input.constraints {
+            Constraints::Harmonics { confidence, .. } => amplitudes
+                .iter()
+                .enumerate()
+                .filter(|(k, _)| confidence[*k] >= MIN_CONFIDENCE)
+                .map(|(_, &amplitude)| amplitude)
+                .fold(0.0, f64::max),
+            Constraints::AllBins => amplitudes.iter().copied().fold(0.0, f64::max),
+        };
         if peak <= FLOOR {
             return None;
         }

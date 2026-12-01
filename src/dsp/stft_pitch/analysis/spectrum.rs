@@ -135,7 +135,8 @@ impl Spectrum {
             // low-F0 neighbor cannot stand in for the floor.
             let wing = 2 * K / samples.len();
             let valley = |side: &[f64]| side.iter().copied().fold(f64::INFINITY, f64::min);
-            let floor = valley(&self.magnitude[k.saturating_sub(wing)..k])
+            let left = k.saturating_sub(wing).max(1);
+            let floor = valley(&self.magnitude[left..k])
                 .min(valley(&self.magnitude[k + 1..=(k + wing).min(BINS - 1)]));
             let mut confidence = (1.0 - floor / magnitude).clamp(0.0, 1.0);
             let previous = self.previous[k];

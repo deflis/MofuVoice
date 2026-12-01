@@ -181,12 +181,8 @@ impl PathB {
                 .find(|model| model.id == track.id)
                 .copied();
             let harmonic = match fitted.next_if(|(id, _)| **id == track.id) {
-                Some((_, harmonic)) => {
-                    let Some(harmonic) = harmonic.stabilize(AMPLITUDE_FLOOR) else {
-                        continue;
-                    };
-                    Some(harmonic)
-                }
+                // Failed stabilize falls through to release rather than hard drop.
+                Some((_, harmonic)) => harmonic.stabilize(AMPLITUDE_FLOOR),
                 None => None,
             };
             if let Some(model) = step(track.id, previous, harmonic, frame, ratios, pitch) {
@@ -446,12 +442,15 @@ impl FrameProcessor for Online {
         for (band, floor) in self.band_floor.iter_mut().enumerate() {
             let energy = obs.short_band_energy[band];
             let flux = obs.short_band_flux[band];
-            *floor = if *floor == 0.0 {
+            // Score excess against the previous floor so the first attack after
+            // silence can still raise onset, then crawl upward (~+1.3 dB/s).
+            let prior = *floor;
+            let excess = ((energy - prior) / energy.max(1e-20)).clamp(0.0, 1.0);
+            *floor = if prior == 0.0 {
                 energy
             } else {
-                (*floor * 1.01).min(energy)
+                (prior * 1.0004).min(energy)
             };
-            let excess = ((energy - *floor) / energy.max(1e-20)).clamp(0.0, 1.0);
             let change = flux.clamp(0.0, 1.0);
             speech[band] = excess * (1.0 - change);
             onset |= change > 0.5 && excess > 0.5;
@@ -481,9 +480,18 @@ impl FrameProcessor for Online {
             *floor = if self.confidence[k] == 0.0 {
                 0.0
             } else {
-                let left = valley(k.saturating_sub(outer)..=k.saturating_sub(inner));
+                let left = if k > inner {
+                    valley(k.saturating_sub(outer).max(1)..=k - inner)
+                } else {
+                    f64::INFINITY
+                };
                 let right = valley((k + inner).min(BINS - 1)..=(k + outer).min(BINS - 1));
-                left.min(right)
+                let floor = left.min(right);
+                if floor.is_finite() {
+                    floor
+                } else {
+                    0.0
+                }
             };
         }
         self.envelope.update(envelope::Observation {
