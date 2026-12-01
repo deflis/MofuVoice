@@ -13,9 +13,13 @@ pub(crate) mod phase;
 pub(crate) mod psola;
 mod sample;
 pub(crate) mod sinc;
+pub(crate) mod stft_pitch;
 pub(crate) mod window;
 
 pub use sample::Sample;
 
 #[cfg(feature = "cpal-backend")]
 pub(crate) mod resample;
+
+#[cfg(all(test, not(feature = "cpal-backend")))]
+mod test_alloc;

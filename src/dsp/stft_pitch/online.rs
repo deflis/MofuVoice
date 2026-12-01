@@ -1,0 +1,554 @@
+use std::f64::consts::{PI, TAU};
+
+use crate::dsp::Sample;
+
+use super::{
+    analysis::{Analysis, Observation, TrackState, BAND_EDGES_HZ, PEAK_CAPACITY, TRACK_CAPACITY},
+    api::{
+        Error, Frame, FrameProcessor, Render, ShortWindow, Synthesis, BINS, H, K, M, N, SAMPLE_RATE,
+    },
+    engine::Engine,
+    envelope::{self, Constraints, Envelope, IterationLimit, Transition},
+    fifo::DelayLine,
+    path_a::{PathA, Peak},
+    path_b::{
+        regression::{FitOptions, Regression},
+        synthesis::{Controls, MergeSpectra, Phase, RatioHistory, Strength, MAX_RATIO},
+        Carrier, Order,
+    },
+};
+
+const BIN_HZ: f64 = SAMPLE_RATE as f64 / K as f64;
+const B_LIMIT_HZ: f64 = 4_000.0;
+const AMPLITUDE_FLOOR: f64 = 1e-8;
+const CONTROL_HISTORY: usize = N + H;
+
+/// Routing for Asymmetric STFT. Selected when the processor is created.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mode {
+    #[default]
+    AFull,
+    BLimited,
+    BFull,
+    HybridBA,
+}
+
+impl Mode {
+    fn uses_b(self, birth_hz: f64) -> bool {
+        // Keep the input-side assignment for the lifetime of a track.
+        match self {
+            Self::AFull => false,
+            Self::BFull => true,
+            Self::BLimited | Self::HybridBA => birth_hz <= B_LIMIT_HZ,
+        }
+    }
+
+    fn has_a(self) -> bool {
+        matches!(self, Self::AFull | Self::HybridBA)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Parameters {
+    pub(crate) pitch: f64,
+    pub(crate) formant: f64,
+    pub(crate) envelope_strength: f64,
+    pub(crate) aperiodic_strength: f64,
+}
+
+impl Parameters {
+    pub(crate) const NEUTRAL: Self = Self {
+        pitch: 1.0,
+        formant: 1.0,
+        envelope_strength: 1.0,
+        aperiodic_strength: 0.0,
+    };
+
+    fn validate(self) -> Result<(), Error> {
+        for (name, ratio) in [("pitch", self.pitch), ("formant", self.formant)] {
+            if !(1.0 / MAX_RATIO..=MAX_RATIO).contains(&ratio) {
+                return Err(Error::InvalidParameter(name));
+            }
+        }
+        for (name, strength) in [
+            ("envelope_strength", self.envelope_strength),
+            ("aperiodic_strength", self.aperiodic_strength),
+        ] {
+            if !(0.0..=1.0).contains(&strength) {
+                return Err(Error::InvalidParameter(name));
+            }
+        }
+        Ok(())
+    }
+
+    fn smooth(&mut self, target: Self) {
+        fn step(value: &mut f64, target: f64) {
+            // Roughly 8 ms time constant at 48 kHz.
+            let delta = target - *value;
+            *value = if delta.abs() < 1e-6 {
+                target
+            } else {
+                *value + delta / 384.0
+            };
+        }
+        step(&mut self.pitch, target.pitch);
+        step(&mut self.formant, target.formant);
+        step(&mut self.envelope_strength, target.envelope_strength);
+        step(&mut self.aperiodic_strength, target.aperiodic_strength);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Model {
+    id: u64,
+    phase: Phase,
+    aligned: bool,
+    strength: Strength,
+}
+
+struct PathB {
+    regression: Regression,
+    merge: MergeSpectra,
+    carriers: Vec<Carrier>,
+    ids: Vec<u64>,
+    previous: Vec<Model>,
+    next: Vec<Model>,
+}
+
+impl PathB {
+    fn new() -> Self {
+        Self {
+            regression: Regression::new(PEAK_CAPACITY).unwrap(),
+            merge: MergeSpectra::new(),
+            carriers: Vec::with_capacity(PEAK_CAPACITY),
+            ids: Vec::with_capacity(PEAK_CAPACITY),
+            previous: Vec::with_capacity(TRACK_CAPACITY),
+            next: Vec::with_capacity(TRACK_CAPACITY),
+        }
+    }
+
+    fn update(
+        &mut self,
+        mode: Mode,
+        frame: Frame<'_>,
+        obs: &Observation<'_>,
+        ratios: RatioHistory<'_>,
+        pitch: f64,
+    ) {
+        let center = frame.time.origin();
+        let start = frame.time.finalized().start;
+        self.carriers.clear();
+        self.ids.clear();
+        for track in obs.tracks {
+            let hz = track.frequency_at(center as f64, 0.0);
+            if track.state != TrackState::Release
+                && mode.uses_b(track.birth_hz)
+                && (0.0..SAMPLE_RATE as f64 / 2.0).contains(&hz)
+                && hz > 0.0
+                && track.confidence >= 0.5
+            {
+                self.ids.push(track.id);
+                self.carriers.push(Carrier {
+                    hz,
+                    hz_per_second: 0.0,
+                });
+            }
+        }
+        let fit = if self.carriers.is_empty() {
+            None
+        } else {
+            self.regression
+                .fit(
+                    frame,
+                    &self.carriers,
+                    FitOptions {
+                        order: Order::ComplexAm,
+                        mu_amplitude: 0.0,
+                        mu_slope: 0.0,
+                    },
+                    None,
+                )
+                .ok()
+        };
+        let mut fitted = fit
+            .iter()
+            .flat_map(|fit| self.ids.iter().zip(fit.harmonics))
+            .peekable();
+        for track in obs.tracks {
+            let previous = self
+                .previous
+                .iter()
+                .find(|model| model.id == track.id)
+                .copied();
+            let model = fitted.next_if(|(id, _)| **id == track.id);
+            let (harmonic, target) = match model {
+                Some((_, harmonic)) => {
+                    let Some(harmonic) = harmonic.stabilize(AMPLITUDE_FLOOR) else {
+                        continue;
+                    };
+                    (harmonic, 1.0)
+                }
+                None => {
+                    let Some(previous) = previous else { continue };
+                    if previous.strength.at(start) == 0.0 {
+                        continue;
+                    }
+                    (previous.phase.harmonic(), 0.0)
+                }
+            };
+            let (phase, was_aligned) = if let Some(previous) = previous {
+                let Ok(phase) = previous
+                    .phase
+                    .advance(center, harmonic, ratios, AMPLITUDE_FLOOR)
+                else {
+                    continue;
+                };
+                (phase, previous.aligned)
+            } else {
+                (Phase::seed(harmonic), true)
+            };
+            let (phase, aligned) = if pitch == 1.0 {
+                phase.resync(was_aligned)
+            } else {
+                (phase, false)
+            };
+            let strength = match previous {
+                Some(previous) if previous.strength.to == target => previous.strength,
+                _ => Strength {
+                    start,
+                    end: frame.time.end,
+                    from: previous.map_or(0.0, |model| model.strength.at(start)),
+                    to: target,
+                },
+            };
+            self.next.push(Model {
+                id: track.id,
+                phase,
+                aligned,
+                strength,
+            });
+        }
+        std::mem::swap(&mut self.previous, &mut self.next);
+        self.next.clear();
+    }
+}
+
+pub(super) struct Online {
+    mode: Mode,
+    identity_controls: bool,
+    target: Parameters,
+    current: Parameters,
+    history: DelayLine<Parameters, CONTROL_HISTORY>,
+    controls: Box<[Parameters; CONTROL_HISTORY]>,
+    ratios: Box<[f64; CONTROL_HISTORY]>,
+    analysis: Analysis,
+    a: Option<PathA>,
+    b: Option<PathB>,
+    envelope: Envelope,
+    a_peaks: Vec<Peak>,
+    a_eligible: Box<[f64; BINS]>,
+    periodic: Box<[f64; BINS]>,
+    confidence: Box<[f64; BINS]>,
+    amplitude: Box<[f64; BINS]>,
+    noise: Box<[f64; BINS]>,
+    band_floor: [f64; 4],
+}
+
+pub(crate) struct OnlineEngine<T>(Engine<T, Online>);
+
+impl<T: Sample> OnlineEngine<T> {
+    pub(crate) fn new(
+        sample_rate: u32,
+        short_window: ShortWindow,
+        mode: Mode,
+        params: Parameters,
+        force_bypass: bool,
+    ) -> Result<Self, Error> {
+        params.validate()?;
+        if force_bypass {
+            return Engine::delayed_dry(sample_rate).map(Self);
+        }
+        super::engine::validate_rate(sample_rate)?;
+        Engine::with_processor(
+            sample_rate,
+            short_window,
+            Online {
+                mode,
+                identity_controls: false,
+                target: params,
+                current: params,
+                history: DelayLine::filled(params),
+                controls: Box::new([params; CONTROL_HISTORY]),
+                ratios: Box::new([params.pitch; CONTROL_HISTORY]),
+                analysis: Analysis::new(),
+                a: mode.has_a().then(PathA::new),
+                b: (mode != Mode::AFull).then(PathB::new),
+                envelope: Envelope::new(IterationLimit::Sixteen),
+                a_peaks: Vec::with_capacity(TRACK_CAPACITY),
+                a_eligible: Box::new([1.0; BINS]),
+                periodic: Box::new([0.0; BINS]),
+                confidence: Box::new([0.0; BINS]),
+                amplitude: Box::new([0.0; BINS]),
+                noise: Box::new([0.0; BINS]),
+                band_floor: [0.0; 4],
+            },
+        )
+        .map(Self)
+    }
+
+    pub(crate) fn new_product(
+        sample_rate: u32,
+        short_window: ShortWindow,
+        mode: Mode,
+        params: Parameters,
+    ) -> Result<Self, Error> {
+        let mut engine = Self::new(sample_rate, short_window, mode, params, false)?;
+        engine.0.enable_exact_dry();
+        Ok(engine)
+    }
+
+    pub(crate) fn parameters(&mut self) -> Parameters {
+        self.0.processor_mut().expect("interactive STFT").target
+    }
+
+    pub(crate) fn set_parameters(&mut self, params: Parameters) -> Result<(), Error> {
+        params.validate()?;
+        if let Some(online) = self.0.processor_mut() {
+            online.target = params;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn latency_samples(&self) -> usize {
+        self.0.latency_samples()
+    }
+
+    pub(crate) fn process(&mut self, input: &[T], output: &mut [T]) -> Result<(), Error> {
+        self.0.process(input, output)
+    }
+}
+
+impl FrameProcessor for Online {
+    fn push_sample(&mut self) {
+        self.current.smooth(self.target);
+        self.history.push(self.current);
+    }
+
+    fn is_identity(&self) -> bool {
+        self.identity_controls
+            && self.a.as_ref().is_none_or(PathA::is_aligned)
+            && self
+                .b
+                .as_ref()
+                .is_none_or(|b| b.previous.iter().all(|model| model.aligned))
+    }
+
+    fn render(&mut self, frame: Frame<'_>, output: Render<'_>) -> Synthesis {
+        self.history.copy_history(&mut self.controls);
+        for (ratio, params) in self.ratios.iter_mut().zip(self.controls.iter()) {
+            *ratio = params.pitch;
+        }
+        let params = self.controls[H + super::time::FFT_ORIGIN];
+        let unity_pitch_history = self.ratios.iter().all(|&ratio| ratio == 1.0);
+        self.identity_controls = unity_pitch_history
+            && (params.formant == 1.0
+                || (params.envelope_strength == 0.0 && params.aperiodic_strength == 0.0));
+        let ratios = RatioHistory::new(
+            frame.time.analysis_start() - H as i64,
+            self.ratios.as_slice(),
+        )
+        .unwrap();
+        let obs = self.analysis.analyze(frame);
+
+        self.periodic.fill(0.0);
+        self.a_eligible.fill(1.0);
+        self.confidence.fill(0.0);
+        self.a_peaks.clear();
+        let spacing = obs.f0.map_or(f64::INFINITY, |f0| f0.hz / BIN_HZ);
+        let core_width = (0.43 * spacing).min(7.0);
+        let outer_width = (0.8 * spacing).min(14.0);
+        for track in obs.tracks {
+            let local_bin = track.frequency_at(frame.time.origin() as f64, 0.0) / BIN_HZ;
+            if local_bin <= 0.0 || local_bin >= (BINS - 1) as f64 {
+                continue;
+            }
+            let activity = match track.state {
+                TrackState::Birth => 0.5,
+                TrackState::Active => 1.0,
+                TrackState::Release => track.confidence,
+            };
+            let peak = Peak {
+                id: track.id,
+                source_bin: track.source_bin,
+                local_bin,
+                input_phase: track.phase,
+                core_width,
+                outer_width,
+                activity,
+            };
+            let assigned_b = self.mode.uses_b(track.birth_hz);
+            if track.state != TrackState::Release {
+                let center_bin = track.source_bin.round() as usize;
+                self.confidence[center_bin] = self.confidence[center_bin].max(track.confidence);
+            }
+            for k in peak.support() {
+                let coverage = peak.weight(k);
+                self.periodic[k] = (self.periodic[k] + coverage).min(1.0);
+                if assigned_b {
+                    self.a_eligible[k] = self.a_eligible[k].min(1.0 - coverage);
+                }
+            }
+            if self.mode.has_a() && !assigned_b {
+                self.a_peaks.push(peak);
+            }
+        }
+        self.a_peaks.sort_unstable_by_key(|peak| peak.id);
+
+        let aperiodic = params.formant != 1.0 && params.aperiodic_strength > 0.0;
+        let periodic_correction =
+            params.envelope_strength > 0.0 && (params.pitch != 1.0 || params.formant != 1.0);
+        let mut speech = [0.0; 4];
+        let mut onset = false;
+        for (band, floor) in self.band_floor.iter_mut().enumerate() {
+            let energy = obs.short_band_energy[band];
+            let flux = obs.short_band_flux[band];
+            *floor = if *floor == 0.0 {
+                energy
+            } else {
+                (*floor * 1.01).min(energy)
+            };
+            let excess = ((energy - *floor) / energy.max(1e-20)).clamp(0.0, 1.0);
+            let change = (flux / energy.max(1e-20)).clamp(0.0, 1.0);
+            speech[band] = excess * (1.0 - change);
+            onset |= change > 0.5 && excess > 0.5;
+        }
+        // Update even while correction is idle so a later parameter change starts
+        // with the current vowel and never resurrects an old envelope.
+        for (amplitude, bin) in self.amplitude.iter_mut().zip(obs.long_spectrum) {
+            *amplitude = bin.re.hypot(bin.im);
+        }
+        for (k, floor) in self.noise.iter_mut().enumerate() {
+            let left = k.saturating_sub(8);
+            let right = (k + 8).min(BINS - 1);
+            *floor = self.amplitude[left].min(self.amplitude[right]);
+        }
+        self.envelope.update(envelope::Observation {
+            amplitude: &self.amplitude,
+            constraints: Constraints::Harmonics {
+                confidence: &self.confidence,
+                noise_floor: &self.noise,
+            },
+            f0_hz: obs.f0.map(|f0| f0.hz),
+            voiced_confidence: obs.periodicity,
+            transition: if onset {
+                Transition::Transient
+            } else if obs.periodicity_change.abs() > 0.25 {
+                Transition::VowelChange
+            } else {
+                Transition::Steady
+            },
+        });
+        let envelope = &self.envelope;
+        let residual_gain = |k: usize| {
+            let periodic = self.periodic[k];
+            if !aperiodic || periodic == 1.0 {
+                return 1.0;
+            }
+            let hz = k as f64 * BIN_HZ;
+            let band = BAND_EDGES_HZ[1..].partition_point(|edge| *edge < hz);
+            let taper = ((hz / 300.0).min((7_000.0 - hz) / 1_000.0).clamp(0.0, 1.0) * PI / 2.0)
+                .sin()
+                .powi(2);
+            let gain = envelope.harmonic_gain(
+                hz,
+                hz,
+                params.formant,
+                params.aperiodic_strength * speech[band] * taper,
+            );
+            1.0 + (1.0 - periodic) * (gain - 1.0)
+        };
+        let alias_transition = if unity_pitch_history {
+            0.0
+        } else {
+            8.0 * TAU / K as f64
+        };
+        let controls = |model: &Model| {
+            let hz = model.phase.frequency_hz();
+            Controls {
+                strength: model.strength,
+                formant_gain: if periodic_correction {
+                    envelope.harmonic_gain(
+                        hz,
+                        params.pitch * hz,
+                        params.formant,
+                        params.envelope_strength,
+                    )
+                } else {
+                    1.0
+                },
+                alias_transition,
+                amplitude_floor: AMPLITUDE_FLOOR,
+            }
+        };
+
+        if let Some(b) = &mut self.b {
+            b.update(self.mode, frame, &obs, ratios, params.pitch);
+            if self.a.is_none() && !aperiodic {
+                return output.direct(|samples| {
+                    samples.copy_from_slice(&frame.samples[N - M..]);
+                    for model in &b.previous {
+                        model
+                            .phase
+                            .add_direct(frame, ratios, controls(model), samples)
+                            .unwrap();
+                    }
+                });
+            }
+            b.merge.clear();
+            for model in &b.previous {
+                b.merge
+                    .accumulate(frame, model.phase, ratios, controls(model))
+                    .unwrap();
+            }
+        }
+
+        output.spectrum(|bins| {
+            bins.copy_from_slice(obs.long_spectrum);
+            let shifted_b = self.b.as_mut().filter(|b| !b.previous.is_empty()).map(|b| {
+                let (removed, shifted) = b.merge.transform();
+                for (bin, source) in bins.iter_mut().zip(removed) {
+                    bin.re -= source.re;
+                    bin.im -= source.im;
+                }
+                shifted
+            });
+            if let Some(a) = &mut self.a {
+                let eligible = Some(self.a_eligible.as_ref());
+                a.prepare(frame, params.pitch, &self.a_peaks, eligible);
+                a.shift(
+                    bins,
+                    params.pitch,
+                    &self.a_peaks,
+                    eligible,
+                    |bin, offset| {
+                        envelope.roi_gain(bin, offset, params.formant, params.envelope_strength)
+                    },
+                    residual_gain,
+                );
+            } else {
+                for (k, bin) in bins.iter_mut().enumerate() {
+                    *bin = bin.scale(residual_gain(k));
+                }
+            }
+            if let Some(shifted) = shifted_b {
+                for (bin, model) in bins.iter_mut().zip(shifted) {
+                    bin.re += model.re;
+                    bin.im += model.im;
+                }
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests;
