@@ -11,7 +11,7 @@ use crate::{
         model::{AppModel, DeviceChoices, DeviceWarning},
         preferences::{Language, Preferences, Section},
     },
-    pitch::PitchAlgorithm,
+    pitch::{PitchAlgorithm, StftMode},
 };
 use gpui_kit::{
     test::TestWindowExt, AnyWindowHandle, AppContext, Entity, SharedString, TestAppContext,
@@ -791,6 +791,52 @@ fn pitch_percent_does_not_change_formant_units_or_discard_an_unfinished_other_fi
             .to_string()),
         "0"
     );
+    cleanup(model, window, cx);
+}
+
+#[gpui_kit::test]
+fn stft_asym_settings_expose_every_mode_and_lock_while_running(cx: &mut TestAppContext) {
+    use crate::gui::draft::SelectField;
+
+    let dir = directory();
+    let (model, window, view) = open(cx, &dir);
+    window
+        .update(cx, |_, w, cx| {
+            view.update(cx, |v, cx| {
+                v.set_pitch_algorithm(PitchAlgorithm::StftAsym, w, cx)
+            });
+            w.click("details:voice", cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    window
+        .update(cx, |_, w, _cx| {
+            assert!(w.find("field:/voice/stftMode").visible());
+            assert!(w.find("field:/voice/stftFormantStrength").visible());
+        })
+        .unwrap();
+    for mode in StftMode::ALL {
+        window
+            .update(cx, |_, w, cx| {
+                view.update(cx, |v, cx| v.set_stft_mode(mode, w, cx));
+            })
+            .unwrap();
+        assert_eq!(
+            view.read_with(cx, |v, _| v.draft.to_options().unwrap().pitch.stft_mode),
+            mode
+        );
+    }
+    model.update(cx, |m, _| m.active = true);
+    window
+        .update(cx, |_, w, cx| {
+            view.update(cx, |v, cx| {
+                assert!(!v.editable_select(SelectField::StftMode, cx));
+                v.set_stft_mode(StftMode::AFull, w, cx);
+                assert_eq!(v.draft.stft_mode, StftMode::HybridBA);
+            });
+        })
+        .unwrap();
+    model.update(cx, |m, _| m.active = false);
     cleanup(model, window, cx);
 }
 

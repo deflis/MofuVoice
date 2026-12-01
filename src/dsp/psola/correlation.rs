@@ -2,9 +2,9 @@
 //! the scalar order of correlation additions. MPM normalization reuses energy
 //! across lags instead of summing squared samples again for each candidate.
 
-pub(super) type Kernel = fn(&[f64], &mut [f64], bool);
+pub(crate) type Kernel = fn(&[f64], &mut [f64], bool);
 
-pub(super) fn select() -> Kernel {
+pub(crate) fn select() -> Kernel {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if std::is_x86_feature_detected!("avx2") {
         return vector;
@@ -71,7 +71,7 @@ pub(super) fn normalize_mpm(input: &[f64], output: &mut [f64]) {
 
 /// Fixed-support normalized cross-correlation. Reuse the SIMD squared-difference
 /// kernel via 2*r = E_left + E_right - difference, and roll the right energy.
-pub(super) fn nccf(input: &[f64], output: &mut [f64], kernel: Kernel) {
+pub(crate) fn nccf(input: &[f64], output: &mut [f64], kernel: Kernel) {
     assert!(input.len() >= output.len());
     kernel(input, output, false);
     let length = input.len() - output.len() + 1;

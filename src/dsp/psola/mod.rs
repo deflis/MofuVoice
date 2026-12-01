@@ -3,7 +3,7 @@
 //! Keep implementation modules private; the pitch engine uses this entry point.
 
 mod common;
-mod correlation;
+pub(crate) mod correlation;
 mod fd;
 mod fft;
 mod pv;

@@ -155,6 +155,7 @@ fn fd_psola_applies_independent_formant_shift_and_emits_audio() {
             semitones: 0.0,
             preserve_formants: true,
             formant_shift: shift,
+            ..Default::default()
         };
         assert_eq!(settings.latency(), 5888);
         let mut output = vec![0.0; input.len()];

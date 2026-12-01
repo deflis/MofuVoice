@@ -49,6 +49,7 @@ fn main() {
                         semitones,
                         preserve_formants: !spectral && algorithm != PitchAlgorithm::FdPsola,
                         formant_shift: 0.0,
+                        ..Default::default()
                     };
                     let mut times = [0.0; 3];
                     for time in &mut times {

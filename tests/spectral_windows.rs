@@ -30,7 +30,7 @@ fn windows_validate_and_report_only_the_selected_algorithms_delay() {
                 windows.synthesis
             } else if matches!(
                 algorithm,
-                PitchAlgorithm::Pvsola | PitchAlgorithm::AwSbLppsola
+                PitchAlgorithm::Pvsola | PitchAlgorithm::AwSbLppsola | PitchAlgorithm::StftAsym
             ) {
                 algorithm.latency()
             } else {
@@ -91,9 +91,11 @@ fn all_windows_preserve_neutral_bits_and_block_boundaries(windows: SpectralWindo
         };
         let mut output = vec![0.0; input.len()];
         settings.build().unwrap().process_block(&input, &mut output);
+        let delay = settings.active_latency(true);
+        assert!(output[..delay].iter().all(|sample| sample.to_bits() == 0));
         assert!(input
             .iter()
-            .zip(&output)
+            .zip(&output[delay..])
             .all(|(a, b)| a.to_bits() == b.to_bits()));
         settings.semitones = 7.0;
         settings.formant_shift = 2.53;
@@ -133,6 +135,7 @@ fn configured_windows_keep_pitch_and_phase_continuous(windows: SpectralWindows) 
                 semitones,
                 preserve_formants: false,
                 formant_shift: 0.0,
+                ..Default::default()
             };
             let mut output = vec![0.0; input.len()];
             let mut dsp = settings.build().unwrap();

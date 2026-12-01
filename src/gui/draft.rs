@@ -8,7 +8,9 @@ use crate::{
     cli::Options,
     eq::{Band, EqSettings},
     gate::GateThreshold,
-    pitch::{MathPrecision, PitchAlgorithm, PitchEstimator, PitchSettings, SpectralWindows},
+    pitch::{
+        MathPrecision, PitchAlgorithm, PitchEstimator, PitchSettings, SpectralWindows, StftMode,
+    },
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -282,6 +284,7 @@ pub enum SelectField {
     PitchUnit,
     MathPrecision,
     PitchAlgorithm,
+    StftMode,
     PsolaPitchEstimator,
     AnalysisWindow,
     SynthesisWindow,
@@ -299,6 +302,7 @@ impl SelectField {
             Self::PitchUnit => "/voice/pitchUnit",
             Self::MathPrecision => "/voice/mathPrecision",
             Self::PitchAlgorithm => "/voice/pitchAlgorithm",
+            Self::StftMode => "/voice/stftMode",
             Self::PsolaPitchEstimator => "/voice/psolaPitchEstimator",
             Self::AnalysisWindow => "/voice/analysisWindow",
             Self::SynthesisWindow => "/voice/synthesisWindow",
@@ -316,6 +320,7 @@ impl SelectField {
             Self::PitchUnit => "ピッチの表示単位",
             Self::MathPrecision => "ボコーダーの計算精度",
             Self::PitchAlgorithm => "ピッチ変換方式",
+            Self::StftMode => "STFTの経路",
             Self::PsolaPitchEstimator => "PSOLAのピッチ推定",
             Self::AnalysisWindow => "ボコーダー解析窓",
             Self::SynthesisWindow => "ボコーダー合成窓",
@@ -331,6 +336,7 @@ pub enum NumberField {
     Frames,
     Pitch,
     FormantShift,
+    StftFormantStrength,
     GateThresholdDb,
     GateAttackMs,
     GateReleaseMs,
@@ -363,10 +369,11 @@ pub enum NumberField {
 }
 
 impl NumberField {
-    pub const FIXED: [Self; 33] = [
+    pub const FIXED: [Self; 34] = [
         Self::Frames,
         Self::Pitch,
         Self::FormantShift,
+        Self::StftFormantStrength,
         Self::GateThresholdDb,
         Self::GateAttackMs,
         Self::GateReleaseMs,
@@ -404,6 +411,7 @@ impl NumberField {
             Self::Frames => "/devices/frames".into(),
             Self::Pitch => "/voice/pitch".into(),
             Self::FormantShift => "/voice/formantShift".into(),
+            Self::StftFormantStrength => "/voice/stftFormantStrength".into(),
             Self::GateThresholdDb => "/noise/thresholdDb".into(),
             Self::GateAttackMs => "/noise/attackMs".into(),
             Self::GateReleaseMs => "/noise/releaseMs".into(),
@@ -446,6 +454,7 @@ impl NumberField {
                 PitchUnit::Percent => "声の高さ（%）".into(),
             },
             Self::FormantShift => "フォルマント（半音）".into(),
+            Self::StftFormantStrength => "STFTのフォルマント補正強度".into(),
             Self::GateThresholdDb | Self::DeesserThresholdDb | Self::CompressorThresholdDb => {
                 "しきい値（dBFS）".into()
             }
@@ -511,7 +520,7 @@ impl NumberField {
     pub fn section(self) -> Section {
         match self {
             Self::Frames => Section::Devices,
-            Self::Pitch | Self::FormantShift => Section::Voice,
+            Self::Pitch | Self::FormantShift | Self::StftFormantStrength => Section::Voice,
             Self::GateThresholdDb | Self::GateAttackMs | Self::GateReleaseMs => Section::NoiseGate,
             Self::DeesserFrequencyHz
             | Self::DeesserThresholdDb
@@ -656,6 +665,8 @@ pub struct SettingsDraft {
     pub pitch_unit: PitchUnit,
     pub math_precision: MathPrecision,
     pub pitch_algorithm: PitchAlgorithm,
+    pub stft_mode: StftMode,
+    pub stft_formant_strength: String,
     pub psola_pitch_estimator: PitchEstimator,
     pub analysis_window: usize,
     pub synthesis_window: usize,
@@ -737,6 +748,8 @@ impl SettingsDraft {
             pitch_unit,
             math_precision: options.pitch.math_precision,
             pitch_algorithm: options.pitch.algorithm,
+            stft_mode: options.pitch.stft_mode,
+            stft_formant_strength: options.pitch.stft_formant_strength.to_string(),
             psola_pitch_estimator: options.pitch.psola_pitch_estimator,
             analysis_window: options.pitch.windows.analysis,
             synthesis_window: options.pitch.windows.synthesis,
@@ -901,6 +914,7 @@ impl SettingsDraft {
             NumberField::Frames => &self.frames,
             NumberField::Pitch => &self.pitch,
             NumberField::FormantShift => &self.formant_shift,
+            NumberField::StftFormantStrength => &self.stft_formant_strength,
             NumberField::GateThresholdDb => &self.gate_threshold_db,
             NumberField::GateAttackMs => &self.gate_attack_ms,
             NumberField::GateReleaseMs => &self.gate_release_ms,
@@ -948,6 +962,7 @@ impl SettingsDraft {
             NumberField::Frames => &mut self.frames,
             NumberField::Pitch => &mut self.pitch,
             NumberField::FormantShift => &mut self.formant_shift,
+            NumberField::StftFormantStrength => &mut self.stft_formant_strength,
             NumberField::GateThresholdDb => &mut self.gate_threshold_db,
             NumberField::GateAttackMs => &mut self.gate_attack_ms,
             NumberField::GateReleaseMs => &mut self.gate_release_ms,
@@ -1044,6 +1059,11 @@ impl SettingsDraft {
                 synthesis: self.synthesis_window,
             },
             algorithm: self.pitch_algorithm,
+            stft_mode: self.stft_mode,
+            stft_formant_strength: parse_f64(
+                &self.stft_formant_strength,
+                NumberField::StftFormantStrength,
+            )?,
             semitones: self.parse_pitch_semitones()?,
             formant_shift: parse_f64(&self.formant_shift, NumberField::FormantShift)?,
             preserve_formants: self.preserve_formants,
@@ -1376,6 +1396,32 @@ mod tests {
         draft.output_channels.clear();
         let error = draft.to_options().unwrap_err();
         assert!(error.message.contains("output channel"), "{error:?}");
+    }
+
+    #[test]
+    fn stft_asym_draft_round_trips_modes_and_validates_strength() {
+        for mode in StftMode::ALL {
+            let base = Options::default();
+            let mut draft = SettingsDraft::from_options(&base);
+            draft.pitch_algorithm = PitchAlgorithm::StftAsym;
+            draft.stft_mode = mode;
+            draft.set_number_text(NumberField::StftFormantStrength, "0.25".into());
+            draft.set_number_text(NumberField::FormantShift, "2.5".into());
+            let applied = draft.to_stage_options(FilterStage::Voice, &base).unwrap();
+            assert_eq!(applied.pitch.stft_mode, mode);
+            assert_eq!(applied.pitch.stft_formant_strength, 0.25);
+            assert_eq!(applied.pitch.formant_shift, 2.5);
+            assert_eq!(
+                SettingsDraft::from_options(&applied).to_options().unwrap(),
+                applied
+            );
+
+            draft.set_number_text(NumberField::StftFormantStrength, "1.01".into());
+            assert!(draft.to_options().is_err());
+            draft.set_number_text(NumberField::StftFormantStrength, "1".into());
+            draft.sample_rate = 44_100;
+            assert!(draft.to_options().is_err());
+        }
     }
 
     #[test]

@@ -4,7 +4,7 @@ use crate::{
         draft::{DeviceSlot, GateThresholdMode, PitchUnit},
         preferences::Preferences,
     },
-    pitch::{MathPrecision, PitchAlgorithm, PitchEstimator},
+    pitch::{MathPrecision, PitchAlgorithm, PitchEstimator, StftMode},
 };
 use gpui_kit::{component::searchable_list::SearchableListItem, SharedString};
 
@@ -128,11 +128,28 @@ pub(super) fn pitch_algorithm_choices(prefs: &Preferences) -> Vec<Choice<PitchAl
                 PitchAlgorithm::TdPsolaResampled => prefs.text("TD-PSOLA＋リサンプリング"),
                 PitchAlgorithm::FdPsola => "FD-PSOLA".into(),
                 PitchAlgorithm::AwSbLppsola => "AW-SB-LPPSOLA".into(),
+                PitchAlgorithm::StftAsym => prefs.text("非対称 STFT"),
             };
             Choice {
                 value,
                 label: label.into(),
             }
+        })
+        .collect()
+}
+
+pub(super) fn stft_mode_choices() -> Vec<Choice<StftMode>> {
+    StftMode::ALL
+        .into_iter()
+        .map(|value| Choice {
+            value,
+            label: match value {
+                StftMode::AFull => "A Full",
+                StftMode::BLimited => "B Limited",
+                StftMode::BFull => "B Full",
+                StftMode::HybridBA => "Hybrid B/A",
+            }
+            .into(),
         })
         .collect()
 }

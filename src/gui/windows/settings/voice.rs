@@ -26,14 +26,12 @@ pub(super) fn uses_psola(algorithm: PitchAlgorithm) -> bool {
 
 fn latency_text(options: &Options, text: impl Fn(&str) -> String) -> String {
     let configured = options.pitch.latency();
-    let converting = options.voice_enabled
-        && (options.pitch.semitones != 0. || options.pitch.formant_shift != 0.);
-    let active = if converting { configured } else { 0 };
+    let active = options.pitch.active_latency(options.voice_enabled);
     let ms = |samples: usize| samples as f64 * 1000. / options.sample_rate as f64;
     let note = text("入出力バッファ・ハードウェア遅延を含みません");
     // Neutral pitch/formant bypass the wet path, but still show the selected
     // configuration's conversion delay so window/algorithm choices can be compared.
-    if options.voice_enabled && !converting && configured > 0 {
+    if options.voice_enabled && active == 0 && configured > 0 {
         format!(
             "{}: {:.2} ms（{} {:.2} ms）({})",
             text("DSP遅延"),
@@ -83,5 +81,12 @@ mod tests {
         let active_text = latency_text(&active, |key| key.into());
         assert!(!active_text.contains("変換時"));
         assert!(active_text.starts_with(&format!("DSP遅延: {configured_ms:.2} ms ")));
+    }
+
+    #[test]
+    fn asymmetric_stft_reports_its_fixed_delay() {
+        let mut active = options(0., 0., PitchAlgorithm::StftAsym);
+        active.pitch.windows.synthesis = 1024;
+        assert!(latency_text(&active, str::to_owned).starts_with("DSP遅延: 10.67 ms "));
     }
 }

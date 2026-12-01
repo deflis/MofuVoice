@@ -70,6 +70,10 @@ fn arguments(options: &Options) -> Vec<String> {
         options.pitch.semitones.to_string(),
         "--pitch-algorithm".into(),
         options.pitch.algorithm.name().into(),
+        "--stft-mode".into(),
+        options.pitch.stft_mode.name().into(),
+        "--stft-formant-strength".into(),
+        options.pitch.stft_formant_strength.to_string(),
         "--formant-shift".into(),
         options.pitch.formant_shift.to_string(),
         "--formant".into(),
@@ -183,6 +187,8 @@ fn decode(text: &str) -> Result<SavedSettings, Box<dyn Error>> {
             "sample_rate",
             "pitch",
             "pitch_algorithm",
+            "stft_mode",
+            "stft_formant_strength",
             "pitch_unit",
             "math_precision",
             "psola_pitch_estimator",
@@ -298,6 +304,10 @@ fn decode(text: &str) -> Result<SavedSettings, Box<dyn Error>> {
             .get("pitch_algorithm")
             .copied()
             .unwrap_or("phase-locked"),
+        "--stft-mode",
+        values.get("stft_mode").copied().unwrap_or("a-full"),
+        "--stft-formant-strength",
+        values.get("stft_formant_strength").copied().unwrap_or("1"),
         "--formant-shift",
         value("formant_shift")?,
         "--formant",
@@ -449,6 +459,8 @@ pub(crate) fn merge(saved: &Options, args: Vec<String>) -> Result<Options, Box<d
             "--sample-rate",
             "--pitch",
             "--pitch-algorithm",
+            "--stft-mode",
+            "--stft-formant-strength",
             "--math-precision",
             "--psola-pitch-estimator",
             "--psola-analysis-window",
@@ -564,9 +576,11 @@ pub(crate) fn save(
             .join(",")
     ));
     text.push_str(&format!(
-        "sample_rate={}\npitch_algorithm={}\n",
+        "sample_rate={}\npitch_algorithm={}\nstft_mode={}\nstft_formant_strength={}\n",
         options.sample_rate,
-        options.pitch.algorithm.name()
+        options.pitch.algorithm.name(),
+        options.pitch.stft_mode.name(),
+        options.pitch.stft_formant_strength
     ));
     text.push_str(&format!(
         "math_precision={}\nanalysis_window={}\nsynthesis_window={}\n",
@@ -1118,6 +1132,35 @@ mod tests {
         }
         std::fs::remove_file(path).unwrap();
     }
+    #[test]
+    fn stft_asym_settings_round_trip_and_reject_invalid_modes() {
+        use crate::pitch::{PitchAlgorithm, StftMode};
+
+        let path =
+            std::env::temp_dir().join(format!("stft-asym-settings-{}.ini", std::process::id()));
+        for mode in StftMode::ALL {
+            let mut options = Options::default();
+            options.pitch.algorithm = PitchAlgorithm::StftAsym;
+            options.pitch.stft_mode = mode;
+            options.pitch.stft_formant_strength = 0.35;
+            options.pitch.formant_shift = 2.5;
+            save(&path, &options).unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(decode(&text).unwrap().pitch, options.pitch);
+            assert_eq!(
+                super::merge(&options, Vec::new()).unwrap().pitch,
+                options.pitch
+            );
+            assert!(decode(&text.replace(mode.name(), "path-a")).is_err());
+            assert!(decode(
+                &text.replace("stft_formant_strength=0.35", "stft_formant_strength=1.1")
+            )
+            .is_err());
+            assert!(decode(&text.replace("stft-asym", "unknown-pitch")).is_err());
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn pitch_algorithm_round_trips_and_defaults_for_existing_ini_files() {
         use crate::pitch::PitchAlgorithm;

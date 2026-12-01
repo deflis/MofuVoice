@@ -1248,6 +1248,7 @@ fn build<
     dsp: DspSettings,
     process_block: BlockProcessor<I, O>,
 ) -> Result<Box<dyn AudioStream>> {
+    let pitch_neutral_latency = dsp.pitch.neutral_latency(dsp.voice_enabled);
     let pitch_latency = if dsp.voice_enabled {
         dsp.pitch.latency()
     } else {
@@ -1366,6 +1367,7 @@ fn build<
     )?;
     Ok(Box::new(CpalStream {
         pitch_latency,
+        pitch_neutral_latency,
         preview,
         preview_metrics,
         output: Some(output),
@@ -1382,6 +1384,7 @@ fn build<
 
 struct CpalStream {
     pitch_latency: usize,
+    pitch_neutral_latency: usize,
     configuration: crate::backend::AudioConfiguration,
     output: Option<cpal::Stream>,
     preview: Option<cpal::Stream>,
@@ -1513,7 +1516,8 @@ impl AudioStream for CpalStream {
         let target = self.metrics.prime_frames.load(Ordering::Relaxed);
         let queued = self.metrics.queue_depth.load(Ordering::Relaxed);
         let latency = self.pitch_latency;
-        Ok(format!("CPAL driver latency unavailable through this adapter; queue startup target={target} frames ({:.3} ms), queued snapshot={queued} frames ({:.3} ms), capacity={} frames; wet DSP={latency} samples ({:.3} ms), neutral DSP=0; rate-converter delay is listed in configuration details. Hardware round-trip latency is unmeasured. Preview clock drift is corrected; the primary input/output clocks are unadjusted.",
+        let neutral = self.pitch_neutral_latency;
+        Ok(format!("CPAL driver latency unavailable through this adapter; queue startup target={target} frames ({:.3} ms), queued snapshot={queued} frames ({:.3} ms), capacity={} frames; wet DSP={latency} samples ({:.3} ms), neutral DSP={neutral} samples; rate-converter delay is listed in configuration details. Hardware round-trip latency is unmeasured. Preview clock drift is corrected; the primary input/output clocks are unadjusted.",
             target as f64 * 1000.0 / self.metrics.sample_rate as f64, queued as f64 * 1000.0 / self.metrics.sample_rate as f64, self.capacity,
             latency as f64 * 1000.0 / self.configuration.sample_rate))
     }
@@ -1945,6 +1949,7 @@ mod tests {
         let (mut capture, mut primary, metrics) = callbacks::<i32>(64, 1, &[]);
         let mut stream = CpalStream {
             pitch_latency: 0,
+            pitch_neutral_latency: 0,
             configuration: crate::backend::AudioConfiguration {
                 device: "input".into(),
                 output_device: "output".into(),
@@ -2108,6 +2113,7 @@ mod tests {
         playback.process(&mut [0.0; 48]);
         let stream = CpalStream {
             pitch_latency: crate::pitch::PitchAlgorithm::PhaseLocked.latency(),
+            pitch_neutral_latency: 0,
             configuration: crate::backend::AudioConfiguration {
                 device: "input".into(),
                 output_device: "output".into(),
@@ -2819,6 +2825,41 @@ mod tests {
                 metrics.prime_frames.load(Ordering::Relaxed)
                     >= input_reserve(input_period, input_rate, output_rate)
             );
+        }
+    }
+
+    #[test]
+    fn stft_asym_48_khz_callbacks_preserve_the_neutral_delayed_signal() {
+        const FRAMES: usize = 128;
+        for mode in crate::pitch::StftMode::ALL {
+            let args = [
+                "--sample-rate",
+                "48000",
+                "--pitch-algorithm",
+                "stft-asym",
+                "--stft-mode",
+                mode.name(),
+            ];
+            let (mut capture, mut playback, metrics) = callbacks::<f32>(FRAMES, 1, &args);
+            let mut input = [0.0; FRAMES];
+            let mut output = [0.0; FRAMES * 3];
+            let mut rendered = Vec::new();
+            for period in 0..10 {
+                input[0] = if period == 0 { 0.25 } else { 0.0 };
+                capture.process(&input);
+                playback.process(&mut output);
+                rendered.extend(output.as_chunks::<3>().0.iter().map(|frame| frame[0]));
+                assert!(output
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .all(|frame| frame[1..] == [0.0; 2]));
+            }
+            assert_eq!(metrics.faults.load(Ordering::Relaxed), 0);
+            let queue_start =
+                rendered.len() - metrics.played_frames.load(Ordering::Relaxed) as usize;
+            assert_eq!(rendered[queue_start + 512], 0.25, "{mode:?}");
+            assert_eq!(rendered.iter().filter(|&&sample| sample != 0.0).count(), 1);
         }
     }
 

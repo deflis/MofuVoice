@@ -40,6 +40,7 @@ pub(super) fn spec(field: NumberField, unit: PitchUnit) -> NumberSpec {
     let (min, max, step) = match field {
         NumberField::Pitch if unit == PitchUnit::Percent => (50., Some(200.), None),
         NumberField::Pitch | NumberField::FormantShift => (-12., Some(12.), Some(0.01)),
+        NumberField::StftFormantStrength => (0., Some(1.), Some(0.01)),
         NumberField::Frames => (1., Some(8192.), Some(1.)),
         NumberField::DeesserFrequencyHz => (2000., Some(12000.), Some(1.)),
         NumberField::DeesserThresholdDb => (-60., Some(0.), Some(0.1)),
