@@ -63,6 +63,7 @@ mise run build
   ```powershell
   mise run check
   ```
+  CIの Linux `rust` ジョブと同じゲートです。`cargo fmt --check` に加え、`--all-features` / `--no-default-features` / `--features cpal-backend` の3系統で `clippy -D warnings` を実行します。PR作成前に通してください。
 - **テストの実行**:
   ```powershell
   cargo test --release
