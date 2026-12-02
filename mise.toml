@@ -20,15 +20,31 @@ description = "Build the GPUI desktop application"
 run = "cargo build --release --features desktop --locked --bin MofuVoice"
 
 [tasks.fmt]
+description = "Format Rust sources"
 run = "cargo fmt"
 
 [tasks."fmt:check"]
+description = "Check Rust formatting without writing"
 run = "cargo fmt --check"
 
-[tasks.lint]
+[tasks."lint:all-features"]
+description = "Clippy with default ASIO/desktop features"
 run = "cargo clippy --all-targets --all-features --locked -- -D warnings"
 
+[tasks."lint:core"]
+description = "Clippy for shared DSP core without platform backends"
+run = "cargo clippy --no-default-features --all-targets --locked -- -D warnings"
+
+[tasks."lint:cpal"]
+description = "Clippy for CPAL backend without ASIO or desktop"
+run = "cargo clippy --no-default-features --features cpal-backend --all-targets --locked -- -D warnings"
+
+[tasks.lint]
+description = "Run the CI-equivalent Clippy feature matrix"
+depends = ["lint:all-features", "lint:core", "lint:cpal"]
+
 [tasks.check]
+description = "Run CI-equivalent fmt and Clippy gates"
 depends = ["fmt:check", "lint"]
 
 [tasks."setup:ci"]
