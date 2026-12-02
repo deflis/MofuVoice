@@ -119,6 +119,42 @@ fn missing_fundamental_routing_and_residuals_per_mode() {
 }
 
 #[test]
+fn dense_harmonics_shift_the_fundamental_in_every_mode() {
+    let f0 = 200.0;
+    let pitch = 2f64.powf(7.0 / 12.0);
+    let input: Vec<_> = (0..12_800)
+        .map(|i| {
+            (1..=20)
+                .map(|h| {
+                    let weight = 0.1 / (f64::from(h)).sqrt();
+                    weight * tone(f0 * f64::from(h), i)
+                })
+                .sum::<f64>()
+        })
+        .collect();
+    let params = Parameters {
+        pitch,
+        envelope_strength: 0.0,
+        ..Parameters::NEUTRAL
+    };
+    for mode in MODES {
+        let output = render(&mut online(mode, params, false), &input, 251);
+        let steady = &output[6_400..];
+        let target = amplitude(steady, f0 * pitch);
+        let residual = amplitude(steady, f0);
+        eprintln!("{mode:?}: target={target:.5} residual={residual:.5}");
+        assert!(
+            target > 0.05,
+            "{mode:?} missing shifted fundamental {target}"
+        );
+        assert!(
+            residual < 0.02,
+            "{mode:?} original fundamental residual {residual}"
+        );
+    }
+}
+
+#[test]
 fn formant_only_keeps_pitch_and_changes_tracked_amplitudes() {
     let input: Vec<_> = (0..11_200)
         .map(|i| {

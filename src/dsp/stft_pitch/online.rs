@@ -24,8 +24,8 @@ const AMPLITUDE_FLOOR: f64 = 1e-8;
 const CONTROL_HISTORY: usize = N + H;
 /// Fundamental-equivalent Hz cap when projecting a track to the synthesis origin.
 const SYNTHESIS_CORRECTION_HZ: f64 = 25.0;
-/// Cap simultaneous Path B fits so the realtime QR stays within a hop budget.
-const B_FIT_CAPACITY: usize = 16;
+/// Safety cap matching the tracker peak budget; prefer low-frequency partials first.
+const B_FIT_CAPACITY: usize = PEAK_CAPACITY;
 
 /// Routing for Asymmetric STFT. Selected when the processor is created.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -155,7 +155,7 @@ impl PathB {
                 && track.confidence >= 0.5
             {
                 self.candidates.push((
-                    track.confidence,
+                    hz,
                     track.id,
                     Carrier {
                         hz,
@@ -164,8 +164,9 @@ impl PathB {
                 ));
             }
         }
+        // Keep the lowest partials (including the fundamental) when capping.
         self.candidates
-            .sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+            .sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
         self.candidates.truncate(B_FIT_CAPACITY);
         self.candidates.sort_unstable_by_key(|(_, id, _)| *id);
         for &(_, id, carrier) in &self.candidates {
@@ -221,6 +222,10 @@ impl PathB {
         }
         std::mem::swap(&mut self.previous, &mut self.next);
         self.next.clear();
+    }
+
+    fn owns(&self, id: u64) -> bool {
+        self.ids.binary_search(&id).is_ok() || self.previous.iter().any(|model| model.id == id)
     }
 }
 
@@ -403,6 +408,10 @@ impl FrameProcessor for Online {
         )
         .unwrap();
         let obs = self.analysis.analyze(frame);
+        // Fit Path B before ROI routing so unfitted B-band tracks can fall back to A.
+        if let Some(b) = &mut self.b {
+            b.update(self.mode, frame, &obs, ratios, params.pitch);
+        }
 
         self.periodic.fill(0.0);
         self.a_eligible.fill(1.0);
@@ -436,7 +445,10 @@ impl FrameProcessor for Online {
                 outer_width,
                 activity,
             };
-            let assigned_b = self.mode.uses_b(track.birth_hz);
+            let assigned_b = self
+                .b
+                .as_ref()
+                .is_some_and(|b| self.mode.uses_b(track.birth_hz) && b.owns(track.id));
             if track.state != TrackState::Release {
                 let center_bin = track.source_bin.round() as usize;
                 self.confidence[center_bin] = self.confidence[center_bin].max(track.confidence);
@@ -580,7 +592,6 @@ impl FrameProcessor for Online {
         };
 
         if let Some(b) = &mut self.b {
-            b.update(self.mode, frame, &obs, ratios, params.pitch);
             if self.a.is_none() && !aperiodic {
                 return output.direct(|samples| {
                     samples.copy_from_slice(&frame.samples[N - M..]);
