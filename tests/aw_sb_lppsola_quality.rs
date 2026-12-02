@@ -508,8 +508,13 @@ fn audio_processor_has_fixed_wet_latency_and_exact_block_invariance() {
         input.extend(vowel(rate, rate as usize / 4, F0, true));
         input.extend([0.0; 1024]);
         let render_blocks = |sizes: &[usize]| {
-            let mut dsp =
-                AudioProcessor::<f64>::new(rate, 512, DspSettings::from(&options)).unwrap();
+            let mut dsp = AudioProcessor::<f64>::new(
+                rate,
+                512,
+                DspSettings::from(&options),
+                mofu_voice::mute::Mute::shared(),
+            )
+            .unwrap();
             let mut output = vec![0.0; input.len()];
             let mut start = 0;
             for size in sizes.iter().cycle() {

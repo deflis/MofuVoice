@@ -2,6 +2,7 @@
 use mofu_voice::{
     audio::{AudioProcessor, DspSettings},
     cli::Options,
+    mute::Mute,
     RATE,
 };
 use std::{error::Error, fs, path::Path};
@@ -123,7 +124,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         .chain(args.iter().skip(5).cloned()),
     )?;
     let latency = options.pitch.active_latency(options.voice_enabled);
-    let mut dsp = AudioProcessor::<f64>::new(RATE, 512, DspSettings::from(&options))?;
+    let mut dsp =
+        AudioProcessor::<f64>::new(RATE, 512, DspSettings::from(&options), Mute::shared())?;
     let directory = Path::new(&args[1]);
     for name in ["input.wav", "processed.wav"] {
         if directory.join(name).exists() {

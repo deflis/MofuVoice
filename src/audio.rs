@@ -3,9 +3,10 @@ use crate::{
     dsp::Sample,
     gate::{GateSettings, NoiseGate},
     level::{AutoLevel, LevelSettings},
+    mute::{Mute, MuteFader},
     pitch::{PitchSettings, PitchShifter},
 };
-use std::error::Error;
+use std::{error::Error, sync::Arc};
 
 /// Hard ceiling for a single DSP callback block. Backends must reject larger periods
 /// before starting streams so process paths never assert on the working buffer.
@@ -116,13 +117,18 @@ pub struct DspChain {
     pub(crate) gate: NoiseGate,
     pub(crate) level: AutoLevel,
     pub(crate) deesser: crate::deesser::DeEsser,
+    mute: MuteFader,
 }
 
 impl DspChain {
-    pub fn new(settings: DspSettings) -> Result<Self, Box<dyn Error>> {
-        Self::with_sample_rate(settings, crate::RATE)
+    pub fn new(settings: DspSettings, mute: Arc<Mute>) -> Result<Self, Box<dyn Error>> {
+        Self::with_sample_rate(settings, crate::RATE, mute)
     }
-    pub fn with_sample_rate(settings: DspSettings, rate: u32) -> Result<Self, Box<dyn Error>> {
+    pub fn with_sample_rate(
+        settings: DspSettings,
+        rate: u32,
+        mute: Arc<Mute>,
+    ) -> Result<Self, Box<dyn Error>> {
         crate::validate_sample_rate(rate)?;
         Ok(Self {
             working: vec![0.0; MAX_DSP_FRAMES],
@@ -143,6 +149,7 @@ impl DspChain {
                 settings.deesser_parameters,
                 rate,
             )?,
+            mute: MuteFader::new(mute, rate),
         })
     }
 
@@ -223,6 +230,7 @@ impl DspChain {
                 FilterStage::Voice => unreachable!(),
             }
         }
+        self.mute.apply(working);
         for ((source, value), dest) in input.iter().zip(working.iter()).zip(output.iter_mut()) {
             *dest = convert(*source, *value);
         }
@@ -242,11 +250,12 @@ impl<T: Sample> AudioProcessor<T> {
         rate: u32,
         max_frames: usize,
         settings: DspSettings,
+        mute: Arc<Mute>,
     ) -> Result<Self, Box<dyn Error>> {
         crate::validate_sample_rate(rate)?;
         DspChain::validate_block_frames(max_frames)?;
         Ok(Self {
-            chain: DspChain::with_sample_rate(settings, rate)?,
+            chain: DspChain::with_sample_rate(settings, rate, mute)?,
             scratch: vec![0.0; max_frames],
             sample_type: std::marker::PhantomData,
         })

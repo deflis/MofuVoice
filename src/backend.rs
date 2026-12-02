@@ -1,6 +1,6 @@
 //! Control-thread boundary for native audio backends. No native handles escape this API.
-use crate::audio::DspSettings;
-use std::error::Error;
+use crate::{audio::DspSettings, mute::Mute};
+use std::{error::Error, sync::Arc};
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -150,6 +150,7 @@ pub trait AudioBackend {
         frames: u32,
         routing: &ChannelRouting,
         dsp: DspSettings,
+        mute: Arc<Mute>,
     ) -> Result<Box<dyn AudioStream>>;
 }
 
@@ -324,6 +325,7 @@ impl AudioBackend for AsioBackend {
         frames: u32,
         routing: &ChannelRouting,
         dsp: DspSettings,
+        mute: Arc<Mute>,
     ) -> Result<Box<dyn AudioStream>> {
         let driver = load_driver(name)?;
         let config = crate::asio::Configuration::query(&driver)?;
@@ -333,6 +335,7 @@ impl AudioBackend for AsioBackend {
             frames,
             routing,
             dsp,
+            mute,
             self.sample_rate,
         )?;
         engine.set_device_name(name);

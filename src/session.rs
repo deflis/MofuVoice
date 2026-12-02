@@ -1,5 +1,5 @@
 //! Owns the audio worker independently of the presentation layer.
-use crate::{audio::DspSettings, backend, cli::Options};
+use crate::{audio::DspSettings, backend, cli::Options, mute::Mute};
 use std::{
     error::Error,
     sync::{
@@ -66,6 +66,7 @@ pub struct Session {
     logging: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     status: Arc<Mutex<String>>,
+    mute: Arc<Mute>,
 }
 impl Session {
     pub fn new() -> Self {
@@ -79,6 +80,7 @@ impl Session {
             logging: Arc::new(AtomicBool::new(false)),
             stop: Arc::new(AtomicBool::new(false)),
             status: Arc::new(Mutex::new("Ready. Inspect settings or start audio.".into())),
+            mute: Mute::shared(),
         }
     }
     pub fn start(&mut self, options: Options) -> Result<(), String> {
@@ -92,6 +94,7 @@ impl Session {
         let log = Arc::clone(&self.log);
         *log.lock().unwrap() = AudioLog::default();
         let logging = Arc::clone(&self.logging);
+        let mute = Arc::clone(&self.mute);
         *info.lock().unwrap() = AudioInfo {
             phase: "opening",
             ..AudioInfo::default()
@@ -100,7 +103,7 @@ impl Session {
         match thread::Builder::new()
             .name("audio-control".into())
             .spawn(move || {
-                let result = run_audio(options, &stop, &status, &info, &log, &logging);
+                let result = run_audio(options, &stop, &status, &info, &log, &logging, mute);
                 if let Err(error) = result {
                     let mut info = info.lock().unwrap();
                     info.phase = "error";
@@ -146,6 +149,18 @@ impl Session {
     }
     pub fn set_logging(&self, logging: bool) {
         self.logging.store(logging, Ordering::Release);
+    }
+    pub fn muted(&self) -> bool {
+        self.mute.muted()
+    }
+    pub fn set_muted(&self, muted: bool) {
+        self.mute.set_muted(muted);
+    }
+    pub fn toggle_mute(&self) -> bool {
+        self.mute.toggle()
+    }
+    pub fn mute_handle(&self) -> Arc<Mute> {
+        Arc::clone(&self.mute)
     }
     pub fn info(&self) -> AudioInfo {
         self.info.lock().unwrap().clone()
@@ -206,6 +221,7 @@ fn run_audio(
     info: &Mutex<AudioInfo>,
     log: &Mutex<AudioLog>,
     logging: &AtomicBool,
+    mute: Arc<Mute>,
 ) -> Result<(), Box<dyn Error>> {
     let kind = backend::resolve(options.backend);
     #[cfg(all(windows, feature = "asio"))]
@@ -242,6 +258,7 @@ fn run_audio(
         options.frames,
         &routing,
         DspSettings::from(&options),
+        mute,
     )?;
     let configuration = engine.configuration();
     update_configuration(info, &configuration, &options, "opening", kind);

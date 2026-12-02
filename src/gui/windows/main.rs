@@ -1,4 +1,5 @@
 use crate::gui::{
+    hotkey::MUTE_HOTKEY_LABEL,
     layout,
     model::AppModel,
     preferences::{Language, Section},
@@ -90,6 +91,18 @@ impl Render for MainView {
                             ),
                     )
                     .child(
+                        Button::new("mute-audio")
+                            .label(if m.muted {
+                                format!("{} ({MUTE_HOTKEY_LABEL})", t("ミュート解除"))
+                            } else {
+                                format!("{} ({MUTE_HOTKEY_LABEL})", t("ミュート"))
+                            })
+                            .disabled(m.shutting_down())
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.model.update(cx, |m, cx| m.toggle_mute(cx))
+                            })),
+                    )
+                    .child(
                         Button::new("inspect-audio")
                             .label(t("デバイスを検査"))
                             .disabled(!can_start)
@@ -98,6 +111,13 @@ impl Render for MainView {
                             })),
                     ),
             )
+            .when_some(m.hotkey_error.as_ref(), |body, error| {
+                body.child(
+                    div()
+                        .text_color(crate::gui::theme::palette(cx).danger)
+                        .child(error.clone()),
+                )
+            })
             .child(
                 div()
                     .flex()

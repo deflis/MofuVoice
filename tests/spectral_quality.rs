@@ -228,6 +228,7 @@ fn formant_quality_at_rate(
             rate,
             512,
             mofu_voice::audio::DspSettings::from(&options),
+            mofu_voice::mute::Mute::shared(),
         )
         .unwrap();
         for (a, b) in input.chunks(512).zip(output.chunks_mut(512)) {

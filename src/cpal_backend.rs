@@ -466,6 +466,7 @@ impl AudioBackend for CpalBackend {
         frames: u32,
         routing: &ChannelRouting,
         dsp: DspSettings,
+        mute: Arc<crate::mute::Mute>,
     ) -> Result<Box<dyn AudioStream>> {
         let prepared = self.prepare(name, frames, routing, false)?;
         match (prepared.input_format, prepared.output_format) {
@@ -474,6 +475,7 @@ impl AudioBackend for CpalBackend {
                 frames,
                 routing,
                 dsp,
+                mute,
                 AudioProcessor::process_block,
             ),
             (SampleFormat::I32, SampleFormat::I32) => build::<i32, i32>(
@@ -481,6 +483,7 @@ impl AudioBackend for CpalBackend {
                 frames,
                 routing,
                 dsp,
+                mute,
                 AudioProcessor::process_block,
             ),
             (SampleFormat::I16, SampleFormat::I16) => build::<i16, i16>(
@@ -488,11 +491,12 @@ impl AudioBackend for CpalBackend {
                 frames,
                 routing,
                 dsp,
+                mute,
                 AudioProcessor::process_block,
             ),
-            (SampleFormat::F32, _) => build_converted::<f32>(prepared, frames, routing, dsp),
-            (SampleFormat::I32, _) => build_converted::<i32>(prepared, frames, routing, dsp),
-            (SampleFormat::I16, _) => build_converted::<i16>(prepared, frames, routing, dsp),
+            (SampleFormat::F32, _) => build_converted::<f32>(prepared, frames, routing, dsp, mute),
+            (SampleFormat::I32, _) => build_converted::<i32>(prepared, frames, routing, dsp, mute),
+            (SampleFormat::I16, _) => build_converted::<i16>(prepared, frames, routing, dsp, mute),
             _ => Err("Unsupported negotiated input sample format".into()),
         }
     }
@@ -1223,17 +1227,33 @@ fn build_converted<I: Sample + cpal::SizedSample + Send + 'static>(
     frames: u32,
     routing: &ChannelRouting,
     dsp: DspSettings,
+    mute: Arc<crate::mute::Mute>,
 ) -> Result<Box<dyn AudioStream>> {
     match prepared.output_format {
-        SampleFormat::F32 => {
-            build::<I, f32>(prepared, frames, routing, dsp, AudioProcessor::process_into)
-        }
-        SampleFormat::I32 => {
-            build::<I, i32>(prepared, frames, routing, dsp, AudioProcessor::process_into)
-        }
-        SampleFormat::I16 => {
-            build::<I, i16>(prepared, frames, routing, dsp, AudioProcessor::process_into)
-        }
+        SampleFormat::F32 => build::<I, f32>(
+            prepared,
+            frames,
+            routing,
+            dsp,
+            mute,
+            AudioProcessor::process_into,
+        ),
+        SampleFormat::I32 => build::<I, i32>(
+            prepared,
+            frames,
+            routing,
+            dsp,
+            mute,
+            AudioProcessor::process_into,
+        ),
+        SampleFormat::I16 => build::<I, i16>(
+            prepared,
+            frames,
+            routing,
+            dsp,
+            mute,
+            AudioProcessor::process_into,
+        ),
         _ => Err("Unsupported negotiated output sample format".into()),
     }
 }
@@ -1246,6 +1266,7 @@ fn build<
     frames: u32,
     routing: &ChannelRouting,
     dsp: DspSettings,
+    mute: Arc<crate::mute::Mute>,
     process_block: BlockProcessor<I, O>,
 ) -> Result<Box<dyn AudioStream>> {
     let pitch_neutral_latency = dsp.pitch.neutral_latency(dsp.voice_enabled);
@@ -1307,7 +1328,7 @@ fn build<
                 rate,
                 prepared.output_config.sample_rate,
             )?,
-            processor: AudioProcessor::<f64>::new(rate, 1, dsp)?,
+            processor: AudioProcessor::<f64>::new(rate, 1, dsp, Arc::clone(&mute))?,
             queue: producer,
             preview: preview_tap,
             metrics: metrics.clone(),
@@ -1317,7 +1338,7 @@ fn build<
         let mut capture = Capture {
             input_channel: routing.input_channel,
             process_block,
-            processor: AudioProcessor::new(rate, frames as usize, dsp)?,
+            processor: AudioProcessor::new(rate, frames as usize, dsp, mute)?,
             mono: vec![I::default(); frames as usize],
             processed: vec![O::default(); frames as usize],
             channels: prepared.input_config.channels as usize,
@@ -1653,7 +1674,13 @@ mod tests {
             input_rate: 44100,
             input_converter: crate::dsp::resample::RateConverter::new(44100, 48000).unwrap(),
             output_converter: crate::dsp::resample::RateConverter::new(48000, 48000).unwrap(),
-            processor: AudioProcessor::new(48000, 1, DspSettings::from(&options)).unwrap(),
+            processor: AudioProcessor::new(
+                48000,
+                1,
+                DspSettings::from(&options),
+                crate::mute::Mute::shared(),
+            )
+            .unwrap(),
             queue,
             metrics,
             preview: Some(PreviewTap {
@@ -1783,8 +1810,13 @@ mod tests {
             input_rate: 192000,
             input_converter: crate::dsp::resample::RateConverter::new(192000, 48000).unwrap(),
             output_converter: crate::dsp::resample::RateConverter::new(48000, 8000).unwrap(),
-            processor: AudioProcessor::new(48000, 1, DspSettings::from(&Options::default()))
-                .unwrap(),
+            processor: AudioProcessor::new(
+                48000,
+                1,
+                DspSettings::from(&Options::default()),
+                crate::mute::Mute::shared(),
+            )
+            .unwrap(),
             queue,
             preview: Some(PreviewTap {
                 converter: crate::dsp::resample::RateConverter::new(8000, 192000).unwrap(),
@@ -2055,7 +2087,13 @@ mod tests {
             input_converter: crate::dsp::resample::RateConverter::new(DSP_RATE, DSP_RATE).unwrap(),
             output_converter: crate::dsp::resample::RateConverter::new(DSP_RATE, OUTPUT_RATE)
                 .unwrap(),
-            processor: AudioProcessor::new(DSP_RATE, 1, DspSettings::from(&options)).unwrap(),
+            processor: AudioProcessor::new(
+                DSP_RATE,
+                1,
+                DspSettings::from(&options),
+                crate::mute::Mute::shared(),
+            )
+            .unwrap(),
             queue: producer,
             preview: None,
             metrics: metrics.clone(),
@@ -2174,6 +2212,7 @@ mod tests {
                     options.sample_rate,
                     max_frames,
                     DspSettings::from(&options),
+                    crate::mute::Mute::shared(),
                 )
                 .unwrap(),
                 mono: vec![I::default(); max_frames],
@@ -2582,7 +2621,13 @@ mod tests {
         let args = ["--pitch", "3", "--gate", "on", "--auto-level", "on"];
         let input: Vec<f32> = (0..12000).map(|i| (i as f32 * 0.025).sin() * 0.1).collect();
         let options = Options::parse(args.map(String::from)).unwrap();
-        let mut reference = AudioProcessor::new(RATE, 512, DspSettings::from(&options)).unwrap();
+        let mut reference = AudioProcessor::new(
+            RATE,
+            512,
+            DspSettings::from(&options),
+            crate::mute::Mute::shared(),
+        )
+        .unwrap();
         let mut expected = vec![0.0; input.len()];
         for (a, b) in input.chunks(512).zip(expected.chunks_mut(512)) {
             reference.process_block(a, b).unwrap();
@@ -2674,6 +2719,7 @@ mod tests {
                     RATE,
                     512,
                     DspSettings::from(&Options::parse(args.iter().map(|s| s.to_string())).unwrap()),
+                    crate::mute::Mute::shared(),
                 )
                 .unwrap();
                 let mut expected = vec![0.0; 512];
@@ -2761,7 +2807,13 @@ mod tests {
                     .unwrap(),
                 output_converter: crate::dsp::resample::RateConverter::new(dsp_rate, output_rate)
                     .unwrap(),
-                processor: AudioProcessor::new(dsp_rate, 1, DspSettings::from(&options)).unwrap(),
+                processor: AudioProcessor::new(
+                    dsp_rate,
+                    1,
+                    DspSettings::from(&options),
+                    crate::mute::Mute::shared(),
+                )
+                .unwrap(),
                 queue,
                 metrics: metrics.clone(),
             };
@@ -3254,7 +3306,13 @@ mod tests {
             input_rate: 96000,
             input_converter: crate::dsp::resample::RateConverter::new(96000, 48000).unwrap(),
             output_converter: crate::dsp::resample::RateConverter::new(48000, 44100).unwrap(),
-            processor: AudioProcessor::new(48000, 1, DspSettings::from(&options)).unwrap(),
+            processor: AudioProcessor::new(
+                48000,
+                1,
+                DspSettings::from(&options),
+                crate::mute::Mute::shared(),
+            )
+            .unwrap(),
             queue,
             metrics: metrics.clone(),
         };
@@ -3302,7 +3360,13 @@ mod tests {
                         .unwrap(),
                     output_converter: crate::dsp::resample::RateConverter::new(48000, 44100)
                         .unwrap(),
-                    processor: AudioProcessor::new(48000, 1, DspSettings::from(&options)).unwrap(),
+                    processor: AudioProcessor::new(
+                        48000,
+                        1,
+                        DspSettings::from(&options),
+                        crate::mute::Mute::shared(),
+                    )
+                    .unwrap(),
                     queue,
                     metrics: metrics.clone(),
                 };

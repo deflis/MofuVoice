@@ -5,13 +5,35 @@ use mofu_voice::{
     gate::NoiseGate,
     RATE,
 };
+use std::sync::Arc;
 
 fn settings(args: &[&str]) -> DspSettings {
     DspSettings::from(&Options::parse(args.iter().map(|s| s.to_string())).unwrap())
 }
 
+#[test]
+fn live_mute_fades_output_without_changing_bypass_when_unmuted() {
+    let mute = mofu_voice::mute::Mute::shared();
+    let mut processor = AudioProcessor::new(RATE, 512, settings(&[]), Arc::clone(&mute)).unwrap();
+    let input = [0.5_f64; 512];
+    let mut output = [0.0; 512];
+    processor.process_block(&input, &mut output).unwrap();
+    assert_eq!(input.map(f64::to_bits), output.map(f64::to_bits));
+
+    mute.set_muted(true);
+    processor.process_block(&input, &mut output).unwrap();
+    assert!(output[0] < 0.5);
+    assert!(output[240..].iter().all(|&sample| sample == 0.0));
+
+    mute.set_muted(false);
+    processor.process_block(&input, &mut output).unwrap();
+    assert!(output[0] > 0.0 && output[0] < 0.5);
+    assert_eq!(output[511], 0.5);
+}
+
 fn bypass<T: Sample + std::fmt::Debug>(input: &[T]) -> Vec<T> {
-    let mut processor = AudioProcessor::new(RATE, 2, settings(&[])).unwrap();
+    let mut processor =
+        AudioProcessor::new(RATE, 2, settings(&[]), mofu_voice::mute::Mute::shared()).unwrap();
     let mut output = vec![T::default(); input.len()];
     for (a, b) in input.chunks(2).zip(output.chunks_mut(2)) {
         processor.process_block(a, b).unwrap();
@@ -47,7 +69,13 @@ fn level_and_compressor_switches_reach_the_audio_pipeline_in_all_formats() {
                     .build()
                     .unwrap()
                     .process_in_place(&mut expected);
-                let mut processor = AudioProcessor::<T>::new(RATE, 63, settings(&args)).unwrap();
+                let mut processor = AudioProcessor::<T>::new(
+                    RATE,
+                    63,
+                    settings(&args),
+                    mofu_voice::mute::Mute::shared(),
+                )
+                .unwrap();
                 let mut actual = vec![T::default(); input.len()];
                 for (source, dest) in input.chunks(63).zip(actual.chunks_mut(63)) {
                     processor.process_block(source, dest).unwrap();
@@ -65,7 +93,13 @@ fn level_and_compressor_switches_reach_the_audio_pipeline_in_all_formats() {
 #[test]
 fn gate_only_silences_invalid_samples_without_losing_input_telemetry() {
     let input = [0.25_f32, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0];
-    let mut processor = AudioProcessor::new(RATE, 5, settings(&["--gate", "on"])).unwrap();
+    let mut processor = AudioProcessor::new(
+        RATE,
+        5,
+        settings(&["--gate", "on"]),
+        mofu_voice::mute::Mute::shared(),
+    )
+    .unwrap();
     let mut output = [0.0; 5];
     assert_eq!(processor.process_block(&input, &mut output).unwrap(), 4);
     assert!(output.iter().all(|sample| sample.is_finite()));
@@ -83,8 +117,13 @@ fn auto_gate_rejects_quiet_clicks_across_callback_boundaries() {
         }
     }
     let run = |frames| {
-        let mut processor =
-            AudioProcessor::<f32>::new(RATE, frames, settings(&["--gate", "on"])).unwrap();
+        let mut processor = AudioProcessor::<f32>::new(
+            RATE,
+            frames,
+            settings(&["--gate", "on"]),
+            mofu_voice::mute::Mute::shared(),
+        )
+        .unwrap();
         let mut output = vec![0.0; input.len()];
         for (source, dest) in input.chunks(frames).zip(output.chunks_mut(frames)) {
             processor.process_block(source, dest).unwrap();
@@ -127,7 +166,8 @@ fn pipeline_matches_rumble_gate_deesser_pitch_eq_level_order_across_variable_blo
     let mut eq = dsp.eq.build().unwrap();
     let mut level = dsp.level.build().unwrap();
     let mut deesser = mofu_voice::deesser::DeEsser::new(dsp.deesser);
-    let mut processor = AudioProcessor::<f32>::new(RATE, 512, dsp).unwrap();
+    let mut processor =
+        AudioProcessor::<f32>::new(RATE, 512, dsp, mofu_voice::mute::Mute::shared()).unwrap();
     let input: Vec<_> = (0..12000).map(|i| (i as f32 * 0.03).sin() * 0.1).collect();
     let mut gated = vec![0.0_f64; input.len()];
     let mut expected = vec![0.0; input.len()];
@@ -162,10 +202,28 @@ fn pipeline_matches_rumble_gate_deesser_pitch_eq_level_order_across_variable_blo
 #[test]
 fn invalid_configuration_and_buffers_fail_without_advancing_state() {
     for (rate, frames) in [(32000, 512), (0, 512), (RATE, 0), (RATE, 8193)] {
-        assert!(AudioProcessor::<f32>::new(rate, frames, settings(&[])).is_err());
+        assert!(AudioProcessor::<f32>::new(
+            rate,
+            frames,
+            settings(&[]),
+            mofu_voice::mute::Mute::shared()
+        )
+        .is_err());
     }
-    let mut processor = AudioProcessor::<f32>::new(RATE, 64, settings(&["--pitch", "3"])).unwrap();
-    let mut fresh = AudioProcessor::<f32>::new(RATE, 64, settings(&["--pitch", "3"])).unwrap();
+    let mut processor = AudioProcessor::<f32>::new(
+        RATE,
+        64,
+        settings(&["--pitch", "3"]),
+        mofu_voice::mute::Mute::shared(),
+    )
+    .unwrap();
+    let mut fresh = AudioProcessor::<f32>::new(
+        RATE,
+        64,
+        settings(&["--pitch", "3"]),
+        mofu_voice::mute::Mute::shared(),
+    )
+    .unwrap();
     let mut wrong = [1.0; 65];
     assert!(processor.process_block(&[0.1; 65], &mut wrong).is_err());
     assert_eq!(wrong, [0.0; 65]);
@@ -185,8 +243,13 @@ fn rumble_only_filters_before_neutral_pitch_without_gate_or_level() {
         .collect();
     let mut expected: Vec<f64> = input.iter().map(|s| s.normalized()).collect();
     mofu_voice::rumble::RumbleFilter::new(true).process_in_place(&mut expected);
-    let mut processor =
-        AudioProcessor::<f32>::new(RATE, 512, settings(&["--rumble-filter", "on"])).unwrap();
+    let mut processor = AudioProcessor::<f32>::new(
+        RATE,
+        512,
+        settings(&["--rumble-filter", "on"]),
+        mofu_voice::mute::Mute::shared(),
+    )
+    .unwrap();
     let mut actual = vec![0.0; input.len()];
     for (source, dest) in input.chunks(511).zip(actual.chunks_mut(511)) {
         processor.process_block(source, dest).unwrap();
@@ -206,6 +269,7 @@ fn nonzero_input_count_survives_integer_dc_removal() {
                 RATE,
                 512,
                 settings(&["--rumble-filter", "on", "--gate", gate]),
+                mofu_voice::mute::Mute::shared(),
             )
             .unwrap();
             let dc = T::from_normalized(0.1);
@@ -239,8 +303,13 @@ fn deesser_only_attenuates_highs_through_shared_backend_pipeline() {
     let input: Vec<f32> = (0..48000)
         .map(|i| (0.4 * (std::f64::consts::TAU * 8000.0 * i as f64 / RATE as f64).sin()) as f32)
         .collect();
-    let mut processor =
-        AudioProcessor::<f32>::new(RATE, 512, settings(&["--deesser", "on"])).unwrap();
+    let mut processor = AudioProcessor::<f32>::new(
+        RATE,
+        512,
+        settings(&["--deesser", "on"]),
+        mofu_voice::mute::Mute::shared(),
+    )
+    .unwrap();
     let mut actual = vec![0.0; input.len()];
     for (source, dest) in input.chunks(63).zip(actual.chunks_mut(63)) {
         assert_eq!(
@@ -275,7 +344,13 @@ fn deesser_mode_only_changes_presentation_and_custom_parameters_reach_audio() {
     for mode in ["simple", "pro"] {
         let mut args = common.to_vec();
         args.extend(["--deesser-mode", mode]);
-        let mut processor = AudioProcessor::<f32>::new(RATE, 512, settings(&args)).unwrap();
+        let mut processor = AudioProcessor::<f32>::new(
+            RATE,
+            512,
+            settings(&args),
+            mofu_voice::mute::Mute::shared(),
+        )
+        .unwrap();
         let mut output = vec![0.0; input.len()];
         for (source, dest) in input.chunks(127).zip(output.chunks_mut(127)) {
             processor.process_block(source, dest).unwrap();
@@ -292,15 +367,20 @@ fn selected_rates_preserve_neutral_bits_and_wet_block_continuity() {
     for rate in mofu_voice::SAMPLE_RATES {
         let input = [f32::from_bits(0x7fc01234), -0.0, f32::from_bits(1), 0.25];
         let mut output = [0.0; 4];
-        let mut processor = AudioProcessor::new(rate, 4, settings(&[])).unwrap();
+        let mut processor =
+            AudioProcessor::new(rate, 4, settings(&[]), mofu_voice::mute::Mute::shared()).unwrap();
         processor.process_block(&input, &mut output).unwrap();
         assert_eq!(input.map(f32::to_bits), output.map(f32::to_bits));
-        let mut integers = AudioProcessor::<i32>::new(rate, 4, settings(&[])).unwrap();
+        let mut integers =
+            AudioProcessor::<i32>::new(rate, 4, settings(&[]), mofu_voice::mute::Mute::shared())
+                .unwrap();
         let input = [i32::MIN, -1, 0, i32::MAX];
         let mut output = [0; 4];
         integers.process_block(&input, &mut output).unwrap();
         assert_eq!(input, output);
-        let mut shorts = AudioProcessor::<i16>::new(rate, 4, settings(&[])).unwrap();
+        let mut shorts =
+            AudioProcessor::<i16>::new(rate, 4, settings(&[]), mofu_voice::mute::Mute::shared())
+                .unwrap();
         let input = [i16::MIN, -1, 0, i16::MAX];
         let mut output = [0; 4];
         shorts.process_block(&input, &mut output).unwrap();
@@ -327,8 +407,16 @@ fn selected_rates_preserve_neutral_bits_and_wet_block_continuity() {
         let input: Vec<f32> = (0..8192)
             .map(|i| (0.2 * (std::f64::consts::TAU * 300.0 * i as f64 / rate as f64).sin()) as f32)
             .collect();
-        let mut whole = AudioProcessor::new(rate, input.len(), settings(&args)).unwrap();
-        let mut split = AudioProcessor::new(rate, 63, settings(&args)).unwrap();
+        let mut whole = AudioProcessor::new(
+            rate,
+            input.len(),
+            settings(&args),
+            mofu_voice::mute::Mute::shared(),
+        )
+        .unwrap();
+        let mut split =
+            AudioProcessor::new(rate, 63, settings(&args), mofu_voice::mute::Mute::shared())
+                .unwrap();
         let mut expected = vec![0.0; input.len()];
         let mut actual = expected.clone();
         whole.process_block(&input, &mut expected).unwrap();
@@ -344,7 +432,9 @@ fn selected_rates_preserve_neutral_bits_and_wet_block_continuity() {
 #[test]
 fn selected_rates_keep_filter_frequencies_and_envelope_times() {
     fn render(rate: u32, input: &[f32], args: &[&str]) -> Vec<f32> {
-        let mut processor = AudioProcessor::new(rate, 512, settings(args)).unwrap();
+        let mut processor =
+            AudioProcessor::new(rate, 512, settings(args), mofu_voice::mute::Mute::shared())
+                .unwrap();
         let mut output = vec![0.0; input.len()];
         for (input, output) in input.chunks(512).zip(output.chunks_mut(512)) {
             processor.process_block(input, output).unwrap();
@@ -435,10 +525,18 @@ fn mixed_formats_quantize_only_after_the_complete_chain() {
         .map(|i| ((i as f64 * 0.07).sin() * 123456789.0) as i32)
         .collect();
     let normalized: Vec<f64> = input.iter().map(|s| s.normalized()).collect();
-    let mut reference = AudioProcessor::<f64>::new(RATE, 8192, settings(&args)).unwrap();
+    let mut reference = AudioProcessor::<f64>::new(
+        RATE,
+        8192,
+        settings(&args),
+        mofu_voice::mute::Mute::shared(),
+    )
+    .unwrap();
     let mut expected = vec![0.0_f64; input.len()];
     reference.process_block(&normalized, &mut expected).unwrap();
-    let mut processor = AudioProcessor::<i32>::new(RATE, 127, settings(&args)).unwrap();
+    let mut processor =
+        AudioProcessor::<i32>::new(RATE, 127, settings(&args), mofu_voice::mute::Mute::shared())
+            .unwrap();
     let mut actual = vec![0_i16; input.len()];
     for (source, dest) in input.chunks(127).zip(actual.chunks_mut(127)) {
         processor.process_into(source, dest).unwrap();
@@ -450,7 +548,9 @@ fn mixed_formats_quantize_only_after_the_complete_chain() {
             .map(|s| i16::from_normalized(*s))
             .collect::<Vec<_>>()
     );
-    let mut processor = AudioProcessor::<i32>::new(RATE, 127, settings(&args)).unwrap();
+    let mut processor =
+        AudioProcessor::<i32>::new(RATE, 127, settings(&args), mofu_voice::mute::Mute::shared())
+            .unwrap();
     let mut actual = vec![0.0_f64; input.len()];
     for (source, dest) in input.chunks(127).zip(actual.chunks_mut(127)) {
         processor.process_into(source, dest).unwrap();
@@ -466,7 +566,9 @@ fn f64_bypass_preserves_all_bits_and_mixed_invalid_blocks_leave_state_unchanged(
         f64::from_bits(1),
         f64::MAX,
     ];
-    let mut p = AudioProcessor::<f64>::new(RATE, 4, settings(&[])).unwrap();
+    let mut p =
+        AudioProcessor::<f64>::new(RATE, 4, settings(&[]), mofu_voice::mute::Mute::shared())
+            .unwrap();
     let mut out = [0.0_f64; 4];
     p.process_block(&input, &mut out).unwrap();
     assert_eq!(input.map(f64::to_bits), out.map(f64::to_bits));

@@ -116,7 +116,13 @@ fn complete_chain_matches_independent_processors_in_all_formats() {
             .process_in_place(&mut expected);
         let expected: Vec<T> = expected.into_iter().map(T::from_normalized).collect();
         for frames in [1, 63, 512] {
-            let mut processor = AudioProcessor::new(RATE, frames, DspSettings::from(&o)).unwrap();
+            let mut processor = AudioProcessor::new(
+                RATE,
+                frames,
+                DspSettings::from(&o),
+                mofu_voice::mute::Mute::shared(),
+            )
+            .unwrap();
             let mut actual = vec![T::default(); input.len()];
             for (source, output) in input.chunks(frames).zip(actual.chunks_mut(frames)) {
                 processor.process_block(source, output).unwrap();
@@ -137,17 +143,28 @@ fn voice_disabled_preserves_bits_with_non_neutral_saved_pitch() {
     o.pitch.semitones = 7.0;
     let input = [f32::from_bits(0x7fc01234), -0.0, f32::from_bits(1), 0.25];
     let mut output = [0.0; 4];
-    AudioProcessor::new(RATE, 4, DspSettings::from(&o))
-        .unwrap()
-        .process_block(&input, &mut output)
-        .unwrap();
+    AudioProcessor::new(
+        RATE,
+        4,
+        DspSettings::from(&o),
+        mofu_voice::mute::Mute::shared(),
+    )
+    .unwrap()
+    .process_block(&input, &mut output)
+    .unwrap();
     assert_eq!(input.map(f32::to_bits), output.map(f32::to_bits));
     assert_eq!(o.pitch.semitones, 7.0);
 }
 
 #[test]
 fn all_enabled_stages_do_not_allocate_in_callback() {
-    let mut p = AudioProcessor::new(RATE, 512, DspSettings::from(&configured())).unwrap();
+    let mut p = AudioProcessor::new(
+        RATE,
+        512,
+        DspSettings::from(&configured()),
+        mofu_voice::mute::Mute::shared(),
+    )
+    .unwrap();
     let input = [0.3_f32; 512];
     let mut output = [0.0; 512];
     ALLOCATIONS.with(|n| n.set(0));

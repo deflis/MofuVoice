@@ -419,8 +419,9 @@ impl Engine {
         frames: u32,
         routing: &crate::backend::ChannelRouting,
         dsp: DspSettings,
+        mute: std::sync::Arc<crate::mute::Mute>,
     ) -> Result<Self> {
-        Self::open_with_sample_rate(driver, config, frames, routing, dsp, RATE)
+        Self::open_with_sample_rate(driver, config, frames, routing, dsp, mute, RATE)
     }
     pub fn open_with_sample_rate(
         driver: Driver,
@@ -428,6 +429,7 @@ impl Engine {
         frames: u32,
         routing: &crate::backend::ChannelRouting,
         dsp: DspSettings,
+        mute: std::sync::Arc<crate::mute::Mute>,
         rate: u32,
     ) -> Result<Self> {
         config.validate_rate(frames, rate)?;
@@ -443,7 +445,7 @@ impl Engine {
         } else {
             0
         };
-        let dsp = DspChain::with_sample_rate(dsp, rate)?;
+        let dsp = DspChain::with_sample_rate(dsp, rate, mute)?;
         let state = Arc::new(CallbackState {
             sample_rate: rate,
             input_channel,
@@ -860,9 +862,10 @@ mod tests {
             processing: AtomicBool::new(false),
             metrics: Metrics::default(),
             dsp: UnsafeCell::new(
-                DspChain::new(DspSettings::from(
-                    &crate::cli::Options::parse(Vec::<String>::new()).unwrap(),
-                ))
+                DspChain::new(
+                    DspSettings::from(&crate::cli::Options::parse(Vec::<String>::new()).unwrap()),
+                    crate::mute::Mute::shared(),
+                )
                 .unwrap(),
             ),
             scratch: UnsafeCell::new(vec![0.0; 4]),
@@ -910,9 +913,10 @@ mod tests {
             processing: AtomicBool::new(false),
             metrics: Metrics::default(),
             dsp: UnsafeCell::new(
-                DspChain::new(DspSettings::from(
-                    &crate::cli::Options::parse(Vec::<String>::new()).unwrap(),
-                ))
+                DspChain::new(
+                    DspSettings::from(&crate::cli::Options::parse(Vec::<String>::new()).unwrap()),
+                    crate::mute::Mute::shared(),
+                )
                 .unwrap(),
             ),
             scratch: UnsafeCell::new(vec![0.0; 4]),
