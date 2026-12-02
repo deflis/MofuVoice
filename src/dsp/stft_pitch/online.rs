@@ -22,6 +22,10 @@ const BIN_HZ: f64 = SAMPLE_RATE as f64 / K as f64;
 const B_LIMIT_HZ: f64 = 4_000.0;
 const AMPLITUDE_FLOOR: f64 = 1e-8;
 const CONTROL_HISTORY: usize = N + H;
+/// Fundamental-equivalent Hz cap when projecting a track to the synthesis origin.
+const SYNTHESIS_CORRECTION_HZ: f64 = 25.0;
+/// Cap simultaneous Path B fits so the realtime QR stays within a hop budget.
+const B_FIT_CAPACITY: usize = 16;
 
 /// Routing for Asymmetric STFT. Selected when the processor is created.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -111,6 +115,7 @@ struct PathB {
     merge: MergeSpectra,
     carriers: Vec<Carrier>,
     ids: Vec<u64>,
+    candidates: Vec<(f64, u64, Carrier)>,
     previous: Vec<Model>,
     next: Vec<Model>,
 }
@@ -122,6 +127,7 @@ impl PathB {
             merge: MergeSpectra::new(),
             carriers: Vec::with_capacity(PEAK_CAPACITY),
             ids: Vec::with_capacity(PEAK_CAPACITY),
+            candidates: Vec::with_capacity(PEAK_CAPACITY),
             // Room for releasing models of tracks the analysis already dropped.
             previous: Vec::with_capacity(2 * TRACK_CAPACITY),
             next: Vec::with_capacity(2 * TRACK_CAPACITY),
@@ -139,20 +145,32 @@ impl PathB {
         let center = frame.time.origin();
         self.carriers.clear();
         self.ids.clear();
+        self.candidates.clear();
         for track in obs.tracks {
-            let hz = track.frequency_at(center as f64, 0.0);
+            let hz = track.frequency_at(center as f64, SYNTHESIS_CORRECTION_HZ);
             if track.state != TrackState::Release
                 && mode.uses_b(track.birth_hz)
                 && (0.0..SAMPLE_RATE as f64 / 2.0).contains(&hz)
                 && hz > 0.0
                 && track.confidence >= 0.5
             {
-                self.ids.push(track.id);
-                self.carriers.push(Carrier {
-                    hz,
-                    hz_per_second: 0.0,
-                });
+                self.candidates.push((
+                    track.confidence,
+                    track.id,
+                    Carrier {
+                        hz,
+                        hz_per_second: track.slope_hz_per_second,
+                    },
+                ));
             }
+        }
+        self.candidates
+            .sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        self.candidates.truncate(B_FIT_CAPACITY);
+        self.candidates.sort_unstable_by_key(|(_, id, _)| *id);
+        for &(_, id, carrier) in &self.candidates {
+            self.ids.push(id);
+            self.carriers.push(carrier);
         }
         let fit = if self.carriers.is_empty() {
             None
@@ -162,7 +180,8 @@ impl PathB {
                     frame,
                     &self.carriers,
                     FitOptions {
-                        order: Order::ComplexAm,
+                        // Stationary keeps the realtime QR within a hop; AM is for offline/tests.
+                        order: Order::Stationary,
                         mu_amplitude: 0.0,
                         mu_slope: 0.0,
                     },
@@ -398,7 +417,8 @@ impl FrameProcessor for Online {
         let core_width = (0.43 * spacing).min(7.0);
         let outer_width = (0.8 * spacing).min(14.0);
         for track in obs.tracks {
-            let local_bin = track.frequency_at(frame.time.origin() as f64, 0.0) / BIN_HZ;
+            let local_bin =
+                track.frequency_at(frame.time.origin() as f64, SYNTHESIS_CORRECTION_HZ) / BIN_HZ;
             if local_bin <= 0.0 || local_bin >= (BINS - 1) as f64 {
                 continue;
             }

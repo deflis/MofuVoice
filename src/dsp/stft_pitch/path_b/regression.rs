@@ -28,14 +28,15 @@ pub(crate) struct Regression {
     max_tracks: usize,
     matrix: Vec<f64>,
     rhs: Vec<f64>,
+    #[cfg(test)]
     singular: Vec<f64>,
     #[cfg(test)]
     right: Vec<f64>,
     #[cfg(test)]
     reference: Vec<f64>,
-    harmonics: Vec<Harmonic>,
     #[cfg(test)]
     svd_harmonics: Vec<Harmonic>,
+    harmonics: Vec<Harmonic>,
 }
 
 impl Regression {
@@ -48,12 +49,13 @@ impl Regression {
             max_tracks,
             matrix: vec![0.0; N.max(2 * cols) * cols],
             rhs: vec![0.0; N.max(2 * cols)],
+            harmonics: Vec::with_capacity(max_tracks),
+            #[cfg(test)]
             singular: vec![0.0; cols * cols],
             #[cfg(test)]
             right: vec![0.0; cols * cols],
             #[cfg(test)]
             reference: vec![0.0; cols],
-            harmonics: Vec::with_capacity(max_tracks),
             #[cfg(test)]
             svd_harmonics: Vec::with_capacity(max_tracks),
         })
@@ -131,7 +133,8 @@ impl Regression {
             );
         };
         models(&self.rhs[..cols], &mut self.harmonics);
-        if !Self::weighted_rms(frame, &root_weights, &self.harmonics).is_finite() {
+        // Avoid a second N×P model evaluation on the realtime path; validity is enough.
+        if !self.harmonics.iter().all(|model| model.valid()) {
             return Err(Error::InvalidInput);
         }
         Ok(Fit {
@@ -280,7 +283,8 @@ impl Regression {
             }
         }
         householder(&mut self.matrix[..N * cols], &mut self.rhs[..N], cols);
-        let raw = singular_values(&self.matrix, &mut self.singular, cols, None);
+        // Realtime path: estimate κ(R) from the QR diagonal instead of Jacobi SVD.
+        let raw = triangular_condition(&self.matrix, cols);
         if options.mu_amplitude == 0.0 && (order == Order::Stationary || options.mu_slope == 0.0) {
             return (raw, raw);
         }
@@ -303,7 +307,7 @@ impl Regression {
             &mut self.rhs[..2 * cols],
             cols,
         );
-        let regularized = singular_values(&self.matrix, &mut self.singular, cols, None);
+        let regularized = triangular_condition(&self.matrix, cols);
         (raw, regularized)
     }
 
@@ -418,8 +422,25 @@ fn householder(matrix: &mut [f64], rhs: &mut [f64], cols: usize) {
     }
 }
 
+/// O(cols) condition estimate from the absolute diagonal of upper-triangular R.
+fn triangular_condition(matrix: &[f64], cols: usize) -> f64 {
+    let mut max = 0.0_f64;
+    let mut min = f64::INFINITY;
+    for j in 0..cols {
+        let diagonal = matrix[j * cols + j].abs();
+        max = max.max(diagonal);
+        min = min.min(diagonal);
+    }
+    if min > 0.0 && min.is_finite() {
+        max / min
+    } else {
+        f64::INFINITY
+    }
+}
+
 // One-sided Jacobi SVD of R. R has the singular values of the weighted
 // design, so the condition estimate does not square the condition number.
+#[cfg(test)]
 fn singular_values(
     matrix: &[f64],
     work: &mut [f64],
