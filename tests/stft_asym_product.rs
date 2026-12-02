@@ -1,6 +1,7 @@
 use mofu_voice::{
     audio::{AudioProcessor, DspSettings},
     cli::Options,
+    mute::Mute,
     pitch::{PitchAlgorithm, PitchSettings, StftMode},
 };
 
@@ -14,7 +15,13 @@ fn signal(sample: usize) -> f64 {
 
 fn render(options: &Options, input: &[f64], block: usize) -> Vec<f64> {
     let mut processor =
-        AudioProcessor::new(options.sample_rate, block, DspSettings::from(options)).unwrap();
+        AudioProcessor::new(
+            options.sample_rate,
+            block,
+            DspSettings::from(options),
+            Mute::shared(),
+        )
+        .unwrap();
     let mut output = vec![0.0; input.len()];
     for (input, output) in input.chunks(block).zip(output.chunks_mut(block)) {
         processor.process_block(input, output).unwrap();
