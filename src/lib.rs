@@ -21,6 +21,7 @@ pub mod gui;
 mod gui_settings;
 pub mod level;
 pub mod limiter;
+pub mod mute;
 pub mod pitch;
 pub mod reverb;
 pub mod rumble;

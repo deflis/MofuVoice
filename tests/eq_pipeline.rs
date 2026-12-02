@@ -8,7 +8,13 @@ use mofu_voice::{
 
 fn run<T: Sample>(input: &[T], args: &[&str], block: usize) -> Vec<T> {
     let options = Options::parse(args.iter().map(|arg| (*arg).into())).unwrap();
-    let mut processor = AudioProcessor::new(RATE, block, DspSettings::from(&options)).unwrap();
+    let mut processor = AudioProcessor::new(
+        RATE,
+        block,
+        DspSettings::from(&options),
+        mofu_voice::mute::Mute::shared(),
+    )
+    .unwrap();
     let mut output = vec![T::default(); input.len()];
     for (source, dest) in input.chunks(block).zip(output.chunks_mut(block)) {
         processor.process_block(source, dest).unwrap();

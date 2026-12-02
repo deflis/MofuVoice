@@ -121,7 +121,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         args[3].clone(),
     ])?;
     let latency = options.pitch.latency();
-    let mut dsp = AudioProcessor::<f64>::new(RATE, 512, DspSettings::from(&options))?;
+    let mut dsp = AudioProcessor::<f64>::new(
+        RATE,
+        512,
+        DspSettings::from(&options),
+        mofu_voice::mute::Mute::shared(),
+    )?;
     let directory = Path::new(&args[1]);
     for name in ["input.wav", "processed.wav"] {
         if directory.join(name).exists() {

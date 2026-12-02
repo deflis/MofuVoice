@@ -3,6 +3,7 @@ use crate::{cli::Options, gui_settings};
 use gpui_kit::*;
 use std::error::Error;
 mod draft;
+mod hotkey;
 mod layout;
 mod model;
 mod plots;

@@ -1,5 +1,6 @@
 use super::{
     draft::Generation,
+    hotkey::MuteHotkey,
     preferences::{Preferences, Section},
     windows,
     windows::settings::SettingsView,
@@ -33,6 +34,8 @@ pub struct AppModel {
     pub error: String,
     pub busy: bool,
     pub active: bool,
+    pub muted: bool,
+    pub hotkey_error: Option<String>,
     pub closing: bool,
     pub quit_requested: bool,
     pub quit_save_failed: bool,
@@ -43,6 +46,7 @@ pub struct AppModel {
     pub log_window: Option<AnyWindowHandle>,
     pub spectrum_window: Option<AnyWindowHandle>,
     pub generation: Generation,
+    _hotkey: Option<MuteHotkey>,
     _poll: Task<()>,
 }
 impl AppModel {
@@ -55,9 +59,13 @@ impl AppModel {
     ) -> Self {
         let session = Arc::new(Mutex::new(Session::new()));
         let poll_session = session.clone();
+        let (hotkey, hotkey_error) = match MuteHotkey::start() {
+            Ok(hotkey) => (Some(hotkey), None),
+            Err(error) => (None, Some(error)),
+        };
         let executor = cx.background_executor().clone();
         let poll = cx.spawn(async move |this, cx| loop {
-            executor.timer(Duration::from_millis(100)).await;
+            executor.timer(Duration::from_millis(50)).await;
             let generation = match this.update(cx, |m, _| {
                 if m.busy || m.closing {
                     None
@@ -69,11 +77,19 @@ impl AppModel {
                 Ok(None) => continue,
                 Err(_) => break,
             };
+            let hotkey_toggle = this
+                .update(cx, |m, _| {
+                    m._hotkey.as_ref().is_some_and(|h| h.poll_toggle())
+                })
+                .unwrap_or(false);
             let session = poll_session.clone();
             let snapshot = executor
                 .spawn(async move {
                     let mut s = session.lock().expect("session control lock");
-                    (s.poll(), s.info(), s.status(), s.log_info())
+                    if hotkey_toggle {
+                        s.toggle_mute();
+                    }
+                    (s.poll(), s.info(), s.status(), s.log_info(), s.muted())
                 })
                 .await;
             if this
@@ -89,11 +105,13 @@ impl AppModel {
                         || m.info != snapshot.1
                         || m.status != snapshot.2
                         || (m.logging && m.log != snapshot.3)
+                        || m.muted != snapshot.4
                     {
                         m.active = snapshot.0;
                         m.info = snapshot.1;
                         m.status = snapshot.2;
                         m.log = if m.logging { snapshot.3 } else { None };
+                        m.muted = snapshot.4;
                         cx.notify();
                     }
                     if m.quit_requested && !m.busy {
@@ -125,6 +143,8 @@ impl AppModel {
             error: String::new(),
             busy: false,
             active: false,
+            muted: false,
+            hotkey_error,
             closing: false,
             quit_requested: false,
             quit_save_failed: false,
@@ -135,8 +155,20 @@ impl AppModel {
             log_window: None,
             spectrum_window: None,
             generation: Generation::default(),
+            _hotkey: hotkey,
             _poll: poll,
         }
+    }
+    pub fn toggle_mute(&mut self, cx: &mut Context<Self>) {
+        if self.shutting_down() {
+            return;
+        }
+        self.muted = self
+            .session
+            .lock()
+            .expect("session control lock")
+            .toggle_mute();
+        cx.notify();
     }
     pub fn text(&self, key: &str) -> String {
         self.preferences.text(key)
