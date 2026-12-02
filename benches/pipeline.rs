@@ -118,9 +118,13 @@ fn main() {
                             "8000,2,0.7".into(),
                         ])
                         .unwrap();
-                        let mut dsp =
-                            AudioProcessor::<f32>::new(rate, frames, DspSettings::from(&options))
-                                .unwrap();
+                        let mut dsp = AudioProcessor::<f32>::new(
+                            rate,
+                            frames,
+                            DspSettings::from(&options),
+                            mofu_voice::mute::Mute::shared(),
+                        )
+                        .unwrap();
                         let mut output = vec![0.0; frames];
                         let start = Instant::now();
                         #[cfg(windows)]

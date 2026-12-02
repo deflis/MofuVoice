@@ -65,6 +65,7 @@ fn run_audio(backend: &dyn backend::AudioBackend, options: &cli::Options) -> bac
         options.frames,
         &routing,
         DspSettings::from(options),
+        mofu_voice::mute::Mute::shared(),
     )?;
     if backend::resolve(options.backend) != backend::BackendKind::Cpal {
         mofu_voice::spectrum::set_sample_rate(options.sample_rate);
@@ -213,6 +214,7 @@ mod tests {
             _: u32,
             _: &backend::ChannelRouting,
             _: DspSettings,
+            _: std::sync::Arc<mofu_voice::mute::Mute>,
         ) -> backend::Result<Box<dyn backend::AudioStream>> {
             // Stop before playback and prove the CLI reached the primary open.
             Err("primary open reached".into())

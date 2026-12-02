@@ -58,7 +58,13 @@ fn portable_processor_does_not_allocate_with_rumble_gate_pitch_eq_level_and_dees
         .map(String::from),
     )
     .unwrap();
-    let mut processor = AudioProcessor::<f64>::new(RATE, 512, DspSettings::from(&options)).unwrap();
+    let mut processor = AudioProcessor::<f64>::new(
+        RATE,
+        512,
+        DspSettings::from(&options),
+        mofu_voice::mute::Mute::shared(),
+    )
+    .unwrap();
     let input = [0.1; 512];
     let mut output = [0.0; 512];
     ALLOCATIONS.with(|n| n.set(0));
