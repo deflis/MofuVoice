@@ -93,6 +93,8 @@ impl Options {
         let mut rate_given = false;
         let mut pitch_given = false;
         let mut algorithm_given = false;
+        let mut stft_mode_given = false;
+        let mut stft_strength_given = false;
         let mut precision_given = false;
         let mut estimator_given = false;
         let mut window_given = [false; 4];
@@ -219,9 +221,22 @@ impl Options {
                 "--pitch-algorithm" if !algorithm_given => {
                     options.pitch.algorithm =
                         crate::pitch::PitchAlgorithm::parse(&args.next().ok_or(
-                            "--pitch-algorithm requires phase-locked, pvsola, pvsola-sync, td-psola, td-psola-resampled, fd-psola or aw-sb-lppsola",
+                            "--pitch-algorithm requires phase-locked, pvsola, pvsola-sync, td-psola, td-psola-resampled, fd-psola, aw-sb-lppsola or stft-asym",
                         )?)?;
                     algorithm_given = true;
+                }
+                "--stft-mode" if !stft_mode_given => {
+                    options.pitch.stft_mode = crate::pitch::StftMode::parse(
+                        &args.next().ok_or("--stft-mode requires a mode")?,
+                    )?;
+                    stft_mode_given = true;
+                }
+                "--stft-formant-strength" if !stft_strength_given => {
+                    options.pitch.stft_formant_strength = args
+                        .next()
+                        .ok_or("--stft-formant-strength requires a value from 0 to 1")?
+                        .parse()?;
+                    stft_strength_given = true;
                 }
                 "--pitch" if !pitch_given => {
                     options.pitch.semitones =
@@ -449,6 +464,8 @@ impl Options {
                     || pitch_given
                     || estimator_given
                     || algorithm_given
+                    || stft_mode_given
+                    || stft_strength_given
                     || precision_given
                     || window_given.iter().any(|given| *given)
                     || formant_given
@@ -473,7 +490,7 @@ impl Options {
                     || input_channel_given
                     || output_channels_given))
         {
-            return Err("Choose one CLI mode: --help, --list-devices, --inspect [--device NAME] [--frames N] [--sample-rate HZ], or [--device NAME] [--frames N] [--sample-rate HZ] [--seconds N] [--pitch SEMITONES] [--math-precision standard|accurate] [--analysis-window 1024|2048|4096|8192] [--synthesis-window 256|512|1024|2048] [--psola-pitch-estimator yin|mpm|mpm-fft|nccf] [--psola-analysis-window 1024|2048|4096|8192] [--psola-synthesis-window 256|512|1024|2048] [--pitch-algorithm phase-locked|pvsola|pvsola-sync|td-psola|td-psola-resampled|fd-psola|aw-sb-lppsola] [--formant preserve|off] [--formant-shift SEMITONES] [--eq on|off] [--eq-mode simple|pro] [--eq-bandN HZ,DB,Q] [--eq-output DB] [--auto-level on|off] [--compressor on|off] [--level-target DB] [--level-max-gain DB] [--level-floor DB] [--level-response MS] [--compress-threshold DB] [--compress-ratio N] [--compress-attack MS] [--compress-release MS] [--deesser on|off] [--deesser-mode simple|pro] [--deesser-frequency HZ] [--deesser-threshold DBFS] [--deesser-range DB] [--deesser-attack MS] [--deesser-release MS] [--rumble-filter on|off] [--gate on|off] [--gate-threshold auto|DB] [--gate-attack MS] [--gate-release MS]".into());
+            return Err("Choose one CLI mode: --help, --list-devices, --inspect [--device NAME] [--frames N] [--sample-rate HZ], or [--device NAME] [--frames N] [--sample-rate HZ] [--seconds N] [--pitch SEMITONES] [--math-precision standard|accurate] [--analysis-window 1024|2048|4096|8192] [--synthesis-window 256|512|1024|2048] [--psola-pitch-estimator yin|mpm|mpm-fft|nccf] [--psola-analysis-window 1024|2048|4096|8192] [--psola-synthesis-window 256|512|1024|2048] [--pitch-algorithm phase-locked|pvsola|pvsola-sync|td-psola|td-psola-resampled|fd-psola|aw-sb-lppsola|stft-asym] [--stft-mode a-full|b-limited|b-full|hybrid-b-a] [--stft-formant-strength 0..1] [--formant preserve|off] [--formant-shift SEMITONES] [--eq on|off] [--eq-mode simple|pro] [--eq-bandN HZ,DB,Q] [--eq-output DB] [--auto-level on|off] [--compressor on|off] [--level-target DB] [--level-max-gain DB] [--level-floor DB] [--level-response MS] [--compress-threshold DB] [--compress-ratio N] [--compress-attack MS] [--compress-release MS] [--deesser on|off] [--deesser-mode simple|pro] [--deesser-frequency HZ] [--deesser-threshold DBFS] [--deesser-range DB] [--deesser-attack MS] [--deesser-release MS] [--rumble-filter on|off] [--gate on|off] [--gate-threshold auto|DB] [--gate-attack MS] [--gate-release MS]".into());
         }
         Ok(options)
     }
@@ -490,7 +507,14 @@ impl Options {
         self.pitch
             .algorithm
             .validate_formants(self.pitch.preserve_formants)?;
-        if !self.pitch.preserve_formants && self.pitch.formant_shift != 0.0 {
+        self.pitch
+            .algorithm
+            .validate_sample_rate(self.sample_rate)?;
+        crate::pitch::validate_stft_formant_strength(self.pitch.stft_formant_strength)?;
+        if self.pitch.algorithm != crate::pitch::PitchAlgorithm::StftAsym
+            && !self.pitch.preserve_formants
+            && self.pitch.formant_shift != 0.0
+        {
             return Err(crate::pitch::InvalidFormant.into());
         }
         self.eq.validate()?;
@@ -564,6 +588,58 @@ impl Options {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stft_asym_flags_are_strict_in_cli_and_gui() {
+        use super::Options;
+        use crate::pitch::{PitchAlgorithm, StftMode};
+
+        for mode in StftMode::ALL {
+            let args = [
+                "--pitch-algorithm",
+                "stft-asym",
+                "--stft-mode",
+                mode.name(),
+                "--pitch",
+                "4",
+                "--formant-shift",
+                "-2.5",
+                "--stft-formant-strength",
+                "0.3",
+            ];
+            let cli = Options::parse(args.map(String::from)).unwrap();
+            let gui = Options::parse_gui(args.map(String::from)).unwrap();
+            assert_eq!(cli.pitch, gui.pitch);
+            assert_eq!(cli.pitch.algorithm, PitchAlgorithm::StftAsym);
+            assert_eq!(cli.pitch.stft_mode, mode);
+            assert_eq!(cli.pitch.stft_formant_strength, 0.3);
+            assert_eq!(cli.pitch.formant_shift, -2.5);
+        }
+        let algorithm = ["--pitch-algorithm", "stft-asym"];
+        assert_eq!(parse(&algorithm).unwrap().pitch.stft_mode, StftMode::AFull);
+        for flags in [
+            &["--stft-mode", "A Full"][..],
+            &["--stft-mode", "a-full", "--stft-mode", "b-full"],
+            &["--stft-formant-strength", "NaN"],
+            &["--stft-formant-strength", "1.1"],
+            &["--sample-rate", "44100"],
+        ] {
+            let args = [algorithm.as_slice(), flags].concat();
+            assert!(parse(&args).is_err(), "{args:?}");
+            assert!(Options::parse_gui(args.into_iter().map(String::from)).is_err());
+        }
+        let error = parse(&["--pitch-algorithm", "unknown-pitch"]).unwrap_err();
+        assert!(error.to_string().contains("stft-asym"));
+        assert!(parse(&[
+            "--pitch-algorithm",
+            "stft-asym",
+            "--formant",
+            "off",
+            "--formant-shift",
+            "2"
+        ])
+        .is_ok());
+    }
+
     #[test]
     fn selectable_pitch_algorithms_are_strict_and_default_to_phase_locked() {
         use crate::pitch::PitchAlgorithm;

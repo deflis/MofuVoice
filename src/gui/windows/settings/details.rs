@@ -82,9 +82,10 @@ impl SettingsView {
                 let formant = self.draft.formant_shift.parse::<f64>().unwrap_or(0.);
                 let vocoder = voice::uses_vocoder(algorithm, formant);
                 let psola = voice::uses_psola(algorithm);
-                body = body
-                    .child(self.render_select(SelectField::MathPrecision, cx))
-                    .child(self.render_select(SelectField::PitchAlgorithm, cx));
+                if algorithm != PitchAlgorithm::StftAsym {
+                    body = body.child(self.render_select(SelectField::MathPrecision, cx));
+                }
+                body = body.child(self.render_select(SelectField::PitchAlgorithm, cx));
                 if vocoder {
                     body = body
                         .child(self.render_select(SelectField::AnalysisWindow, cx))
@@ -119,6 +120,11 @@ impl SettingsView {
                     body = body.child(model.text("PVSOLAのウィンドウ長は固定です。"));
                 } else if algorithm == PitchAlgorithm::AwSbLppsola {
                     body = body.child(model.text("AW-SB-LPPSOLAのウィンドウ長は固定です。"));
+                } else if algorithm == PitchAlgorithm::StftAsym {
+                    body = body
+                        .child(self.render_select(SelectField::StftMode, cx))
+                        .child(self.render_number(NumberField::StftFormantStrength, FieldStyle::Number, window, cx))
+                        .child(model.text("48 kHz専用。合成窓512サンプル、ホップ128サンプル固定。経路を変更するには停止してください。"));
                 }
             }
             Section::Deesser => {

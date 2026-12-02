@@ -136,6 +136,14 @@ impl SettingsView {
             Self::set_pitch_algorithm,
         ));
 
+        let stft_mode = new_select(fields::stft_mode_choices(), &draft.stft_mode, window, cx);
+        subscriptions.push(subscribe_select(
+            &stft_mode,
+            window,
+            cx,
+            Self::set_stft_mode,
+        ));
+
         let psola_pitch_estimator = new_select(
             fields::pitch_estimator_choices(prefs),
             &draft.psola_pitch_estimator,
@@ -227,6 +235,7 @@ impl SettingsView {
                 pitch_unit,
                 math_precision,
                 pitch_algorithm,
+                stft_mode,
                 psola_pitch_estimator,
                 analysis_window,
                 synthesis_window,
@@ -389,6 +398,9 @@ impl SettingsView {
         }
         match field {
             SelectField::Backend | SelectField::Device(_) | SelectField::SampleRate => true,
+            SelectField::StftMode => {
+                self.draft.voice_enabled && self.draft.pitch_algorithm == PitchAlgorithm::StftAsym
+            }
             SelectField::PitchUnit
             | SelectField::MathPrecision
             | SelectField::PitchAlgorithm
@@ -409,6 +421,11 @@ impl SettingsView {
             NumberField::Frames => true,
             NumberField::Pitch => self.draft.voice_enabled,
             NumberField::FormantShift => self.draft.voice_enabled && self.draft.preserve_formants,
+            NumberField::StftFormantStrength => {
+                self.draft.voice_enabled
+                    && self.draft.preserve_formants
+                    && self.draft.pitch_algorithm == PitchAlgorithm::StftAsym
+            }
             NumberField::GateThresholdDb => {
                 self.draft.gate_enabled
                     && self.draft.gate_threshold_mode == GateThresholdMode::Manual
@@ -551,7 +568,10 @@ impl SettingsView {
             return;
         }
         self.draft.set_toggle(field, value);
-        if field == ToggleField::PreserveFormants && !value {
+        if field == ToggleField::PreserveFormants
+            && !value
+            && self.draft.pitch_algorithm != PitchAlgorithm::StftAsym
+        {
             self.draft
                 .set_number_text(NumberField::FormantShift, "0".into());
             self.sync_number_widgets(NumberField::FormantShift, window, cx);
@@ -794,6 +814,28 @@ impl SettingsView {
         if algorithm.uses_td_psola() {
             self.draft.preserve_formants = true;
         }
+        if algorithm != PitchAlgorithm::StftAsym && !self.draft.preserve_formants {
+            self.draft
+                .set_number_text(NumberField::FormantShift, "0".into());
+            self.sync_number_widgets(NumberField::FormantShift, window, cx);
+        }
+        self.clear_feedback();
+        self.finish_edit(window, cx);
+    }
+
+    pub(super) fn set_stft_mode(
+        &mut self,
+        mode: StftMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.editable_select(SelectField::StftMode, cx) {
+            return;
+        }
+        self.draft.stft_mode = mode;
+        self.selects
+            .stft_mode
+            .update(cx, |s, cx| s.set_selected_value(&mode, window, cx));
         self.clear_feedback();
         self.finish_edit(window, cx);
     }
@@ -947,6 +989,9 @@ impl SettingsView {
         self.selects.math_precision.update(cx, |s, cx| {
             s.set_items(fields::math_precision_choices(&prefs), window, cx);
             s.set_selected_value(&self.draft.math_precision, window, cx);
+        });
+        self.selects.stft_mode.update(cx, |s, cx| {
+            s.set_selected_value(&self.draft.stft_mode, window, cx);
         });
         self.selects.pitch_algorithm.update(cx, |s, cx| {
             s.set_items(fields::pitch_algorithm_choices(&prefs), window, cx);

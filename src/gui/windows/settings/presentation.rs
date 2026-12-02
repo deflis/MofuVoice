@@ -69,6 +69,10 @@ impl SettingsView {
                 .bg(bg)
                 .disabled(disabled)
                 .into_any_element(),
+            SelectField::StftMode => Select::new(&self.selects.stft_mode)
+                .bg(bg)
+                .disabled(disabled)
+                .into_any_element(),
             SelectField::PsolaPitchEstimator => Select::new(&self.selects.psola_pitch_estimator)
                 .bg(bg)
                 .disabled(disabled)
@@ -294,13 +298,13 @@ impl SettingsView {
                         "100%が元の高さ、50%で1オクターブ下、200%で1オクターブ上です。",
                     ));
                 }
+                body = body.child(self.render_number(
+                    NumberField::Pitch,
+                    FieldStyle::VoiceSlider,
+                    window,
+                    cx,
+                ));
                 body = body
-                    .child(self.render_number(
-                        NumberField::Pitch,
-                        FieldStyle::VoiceSlider,
-                        window,
-                        cx,
-                    ))
                     .child(self.render_number(
                         NumberField::FormantShift,
                         FieldStyle::VoiceSlider,
@@ -309,9 +313,14 @@ impl SettingsView {
                     ))
                     .child(t(
                         "声の太さ・明るさです。残響（リバーブ）とは別の調整です。",
-                    ))
-                    .child(self.reset_button(ResetTarget::Voice, "元の声に戻す", owner.clone(), cx))
-                    .child(self.render_toggle(ToggleField::PreserveFormants, owner, cx));
+                    ));
+                body = body.child(self.reset_button(
+                    ResetTarget::Voice,
+                    "元の声に戻す",
+                    owner.clone(),
+                    cx,
+                ));
+                body = body.child(self.render_toggle(ToggleField::PreserveFormants, owner, cx));
                 if !self.draft.voice_enabled {
                     body = body.child(t("バイパス中。変換量は保持されます。"));
                 }

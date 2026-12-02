@@ -23,7 +23,7 @@ use crate::gui::{
 use crate::{
     backend::{self, BackendKind},
     cli::Options,
-    pitch::{MathPrecision, PitchAlgorithm, PitchEstimator},
+    pitch::{MathPrecision, PitchAlgorithm, PitchEstimator, StftMode},
 };
 use fields::Choice;
 use gpui_kit::{
@@ -64,6 +64,7 @@ struct SelectControls {
     pitch_unit: Entity<SelectState<Vec<Choice<PitchUnit>>>>,
     math_precision: Entity<SelectState<Vec<Choice<MathPrecision>>>>,
     pitch_algorithm: Entity<SelectState<Vec<Choice<PitchAlgorithm>>>>,
+    stft_mode: Entity<SelectState<Vec<Choice<StftMode>>>>,
     psola_pitch_estimator: Entity<SelectState<Vec<Choice<PitchEstimator>>>>,
     analysis_window: Entity<SelectState<Vec<Choice<usize>>>>,
     synthesis_window: Entity<SelectState<Vec<Choice<usize>>>>,

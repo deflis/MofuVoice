@@ -30,10 +30,11 @@ pub enum PitchAlgorithm {
     /// Pitch-synchronous frame transform with complex-spectrum compression/expansion.
     FdPsola,
     AwSbLppsola,
+    StftAsym,
 }
 
 impl PitchAlgorithm {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::PhaseLocked,
         Self::Pvsola,
         Self::PvsolaSync,
@@ -41,6 +42,7 @@ impl PitchAlgorithm {
         Self::TdPsolaResampled,
         Self::FdPsola,
         Self::AwSbLppsola,
+        Self::StftAsym,
     ];
     pub const SPECTRAL: [Self; 2] = [Self::PhaseLocked, Self::PvsolaSync];
 
@@ -52,6 +54,7 @@ impl PitchAlgorithm {
         match self {
             Self::Pvsola => crate::dsp::psola::PVSOLA_LATENCY,
             Self::AwSbLppsola => crate::dsp::aw_sb_lppsola::AW_SB_LPPSOLA_LATENCY,
+            Self::StftAsym => crate::dsp::stft_pitch::api::M,
             Self::TdPsola | Self::TdPsolaResampled | Self::FdPsola => {
                 crate::dsp::psola::latency(SpectralWindows::default())
             }
@@ -66,6 +69,13 @@ impl PitchAlgorithm {
         Ok(())
     }
 
+    pub(crate) fn validate_sample_rate(self, sample_rate: u32) -> Result<(), &'static str> {
+        if self == Self::StftAsym && sample_rate != crate::dsp::stft_pitch::api::SAMPLE_RATE {
+            return Err("asymmetric STFT requires a sample rate of 48 kHz");
+        }
+        Ok(())
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Self::PhaseLocked => "phase-locked",
@@ -75,6 +85,7 @@ impl PitchAlgorithm {
             Self::TdPsolaResampled => "td-psola-resampled",
             Self::FdPsola => "fd-psola",
             Self::AwSbLppsola => "aw-sb-lppsola",
+            Self::StftAsym => "stft-asym",
         }
     }
 
@@ -87,10 +98,41 @@ impl PitchAlgorithm {
             "td-psola-resampled" => Ok(Self::TdPsolaResampled),
             "fd-psola" => Ok(Self::FdPsola),
             "aw-sb-lppsola" => Ok(Self::AwSbLppsola),
+            "stft-asym" => Ok(Self::StftAsym),
             _ => {
-                Err("pitch algorithm must be phase-locked, pvsola, pvsola-sync, td-psola, td-psola-resampled, fd-psola or aw-sb-lppsola")
+                Err("pitch algorithm must be phase-locked, pvsola, pvsola-sync, td-psola, td-psola-resampled, fd-psola, aw-sb-lppsola or stft-asym")
             }
         }
+    }
+}
+
+pub use crate::dsp::stft_pitch::online::Mode as StftMode;
+
+impl StftMode {
+    pub const ALL: [Self; 4] = [Self::AFull, Self::BLimited, Self::BFull, Self::HybridBA];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::AFull => "a-full",
+            Self::BLimited => "b-limited",
+            Self::BFull => "b-full",
+            Self::HybridBA => "hybrid-b-a",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self, &'static str> {
+        Self::ALL
+            .into_iter()
+            .find(|mode| mode.name() == value)
+            .ok_or("STFT mode must be a-full, b-limited, b-full or hybrid-b-a")
+    }
+}
+
+pub fn validate_stft_formant_strength(value: f64) -> Result<(), &'static str> {
+    if (0.0..=1.0).contains(&value) {
+        Ok(())
+    } else {
+        Err("STFT formant strength must be between 0 and 1")
     }
 }
 
@@ -195,6 +237,8 @@ pub struct PitchSettings {
     pub psola_windows: SpectralWindows,
     pub psola_pitch_estimator: PitchEstimator,
     pub algorithm: PitchAlgorithm,
+    pub stft_mode: StftMode,
+    pub stft_formant_strength: f64,
     pub semitones: f64,
     pub preserve_formants: bool,
     pub formant_shift: f64,
@@ -205,6 +249,8 @@ impl Default for PitchSettings {
         Self {
             math_precision: MathPrecision::default(),
             algorithm: PitchAlgorithm::PhaseLocked,
+            stft_mode: StftMode::default(),
+            stft_formant_strength: 1.0,
             windows: SpectralWindows::default(),
             psola_windows: SpectralWindows::default(),
             psola_pitch_estimator: PitchEstimator::default(),
@@ -233,20 +279,34 @@ impl PitchSettings {
         }
     }
 
+    #[cfg(any(feature = "cpal-backend", all(windows, feature = "asio")))]
+    pub(crate) fn neutral_latency(self, voice_enabled: bool) -> usize {
+        PitchSettings {
+            semitones: 0.0,
+            formant_shift: 0.0,
+            ..self
+        }
+        .active_latency(voice_enabled)
+    }
+
+    pub fn active_latency(self, voice_enabled: bool) -> usize {
+        if voice_enabled
+            && (self.algorithm == PitchAlgorithm::StftAsym
+                || self.semitones != 0.0
+                || self.formant_shift != 0.0)
+        {
+            self.latency()
+        } else {
+            0
+        }
+    }
+
     pub fn build(self) -> Result<PitchShifter, Box<dyn Error>> {
         self.build_with_sample_rate(crate::RATE)
     }
 
     pub fn build_with_sample_rate(self, sample_rate: u32) -> Result<PitchShifter, Box<dyn Error>> {
-        let mut shifter = PitchShifter::new_with_sample_rate(
-            self.semitones,
-            self.preserve_formants,
-            self.formant_shift,
-            self.algorithm,
-            self.windows,
-            self.psola_windows,
-            sample_rate,
-        )?;
+        let mut shifter = PitchShifter::from_settings(self, sample_rate)?;
         shifter.math_precision = self.math_precision;
         if let Some(pvsola) = &mut shifter.pvsola {
             pvsola.set_math_precision(self.math_precision);
@@ -850,6 +910,7 @@ pub struct PitchShifter {
     psola: Option<crate::dsp::psola::PsolaStream>,
     pvsola: Option<crate::dsp::psola::PvsOla>,
     aw_sb_lppsola: Option<Box<AwPitch>>,
+    stft_asym: Option<crate::dsp::stft_pitch::online::OnlineEngine<f64>>,
     algorithm: PitchAlgorithm,
     synchronizer: sync::Synchronizer,
     fft: Fft,
@@ -934,7 +995,38 @@ impl PitchShifter {
         psola_windows: SpectralWindows,
         sample_rate: u32,
     ) -> Result<Self, Box<dyn Error>> {
+        Self::from_settings(
+            PitchSettings {
+                semitones,
+                preserve_formants,
+                formant_shift,
+                algorithm,
+                windows,
+                psola_windows,
+                ..PitchSettings::default()
+            },
+            sample_rate,
+        )
+    }
+
+    fn from_settings(settings: PitchSettings, sample_rate: u32) -> Result<Self, Box<dyn Error>> {
         use crate::dsp::aw_sb_lppsola::{AwSbLppsola, AwSbLppsolaConfig};
+        use crate::dsp::stft_pitch::{
+            api::ShortWindow,
+            online::{OnlineEngine, Parameters},
+        };
+
+        let PitchSettings {
+            semitones,
+            preserve_formants,
+            formant_shift,
+            algorithm,
+            windows,
+            psola_windows,
+            stft_mode,
+            stft_formant_strength,
+            ..
+        } = settings;
 
         crate::validate_sample_rate(sample_rate)?;
         windows.validate()?;
@@ -946,7 +1038,9 @@ impl PitchShifter {
         let ratio = pitch_ratio(semitones)?;
         let formant_ratio = formant_ratio(formant_shift)?;
         algorithm.validate_formants(preserve_formants)?;
-        if !preserve_formants && formant_shift != 0.0 {
+        algorithm.validate_sample_rate(sample_rate)?;
+        validate_stft_formant_strength(stft_formant_strength)?;
+        if algorithm != PitchAlgorithm::StftAsym && !preserve_formants && formant_shift != 0.0 {
             return Err(InvalidFormant.into());
         }
         let wet = f64::from(semitones != 0.0 || formant_shift != 0.0);
@@ -989,6 +1083,25 @@ impl PitchShifter {
             },
             pvsola: (algorithm == PitchAlgorithm::Pvsola)
                 .then(|| crate::dsp::psola::PvsOla::new(ratio, preserve_formants, formant_ratio)),
+            stft_asym: if algorithm == PitchAlgorithm::StftAsym {
+                Some(OnlineEngine::new_product(
+                    sample_rate,
+                    ShortWindow::Samples256,
+                    stft_mode,
+                    Parameters {
+                        pitch: ratio,
+                        formant: formant_ratio,
+                        envelope_strength: if preserve_formants {
+                            stft_formant_strength
+                        } else {
+                            0.0
+                        },
+                        ..Parameters::NEUTRAL
+                    },
+                )?)
+            } else {
+                None
+            },
             aw_sb_lppsola: if algorithm == PitchAlgorithm::AwSbLppsola {
                 let engine = AwSbLppsola::new(
                     sample_rate,
@@ -1065,11 +1178,35 @@ impl PitchShifter {
         if semitones == self.semitones {
             return Ok(());
         }
+        if let Some(stft) = &mut self.stft_asym {
+            let mut params = stft.parameters();
+            params.pitch = ratio;
+            stft.set_parameters(params).expect("validated pitch ratio");
+        }
         self.semitones = semitones;
         self.target_ratio = ratio;
         self.ratio_step = (ratio - self.ratio) / SMOOTH_SAMPLES as f64;
         self.remaining = SMOOTH_SAMPLES;
         self.target_wet = f64::from(semitones != 0.0 || self.formant_shift != 0.0);
+        Ok(())
+    }
+
+    /// Update independent formant correction for a running asymmetric STFT processor.
+    pub fn set_stft_formants(
+        &mut self,
+        semitones: f64,
+        preserve: bool,
+        strength: f64,
+    ) -> Result<(), Box<dyn Error>> {
+        let stft = self
+            .stft_asym
+            .as_mut()
+            .ok_or("formant updates require asymmetric STFT")?;
+        let mut params = stft.parameters();
+        params.formant = formant_ratio(semitones)?;
+        validate_stft_formant_strength(strength)?;
+        params.envelope_strength = if preserve { strength } else { 0.0 };
+        stft.set_parameters(params)?;
         Ok(())
     }
 
@@ -1557,13 +1694,17 @@ impl PitchShifter {
 
     /// Equal-length blocks; callback storage and FFT tables are never allocated here.
     pub fn process_block(&mut self, input: &[f64], output: &mut [f64]) {
+        assert_eq!(input.len(), output.len());
+        if let Some(stft) = &mut self.stft_asym {
+            stft.process(input, output).expect("validated STFT block");
+            return;
+        }
         let window = self.windows.analysis;
         let queue = 2 * window;
         // Validated analysis lengths and their doubled queues are powers of two.
         // Masking keeps ring indexing exact without a runtime integer division.
         let input_mask = window - 1;
         let output_mask = queue - 1;
-        assert_eq!(input.len(), output.len());
         for (&sample, out) in input.iter().zip(output) {
             let dry = if sample.is_finite() { sample } else { 0.0 };
             if let Some(aw) = &mut self.aw_sb_lppsola {

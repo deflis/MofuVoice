@@ -395,6 +395,7 @@ pub(crate) fn supported_sample_rates(driver: &Driver) -> Result<Vec<u32>> {
 pub use crate::audio::DspSettings;
 pub struct Engine {
     pitch_latency: usize,
+    pitch_neutral_latency: usize,
     configuration: crate::backend::AudioConfiguration,
     details: String,
     driver: Driver,
@@ -438,6 +439,7 @@ impl Engine {
         let input_channel = routing.input_channel;
         let mut output_channels = routing.output_channels.clone();
         output_channels.sort_unstable();
+        let pitch_neutral_latency = dsp.pitch.neutral_latency(dsp.voice_enabled);
         let pitch_latency = if dsp.voice_enabled {
             dsp.pitch.latency()
         } else {
@@ -568,6 +570,7 @@ impl Engine {
         });
         Ok(Self {
             pitch_latency,
+            pitch_neutral_latency,
             configuration: config.audio_configuration(),
             details: config.summary(),
             driver,
@@ -606,9 +609,10 @@ impl Engine {
     pub fn summary(&self) -> String {
         let metrics = &self.state.metrics;
         let latency = self.pitch_latency;
+        let neutral = self.pitch_neutral_latency;
         // asio-sys CallbackInfo does not expose ASIO sample positions, so timestamp and gap
         // counters are unavailable rather than reported as a false zero.
-        format!("duplex blocks={}; frames={}; wet DSP={latency} samples ({:.2} ms), neutral bypass=0; nonzero input samples={}; max callback={:.3} us; deadline misses={}; timestamp blocks=unavailable; sample-position gaps=unavailable; fault flags=0x{:x}", self.blocks(), self.state.frames, latency as f64 * 1000.0 / self.configuration.sample_rate, metrics.nonzero.load(Ordering::Relaxed), metrics.max_ns.load(Ordering::Relaxed) as f64 / 1000.0, metrics.late.load(Ordering::Relaxed), metrics.faults.load(Ordering::Relaxed))
+        format!("duplex blocks={}; frames={}; wet DSP={latency} samples ({:.2} ms), neutral DSP={neutral} samples; nonzero input samples={}; max callback={:.3} us; deadline misses={}; timestamp blocks=unavailable; sample-position gaps=unavailable; fault flags=0x{:x}", self.blocks(), self.state.frames, latency as f64 * 1000.0 / self.configuration.sample_rate, metrics.nonzero.load(Ordering::Relaxed), metrics.max_ns.load(Ordering::Relaxed) as f64 / 1000.0, metrics.late.load(Ordering::Relaxed), metrics.faults.load(Ordering::Relaxed))
     }
     pub fn print_latencies(&self) -> Result<()> {
         println!("{}", self.latency_summary()?);
