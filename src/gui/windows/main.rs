@@ -36,11 +36,13 @@ impl Render for MainView {
         let unsaved_draft = m.has_unsaved_audio_draft(cx);
         let start_guidance = m.start_blocked_message(cx);
         let audio_on = m.active;
-        let audio_pending = m.info.phase == "opening" || m.info.phase == "stopping";
+        // Keep Stop clickable during opening so Session::stop can cancel a blocked driver open.
+        // Only disable while stopping (or shut down / not startable).
+        let audio_stopping = m.info.phase == "stopping";
         // Match React busy (running|stopping). Start was accent; Stop was default control.
-        let audio_busy = audio_on || m.info.phase == "stopping";
+        let audio_busy = audio_on || audio_stopping;
         let audio_toggle_disabled =
-            m.shutting_down() || audio_pending || if audio_on { false } else { !can_start };
+            m.shutting_down() || audio_stopping || if audio_on { false } else { !can_start };
         let error_text = if m.error.is_empty() {
             m.info.error.clone().unwrap_or_default()
         } else {
@@ -108,7 +110,7 @@ impl Render for MainView {
                             .when(audio_busy, |b| b.secondary())
                             .w_full()
                             .h(px(46.))
-                            .label(t(if audio_pending {
+                            .label(t(if audio_stopping {
                                 "切り替え中…"
                             } else if audio_busy {
                                 "音声を停止"
