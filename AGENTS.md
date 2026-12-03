@@ -21,6 +21,8 @@ The `docs/` directory is for documentation intended for general users, such as s
 
 ## Commit Guidelines
 
+Before committing or pushing Rust changes, run `mise run check` (`cargo fmt --check` and the CI-equivalent Clippy feature matrix) in addition to the relevant tests. Enable repository Git hooks once per clone via `mise run hooks:install` so `pre-commit` checks formatting and `pre-push` runs `mise run check`.
+
 After each algorithm improvement, run the relevant validation and commit the changes.
 
 Do not commit incidental reports, work logs, validation summaries, benchmark outputs, or listening notes. Keep these records locally. Commit documentation only when it is necessary for maintaining or using the project, or when explicitly requested by the user.

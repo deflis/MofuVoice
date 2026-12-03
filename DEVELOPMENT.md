@@ -64,6 +64,11 @@ mise run build
   mise run check
   ```
   CIの Linux `rust` ジョブと同じゲートです。`cargo fmt --check` に加え、`--all-features` / `--no-default-features` / `--features cpal-backend` の3系統で `clippy -D warnings` を実行します。PR作成前に通してください。
+- **Gitフックの有効化（初回のみ）**:
+  ```powershell
+  mise run hooks:install
+  ```
+  `core.hooksPath` に `.githooks` を設定し、`pre-commit` で `mise run fmt:check`、`pre-push` で `mise run check` を自動実行します。
 - **テストの実行**:
   ```powershell
   cargo test --release
