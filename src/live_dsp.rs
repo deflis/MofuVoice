@@ -168,10 +168,9 @@ pub(crate) struct Route {
 
 #[derive(Clone, Copy)]
 struct Profile {
+    #[cfg(all(test, not(debug_assertions)))]
     name: &'static str,
     prime: usize,
-    source_shift_ms: Option<f64>,
-    gap_ms: Option<f64>,
 }
 
 #[derive(Clone, Copy)]
@@ -205,10 +204,9 @@ const VERIFIED_TRANSITIONS: &[VerifiedTransition] = &[
         dsp_rate: 48_000,
         accepts: release_transition,
         profile: Profile {
+            #[cfg(all(test, not(debug_assertions)))]
             name: "CPAL 48 kHz / 512",
             prime: 0,
-            source_shift_ms: None,
-            gap_ms: None,
         },
     },
     VerifiedTransition {
@@ -221,10 +219,9 @@ const VERIFIED_TRANSITIONS: &[VerifiedTransition] = &[
         dsp_rate: 48_000,
         accepts: release_transition,
         profile: Profile {
+            #[cfg(all(test, not(debug_assertions)))]
             name: "CPAL 48 kHz / 512 + preview",
             prime: 0,
-            source_shift_ms: None,
-            gap_ms: None,
         },
     },
     VerifiedTransition {
@@ -237,10 +234,9 @@ const VERIFIED_TRANSITIONS: &[VerifiedTransition] = &[
         dsp_rate: 48_000,
         accepts: release_transition,
         profile: Profile {
+            #[cfg(all(test, not(debug_assertions)))]
             name: "ASIO 48 kHz / 512",
             prime: 0,
-            source_shift_ms: None,
-            gap_ms: None,
         },
     },
 ];
@@ -313,9 +309,7 @@ pub(crate) struct ApplyResult {
     pub(crate) previous_samples: usize,
     pub(crate) active_samples: usize,
     pub(crate) rate: u32,
-    pub(crate) profile: &'static str,
-    pub(crate) source_shift_ms: Option<f64>,
-    pub(crate) gap_ms: Option<f64>,
+    #[cfg(test)]
     pub(crate) preview: bool,
 }
 
@@ -324,8 +318,8 @@ struct Publication {
     time: Instant,
     settings: Option<DspSettings>,
     metadata: DspMetadata,
+    #[cfg(test)]
     route: Route,
-    profile: Profile,
 }
 
 #[derive(Default)]
@@ -417,10 +411,9 @@ impl RunControl {
                 dsp_rate: rate,
                 accepts: |old, new| old != new,
                 profile: Profile {
+                    #[cfg(not(debug_assertions))]
                     name: "simulated",
                     prime: 0,
-                    source_shift_ms: None,
-                    gap_ms: None,
                 },
             })
             .collect();
@@ -599,11 +592,6 @@ impl RunControl {
         reservation.publish(prepared).unwrap()
     }
 
-    #[cfg(feature = "desktop")]
-    pub(crate) fn id(&self) -> u64 {
-        self.id
-    }
-
     pub(crate) fn metadata(&self) -> Option<(u64, u32, DspMetadata)> {
         let gate = self.gate.lock().unwrap();
         Some((gate.active_revision, gate.rate?, gate.metadata.clone()?))
@@ -654,7 +642,7 @@ impl RunControl {
         };
         let revision = publication.revision;
         let metadata = publication.metadata.clone();
-        let profile = publication.profile;
+        #[cfg(test)]
         let preview = publication.route.preview.is_some();
         let slots = &gate
             .endpoint
@@ -701,9 +689,7 @@ impl RunControl {
                 previous_samples,
                 active_samples: metadata.active_samples,
                 rate: gate.rate.unwrap(),
-                profile: profile.name,
-                source_shift_ms: profile.source_shift_ms,
-                gap_ms: profile.gap_ms,
+                #[cfg(test)]
                 preview,
             });
         }
@@ -737,7 +723,7 @@ impl RunningDspHandle {
         let signals = &self.run.signals;
         let word = signals.word.fetch_or(0, Acquire);
         if self.run_id != self.run.id || word & (RUNNING | CLOSED | FAULT) != RUNNING {
-            return Err("音声の状態が変わりました。停止後に再試行してください。".into());
+            return Err("音声の状態が変わりました。一度停止してから保存してください。".into());
         }
         let active = gate.active.as_ref().expect("Running without initial DSP");
         if active == candidate {
@@ -764,13 +750,16 @@ impl RunningDspHandle {
             }
         };
         let Some(profile) = profile else {
-            return Err("この DSP 変更は音声を停止してから保存してください。".into());
+            return Err("この変更を反映するには、音声を停止してから保存してください。".into());
         };
         if gate.reservation.is_some() || gate.publication.is_some() {
-            return Err("保存・反映処理中".into());
+            return Err("設定を保存しています…".into());
         }
         if word & BLOCKED != 0 || !matches!(word & PHASE, EMPTY | COMPLETED) {
-            return Err("ライブ適用資格がありません。音声を停止してから保存してください。".into());
+            return Err(
+                "現在は動作中に設定を切り替えられません。音声を停止してから保存してください。"
+                    .into(),
+            );
         }
         let revision = gate
             .revision
@@ -779,7 +768,7 @@ impl RunningDspHandle {
         signals
             .word
             .compare_exchange(word, word & !PHASE, AcqRel, Acquire)
-            .map_err(|_| "音声の状態が変わりました。停止後に再試行してください。")?;
+            .map_err(|_| "音声の状態が変わりました。一度停止してから保存してください。")?;
         gate.revision = revision;
         gate.reservation = Some(revision);
         Ok(Some(Reservation {
@@ -787,6 +776,7 @@ impl RunningDspHandle {
             revision,
             rate,
             profile,
+            #[cfg(test)]
             route,
         }))
     }
@@ -797,6 +787,7 @@ pub(crate) struct Reservation {
     revision: u64,
     rate: u32,
     profile: Profile,
+    #[cfg(test)]
     route: Route,
 }
 
@@ -843,7 +834,7 @@ impl Reservation {
             time: self.run.deadline_now(),
             settings: Some(prepared.settings),
             metadata: prepared.metadata,
-            profile: self.profile,
+            #[cfg(test)]
             route: self.route,
         });
         Ok(PublishedDsp {
@@ -855,9 +846,9 @@ impl Reservation {
 
 fn publication_rejection(word: u8) -> &'static str {
     if word & FAULT != 0 {
-        "音声処理に障害が発生しました。"
+        "音声処理でエラーが発生しました。"
     } else if word & REVOKED != 0 {
-        "コールバック周期がライブ適用範囲を外れました。"
+        "バッファ周期が変動したため、動作中の反映を中止しました。"
     } else {
         "音声が停止しました。"
     }

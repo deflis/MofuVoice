@@ -261,7 +261,7 @@ impl ToggleField {
     pub fn label(self) -> &'static str {
         match self {
             Self::PreserveFormants => "フォルマントを独立して調整する",
-            Self::RumbleFilter => "低域ノイズ除去（80 Hz）",
+            Self::RumbleFilter => "80 Hz以下の低域ノイズを除去",
             Self::PostCompressorEnabled => "コンプレッサー",
             Self::VoiceEnabled
             | Self::NoiseGateEnabled
@@ -320,12 +320,12 @@ impl SelectField {
             Self::PitchUnit => "ピッチの表示単位",
             Self::MathPrecision => "ボコーダーの計算精度",
             Self::PitchAlgorithm => "ピッチ変換方式",
-            Self::StftMode => "STFTの経路",
+            Self::StftMode => "STFTの処理モード",
             Self::PsolaPitchEstimator => "PSOLAのピッチ推定",
-            Self::AnalysisWindow => "ボコーダー解析窓",
-            Self::SynthesisWindow => "ボコーダー合成窓",
-            Self::PsolaAnalysisWindow => "PSOLA解析窓",
-            Self::PsolaSynthesisWindow => "PSOLA合成窓",
+            Self::AnalysisWindow => "ボコーダー解析窓（サンプル）",
+            Self::SynthesisWindow => "ボコーダー合成窓（サンプル）",
+            Self::PsolaAnalysisWindow => "PSOLA解析窓（サンプル）",
+            Self::PsolaSynthesisWindow => "PSOLA合成窓（サンプル）",
             Self::GateThresholdMode => "しきい値の設定",
         }
     }
@@ -454,7 +454,7 @@ impl NumberField {
                 PitchUnit::Percent => "声の高さ（%）".into(),
             },
             Self::FormantShift => "フォルマント（半音）".into(),
-            Self::StftFormantStrength => "STFTのフォルマント補正強度".into(),
+            Self::StftFormantStrength => "フォルマント補正の強さ".into(),
             Self::GateThresholdDb | Self::DeesserThresholdDb | Self::CompressorThresholdDb => {
                 "しきい値（dBFS）".into()
             }
@@ -501,16 +501,16 @@ impl NumberField {
 
     pub fn help(self) -> Option<&'static str> {
         match self {
-            Self::DeesserFrequencyHz => Some("この周波数より高い音を中心に抑えます。"),
-            Self::DeesserThresholdDb => Some("低くするほど、小さいサ行にも反応します。"),
-            Self::DeesserRangeDb => Some("大きくするほど強く抑えます。0で補正なし。"),
+            Self::DeesserFrequencyHz => Some("この周波数より高い帯域を歯擦音として検出します。"),
+            Self::DeesserThresholdDb => Some("下げるほど小さなサ行にも反応します。"),
+            Self::DeesserRangeDb => Some("抑える量の上限です（0 dBで減衰なし）。"),
             Self::DeesserAttackMs => Some("小さくするほど素早く抑え始めます。"),
-            Self::DeesserReleaseMs => Some("大きくするほど、ゆっくり元の音に戻ります。"),
+            Self::DeesserReleaseMs => Some("大きくするほど滑らかに元の音量へ戻ります。"),
             Self::GateThresholdDb => Some(
-                "0 dBFSに近づけるほど、より大きな声を出さないと音が出なくなります（雑音を強力に遮断します）。",
+                "0 dBFSに近づけるほど雑音を強く遮断しますが、小さな声も切れやすくなります。",
             ),
             Self::Frames => Some(
-                "小さくすると遅延が減ります。音切れする場合は大きくしてください。デバイスが対応するサイズを指定してください。",
+                "小さくすると遅延が減り、大きくすると音切れしにくくなります（デバイスが対応する値を指定してください）。",
             ),
             _ => None,
         }
@@ -1036,7 +1036,7 @@ impl SettingsDraft {
                 let percentage = self.pitch.parse::<f64>().map_err(|_| {
                     DraftError::for_field(
                         ErrorField::Number(NumberField::Pitch),
-                        "enter a percentage",
+                        "50〜200の数値を入力してください。",
                     )
                 })?;
                 percent_to_semitones(percentage).map_err(|message| {
@@ -1267,7 +1267,7 @@ fn parse_f64(text: &str, field: NumberField) -> Result<f64, DraftError> {
     text.parse::<f64>()
         .ok()
         .filter(|n| n.is_finite())
-        .ok_or_else(|| DraftError::for_field(ErrorField::Number(field), "enter a finite number"))
+        .ok_or_else(|| DraftError::for_field(ErrorField::Number(field), "数値を入力してください。"))
 }
 
 fn parse_u32(text: &str, field: NumberField) -> Result<u32, DraftError> {
@@ -1275,7 +1275,7 @@ fn parse_u32(text: &str, field: NumberField) -> Result<u32, DraftError> {
     if parsed < 0.0 || parsed.fract() != 0.0 || parsed > u32::MAX as f64 {
         return Err(DraftError::for_field(
             ErrorField::Number(field),
-            "enter a nonnegative integer",
+            "0以上の整数を入力してください。",
         ));
     }
     Ok(parsed as u32)
@@ -1287,7 +1287,7 @@ pub fn semitones_to_percent(value: f64) -> f64 {
 
 pub fn percent_to_semitones(value: f64) -> Result<f64, String> {
     if !value.is_finite() || !(50. ..=200.).contains(&value) {
-        return Err("Pitch percentage must be between 50 and 200".into());
+        return Err("50〜200の範囲で入力してください。".into());
     }
     Ok(12. * (value / 100.).log2())
 }

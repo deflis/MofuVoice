@@ -65,8 +65,10 @@ impl Render for LogView {
 
 fn latency_note(backend: Option<&str>) -> Option<&'static str> {
     match backend {
-        Some("cpal") => Some("CPALではドライバー遅延を取得できません。往復遅延は未測定です。"),
-        Some(_) => Some("ドライバー報告値です。実測の往復遅延とは異なります。"),
+        Some("cpal") => {
+            Some("標準（CPAL）バックエンドではドライバー遅延を取得できません。実測の往復遅延は未測定です。")
+        }
+        Some(_) => Some("入力・出力遅延はドライバーの報告値です（実測の往復遅延とは異なります）。"),
         None => None,
     }
 }
@@ -131,11 +133,11 @@ fn info_rows(info: &AudioInfo, m: &AppModel) -> Vec<(&'static str, String)> {
         ("バッファ周期（ms）", opt_ms(info.period_ms)),
         ("DSP遅延（ms）", opt_ms(info.dsp_ms)),
         (
-            "ドライバ報告の入力遅延（ms）",
+            "ドライバー報告の入力遅延（ms）",
             opt_ms(info.input_latency_ms),
         ),
         (
-            "ドライバ報告の出力遅延（ms）",
+            "ドライバー報告の出力遅延（ms）",
             opt_ms(info.output_latency_ms),
         ),
     ]
@@ -279,11 +281,11 @@ mod tests {
         });
         assert_eq!(
             latency_note(Some("cpal")),
-            Some("CPALではドライバー遅延を取得できません。往復遅延は未測定です。")
+            Some("標準（CPAL）バックエンドではドライバー遅延を取得できません。実測の往復遅延は未測定です。")
         );
         assert_eq!(
             latency_note(Some("asio")),
-            Some("ドライバー報告値です。実測の往復遅延とは異なります。")
+            Some("入力・出力遅延はドライバーの報告値です（実測の往復遅延とは異なります）。")
         );
         assert_eq!(latency_note(None), None);
     }

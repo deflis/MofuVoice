@@ -321,7 +321,7 @@ impl SettingsView {
             if target == CloseTarget::Settings {
                 self.close = target;
             } else {
-                self.notice = self.model.read(cx).text("保存・反映処理中");
+                self.notice = self.model.read(cx).text("設定を保存しています…");
                 cx.notify();
             }
             return;
@@ -339,7 +339,7 @@ impl SettingsView {
         }
         if self.pending() || self.model.read(cx).busy {
             self.save_failed(
-                DraftError::plain("デバイス操作の完了後に設定を保存してください。"),
+                DraftError::plain("デバイスの確認が終わってから保存してください。"),
                 target,
                 cx,
             );
@@ -378,7 +378,7 @@ impl SettingsView {
                         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             plan.validate_device()
                         }))
-                        .unwrap_or_else(|_| Err("デバイスの検査が中断されました。".into()));
+                        .unwrap_or_else(|_| Err("デバイスの確認が中断されました。".into()));
                         worker_ticket.complete();
                         (plan, result)
                     })
@@ -414,7 +414,7 @@ impl SettingsView {
                             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                 plan.execute(path, write)
                             }))
-                            .unwrap_or_else(|_| Err("設定の保存処理が中断されました。".into()))
+                            .unwrap_or_else(|_| Err("設定の保存が中断されました。".into()))
                         })
                         .await
                 }
@@ -455,45 +455,33 @@ impl SettingsView {
                     if let Some((result, terminal)) = published.run.apply_result(published.revision)
                     {
                         let updated = model.update(cx, |m, _| {
-                            let status = if result.switching {
-                                "処理に反映済み・切替中"
+                            if result.switching {
+                                m.text("設定を切り替え中…")
                             } else if result.applied {
-                                "処理に反映済み"
-                            } else {
-                                "保存済み・次回開始から有効"
-                            };
-                            let mut text = format!(
-                                "{} ({} / {})",
-                                m.text(status),
-                                published.run.id(),
-                                result.revision
-                            );
-                            if let Some(reason) = &result.reason {
-                                text.push_str(&format!(" · {}", m.text(reason)));
-                            }
-                            if result.applied && result.active_samples != result.previous_samples {
-                                let scale = 1000.0 / f64::from(result.rate);
-                                let measured = match (result.source_shift_ms, result.gap_ms) {
-                                    (Some(shift), Some(gap)) => format!(
-                                        "{} {shift:+.2} ms · {} {gap:.2} ms",
-                                        m.text("ソース位置移動"),
-                                        m.text("切替ギャップ")
-                                    ),
-                                    _ => m.text("切替のソース移動量・無音時間は未計測"),
+                                let mut text = if result.active_samples != result.previous_samples {
+                                    let scale = 1000.0 / f64::from(result.rate);
+                                    format!(
+                                        "{} ({}: {:.2} → {:.2} ms)",
+                                        m.text("設定を反映しました。"),
+                                        m.text("DSP遅延"),
+                                        result.previous_samples as f64 * scale,
+                                        result.active_samples as f64 * scale
+                                    )
+                                } else {
+                                    m.text("設定を反映しました。")
                                 };
-                                text.push_str(&format!(
-                                    " · DSP {:.2} → {:.2} ms · {} / {} · {measured}",
-                                    result.previous_samples as f64 * scale,
-                                    result.active_samples as f64 * scale,
-                                    result.profile,
-                                    m.text(if result.preview {
-                                        "プレビューあり"
-                                    } else {
-                                        "プレビューなし"
-                                    })
-                                ));
+                                if let Some(reason) = &result.reason {
+                                    text.push_str(&format!(" {}", m.text(reason)));
+                                }
+                                text
+                            } else {
+                                let mut text =
+                                    m.text("設定を保存しました（次回の開始時から反映されます）。");
+                                if let Some(reason) = &result.reason {
+                                    text.push_str(&format!(" {}", m.text(reason)));
+                                }
+                                text
                             }
-                            text
                         });
                         if updated != message {
                             message = updated;
@@ -597,9 +585,9 @@ impl Render for SettingsView {
         let notice = self.notice.clone();
         let save = t("設定を保存");
         let hint = t(if model.info.phase == "running" {
-            "DSP 設定は保存すると反映されます。デバイス設定の変更には停止が必要です。"
+            "保存すると反映されます（デバイス設定や一部の変更には停止が必要です）。"
         } else {
-            "音声の操作が終わってから設定を保存してください。"
+            "音声の開始・停止が終わってから保存してください。"
         });
         layout::surface(cx)
             .child(
@@ -612,7 +600,7 @@ impl Render for SettingsView {
                     .child(content),
             )
             .when(model.active && section == Section::Voice, |body| {
-                body.child(div().text_size(px(12.)).child(t("高遅延の設定に切り替えると、一時的な音切れやモニターの時間差の変化が生じることがあります。")))
+                body.child(div().text_size(px(12.)).child(t("動作中に設定を切り替えると、一瞬音が途切れたりモニターの遅れが変わったりすることがあります。")))
             })
             .when(!error.is_empty(), |body| {
                 body.child(

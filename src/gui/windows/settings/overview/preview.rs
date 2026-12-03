@@ -87,15 +87,15 @@ pub fn build(stage: FilterStage, o: &Options, p: &Preferences) -> Preview {
                 o.sample_rate,
                 rumble,
                 t(if stage == FilterStage::InputEq {
-                    "図は有効なHPFとEQの合成特性です。"
+                    "有効なHPFとEQを合わせた周波数特性"
                 } else {
-                    "図はEQの設定周波数応答です。"
+                    "EQの周波数特性"
                 }),
             );
             graph.x_label = t("20 Hz → 20 kHz（対数）");
             out.graphs.push(graph);
             if rumble {
-                out.values.push(t("低域ノイズ対策: 80 Hz HPF"));
+                out.values.push(t("低域カット: 80 Hz HPF"));
             }
             if eq.enabled {
                 out.values.push(
@@ -114,18 +114,24 @@ pub fn build(stage: FilterStage, o: &Options, p: &Preferences) -> Preview {
                 );
                 out.values.push(format!(
                     "{} {} dB · {} {} dB · {} Hz",
-                    t("出力調整"),
+                    t("出力トリム"),
                     num(eq.output_db),
-                    t("ヘッドルーム"),
+                    t("自動ヘッドルーム"),
                     num(eq.bands.iter().map(|b| b.gain_db.max(0.)).sum()),
                     o.sample_rate
                 ));
-                out.values.push(t("出力調整と内部ヘッドルームを含みます。"));
+                out.values.push(t(
+                    "ブースト量に応じた自動ヘッドルームと出力トリムを含みます。",
+                ));
             }
         }
         FilterStage::NoiseGate => {
             let attack_x = 68. + o.gate_attack_ms / (o.gate_attack_ms + o.gate_release_ms) * 150.;
-            let mut graph = Diagram::new(t("ゲートが開いてから閉じるまでの時間応答の模式図。実際の検出レベルやゲインではありません。"), t("時間（模式図）"), t("開閉"));
+            let mut graph = Diagram::new(
+                t("声の始まりと終わりに対する開閉タイミングのイメージ"),
+                t("時間"),
+                t("開閉"),
+            );
             graph.paths.push(vec![
                 (36., 86.),
                 (68., 86.),
@@ -136,8 +142,8 @@ pub fn build(stage: FilterStage, o: &Options, p: &Preferences) -> Preview {
             ]);
             out.graphs.push(graph);
             out.values.push(match o.gate_threshold {
-                GateThreshold::Auto => t("しきい値: 自動推定（実測値は表示しません）"),
-                GateThreshold::Db(db) => format!("{} {} dBFS", t("しきい値"), num(db)),
+                GateThreshold::Auto => t("しきい値: 自動（背景ノイズに追従）"),
+                GateThreshold::Db(db) => format!("{}: {} dBFS", t("しきい値"), num(db)),
             });
             out.values
                 .push(timing(p, o.gate_attack_ms, o.gate_release_ms));
@@ -146,8 +152,8 @@ pub fn build(stage: FilterStage, o: &Options, p: &Preferences) -> Preview {
             let s = o.deesser_parameters;
             let x = 36. + (s.frequency_hz / 1000.).log10() / 20f64.log10() * 272.;
             let mut graph = Diagram::new(
-                t("歯擦音の検出帯域と最大抑制量の模式図。固定EQの周波数応答ではありません。"),
-                t("1 → 20 kHz（対数・模式図）"),
+                t("歯擦音（サ行など）を検出する周波数帯域"),
+                t("1 → 20 kHz（対数）"),
                 t("検出帯域"),
             );
             graph.areas.push([x, 22., 308. - x, 64.]);
@@ -155,21 +161,25 @@ pub fn build(stage: FilterStage, o: &Options, p: &Preferences) -> Preview {
             out.graphs.push(graph);
             out.values.push(format!(
                 "{} {} dB · {} {} Hz · {} {} dBFS",
-                t("最大"),
+                t("最大減衰"),
                 num(s.range_db),
-                t("検出"),
+                t("分割周波数"),
                 num(s.frequency_hz),
                 t("しきい値"),
                 num(s.threshold_db)
             ));
             out.values.push(timing(p, s.attack_ms, s.release_ms));
             out.values
-                .push(t("声変換の前に歯擦音を抑えます。図は検出設定の目安です。"));
+                .push(t("声の変換前にサ行などの鋭い高域だけを抑えます。"));
         }
         FilterStage::Voice => {
             let x = |shift: f64| 36. + (shift + 12.) / 24. * 272.;
             let s = o.pitch;
-            let mut graph = Diagram::new(t("ピッチと独立フォルマント調整の相対移動量。入力音声の基本周波数ではありません。"), t("−12 → +12 半音（相対設定）"), format!("{} / {}", t("ピッチ"), t("フォルマント")));
+            let mut graph = Diagram::new(
+                t("元の声に対するピッチとフォルマントの移動量"),
+                t("−12 → +12 半音"),
+                format!("{} / {}", t("ピッチ"), t("フォルマント")),
+            );
             graph.references.push(vec![(172., 16.), (172., 86.)]);
             graph.paths = vec![
                 vec![(172., 38.), (x(s.semitones), 38.)],
@@ -188,9 +198,12 @@ pub fn build(stage: FilterStage, o: &Options, p: &Preferences) -> Preview {
                 t("半音")
             ));
             out.values.push(format!(
-                "{} {} · {} {}",
+                "{}: {} · {}: {}",
                 t("方式"),
-                s.algorithm.name(),
+                t(crate::gui::preferences::pitch_algorithm_label(
+                    s.algorithm,
+                    false
+                )),
                 t("フォルマント独立調整"),
                 t(if s.preserve_formants {
                     "有効"
@@ -206,18 +219,16 @@ pub fn build(stage: FilterStage, o: &Options, p: &Preferences) -> Preview {
                 s.ratio,
                 false,
                 p,
-                "変換前コンプレッサーのハードニー設定静特性。検出と時間応答を含みません。",
+                "しきい値を超えた音量を抑える入出力特性（ハードニー）",
             ));
             out.values.push(format!(
                 "{} {} dBFS · {} {}:1",
                 t("しきい値"),
                 num(s.threshold_db),
-                t("比率"),
+                t("圧縮比"),
                 num(s.ratio)
             ));
             out.values.push(timing(p, s.attack_ms, s.release_ms));
-            out.values
-                .push(t("図は設定静特性です。実測の抑制量ではありません。"));
         }
         FilterStage::Limiter => {
             let s = o.limiter;
@@ -226,7 +237,7 @@ pub fn build(stage: FilterStage, o: &Options, p: &Preferences) -> Preview {
                 f64::INFINITY,
                 false,
                 p,
-                "リミッターの設定上限による静特性。リリースの時間応答は含みません。",
+                "設定した上限でピークを抑える入出力特性",
             ));
             out.values.push(format!(
                 "{} {} dBFS · {} {} ms",
@@ -235,11 +246,17 @@ pub fn build(stage: FilterStage, o: &Options, p: &Preferences) -> Preview {
                 t("リリース"),
                 num(s.release_ms)
             ));
-            out.values.push(t("前段のサンプルピークを抑えます。後段の処理後のピークを保証するものではありません。"));
+            out.values.push(t(
+                "この段階までのピークを抑えます（後段のEQやリバーブで増えた音量は別途確認してください）。",
+            ));
         }
         FilterStage::Dereverb => {
             let s = o.dereverb;
-            let mut graph = Diagram::new(t("残響末尾を抑える強さの設定目安。直接音と反響の分離や実測抑制量を表すものではありません。"),t("抑制強度 0 → 100%（模式図）"),t("設定量"));
+            let mut graph = Diagram::new(
+                t("音の余韻を抑える強さの目安"),
+                "0 → 100%".into(),
+                t("低減量"),
+            );
             graph.areas.push([36., 35., 272., 30.]);
             graph
                 .paths
@@ -248,43 +265,51 @@ pub fn build(stage: FilterStage, o: &Options, p: &Preferences) -> Preview {
             out.graphs.push(graph);
             out.values.push(format!(
                 "{} {}% · {} {} ms",
-                t("抑制強度"),
+                t("低減量"),
                 num(s.amount * 100.),
                 t("減衰時間"),
                 num(s.decay_ms)
             ));
-            out.values.push(t("入力の包絡に基づき音の末尾を弱める簡易方式です。直接音や小声にも影響する場合があります。"));
+            out.values.push(t(
+                "音の減衰部分を弱めて部屋鳴りを抑えます。強くしすぎると語尾や小声も削れることがあります。",
+            ));
         }
         FilterStage::Level => {
             let s = o.level;
             if s.enabled {
                 out.values.push(format!(
                     "{} {} dBFS · {} {} dB · {} {} dBFS · {} {} ms",
-                    t("目標"),
+                    t("目標音量"),
                     num(s.target_db),
-                    t("増幅上限"),
+                    t("最大増幅量"),
                     num(s.max_gain_db),
-                    t("無音判定"),
+                    t("音声検出しきい値"),
                     num(s.floor_db),
-                    t("応答"),
+                    t("応答時間"),
                     num(s.response_ms)
                 ));
             }
             if s.compressor_enabled {
-                out.graphs.push(transfer(s.threshold_db,s.ratio,true,p,"コンプレッサー単体の設定静特性。6 dBソフトニーを含みます。時間応答と内部ピークガードの効果は含みません。"));
+                out.graphs.push(transfer(
+                    s.threshold_db,
+                    s.ratio,
+                    true,
+                    p,
+                    "変換後コンプレッサーの入出力特性（6 dBソフトニー）",
+                ));
                 out.values.push(format!(
                     "{} {} dBFS · {} {}:1",
                     t("圧縮しきい値"),
                     num(s.threshold_db),
-                    t("比率"),
+                    t("圧縮比"),
                     num(s.ratio)
                 ));
                 out.values.push(timing(p, s.attack_ms, s.release_ms));
             }
             out.values.push(t(if s.compressor_enabled {
-                "図は圧縮の設定静特性です。有効な音量処理が動作する場合、内部ピークガード（−1 dBFS）を適用します。"
+                "グラフはコンプレッサー単体の特性です。有効時は −1 dBFS のピークガードも自動で働きます。"
             } else {
-                "有効な音量処理が動作する場合、内部ピークガード（−1 dBFS）を適用します。"
+                "有効時は −1 dBFS のピークガードも自動で働きます。"
             }));
         }
         FilterStage::Reverb => {
@@ -292,9 +317,9 @@ pub fn build(stage: FilterStage, o: &Options, p: &Preferences) -> Preview {
             let duration = s.pre_delay_ms + s.decay_ms;
             let x = |time: f64| 36. + time / duration * 272.;
             let mut graph = Diagram::new(
-                t("プリディレイと残響減衰の設定イメージ。実測インパルス応答ではありません。"),
-                format!("0 → {} ms ({})", num(duration), t("模式図")),
-                t("残響の目安"),
+                t("プリディレイと残響の減衰イメージ"),
+                format!("0 → {} ms", num(duration)),
+                t("残響量"),
             );
             graph
                 .references
@@ -312,7 +337,7 @@ pub fn build(stage: FilterStage, o: &Options, p: &Preferences) -> Preview {
             out.graphs.push(graph);
             out.values.push(format!(
                 "{} {}% · {} {} ms · {} {} ms",
-                t("ウェット"),
+                t("ミックス"),
                 num(s.mix * 100.),
                 t("プリディレイ"),
                 num(s.pre_delay_ms),
@@ -320,7 +345,7 @@ pub fn build(stage: FilterStage, o: &Options, p: &Preferences) -> Preview {
                 num(s.decay_ms)
             ));
             out.values.push(t(
-                "図は設定から描いた減衰イメージです。停止後の残響は次の開始へ持ち越しません。",
+                "音声に空間の響きを加えます（停止時に残響はリセットされます）。",
             ));
         }
     }

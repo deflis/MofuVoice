@@ -1,4 +1,7 @@
-use crate::{gui::theme, spectrum::MeterLevels};
+use crate::{
+    gui::{preferences::Preferences, theme},
+    spectrum::MeterLevels,
+};
 use gpui_kit::{base::TestSupportExt as _, *};
 
 fn height(db: f64) -> f32 {
@@ -14,7 +17,7 @@ fn clipped(levels: MeterLevels) -> bool {
     levels.hold_db >= 0.
 }
 
-pub fn render(levels: MeterLevels, cx: &App) -> Div {
+pub fn render(levels: MeterLevels, preferences: &Preferences, cx: &App) -> Div {
     let p = theme::palette(cx);
     let clip_color: Hsla = rgb(0xeb4b4b).into();
     div()
@@ -23,7 +26,7 @@ pub fn render(levels: MeterLevels, cx: &App) -> Div {
         .flex()
         .flex_col()
         .gap_2()
-        .child("Output level (dBFS)")
+        .child(preferences.text("出力レベル（dBFS）"))
         .child(div().flex().gap_3().child("RMS").child("Peak"))
         .child(
             div()
@@ -99,7 +102,11 @@ pub fn render(levels: MeterLevels, cx: &App) -> Div {
                 .id("spectrum-meter-hold")
                 .test_support()
                 .text_color(if clipped(levels) { clip_color } else { p.muted })
-                .child(format!("Peak hold {:.1}", levels.hold_db)),
+                .child(format!(
+                    "{} {:.1}",
+                    preferences.text("ピークホールド"),
+                    levels.hold_db
+                )),
         )
 }
 
@@ -152,7 +159,7 @@ mod tests {
                 _: &mut gpui_kit::Window,
                 cx: &mut gpui_kit::Context<Self>,
             ) -> impl IntoElement {
-                super::render(self.0, cx)
+                super::render(self.0, &crate::gui::preferences::Preferences::system(), cx)
             }
         }
         cx.update(|cx| {

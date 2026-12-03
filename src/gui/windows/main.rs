@@ -111,7 +111,7 @@ impl Render for MainView {
                             .w_full()
                             .h(px(46.))
                             .label(t(if audio_stopping {
-                                "切り替え中…"
+                                "停止中…"
                             } else if audio_busy {
                                 "音声を停止"
                             } else {
@@ -143,11 +143,11 @@ impl Render for MainView {
                             })),
                     ),
             )
-            .when_some(m.hotkey_error.as_ref(), |body, error| {
+            .when_some(m.hotkey_error.as_ref(), |body, _| {
                 body.child(
                     div()
                         .text_color(crate::gui::theme::palette(cx).danger)
-                        .child(error.clone()),
+                        .child(t("ショートカット Ctrl+Shift+M を登録できませんでした。")),
                 )
             })
             .child(
@@ -190,7 +190,7 @@ impl Render for MainView {
                     )
                     .child(
                         Button::new("inspect-audio")
-                            .label(t("デバイスを検査"))
+                            .label(t("デバイス診断"))
                             .disabled(!can_start)
                             .on_click(cx.listener(|v, _, _, cx| {
                                 v.model.update(cx, |m, cx| m.start(true, cx))
@@ -200,7 +200,7 @@ impl Render for MainView {
             .when(m.device_warning.is_some() && !unsaved_draft, |body| {
                 body.child(
                     Button::new("refresh-saved-devices")
-                        .label(t("音声デバイスを再検出する"))
+                        .label(t("音声デバイスを再検出"))
                         .disabled(m.transport_locked())
                         .on_click(cx.listener(|v, _, _, cx| {
                             v.model.update(cx, |m, cx| m.check_saved_devices(cx))
@@ -208,12 +208,12 @@ impl Render for MainView {
                 )
             })
             .when_some(
-                m.info
-                    .dsp_ms
-                    .zip(m.info.pitch_algorithm)
-                    .zip(m.info.dsp_revision),
-                |body, ((ms, algorithm), revision)| {
-                    body.child(format!("{algorithm} · DSP {ms:.2} ms · r{revision}"))
+                m.info.dsp_ms.zip(m.info.pitch_algorithm),
+                |body, (ms, algorithm)| {
+                    let algorithm = t(crate::gui::preferences::pitch_algorithm_name_label(
+                        algorithm,
+                    ));
+                    body.child(format!("{algorithm} · {} {ms:.2} ms", t("DSP遅延")))
                 },
             )
             .when(!m.apply_notice.is_empty(), |body| {
@@ -233,16 +233,16 @@ impl Render for MainView {
             )
             .when_some(start_guidance, |body, message| {
                 body.child(t(if unsaved_draft && m.info.phase == "running" {
-                    "未保存の DSP 設定があります"
+                    "未保存の設定変更があります。"
                 } else {
                     message
                 }))
                 .child(
                     Button::new("device-settings")
                         .label(t(if unsaved_draft {
-                            "設定を確認する"
+                            "設定を確認"
                         } else {
-                            "入力・出力デバイスを確認する"
+                            "音声デバイスを設定"
                         }))
                         .disabled(m.shutting_down())
                         .on_click(cx.listener(move |v, _, _, cx| {
@@ -260,8 +260,10 @@ impl Render for MainView {
                 )
             })
             .child(div().child(format!(
-                "{} Hz · {} frames",
-                m.saved.sample_rate, m.saved.frames
+                "{} Hz · {}{}",
+                m.saved.sample_rate,
+                m.saved.frames,
+                t("サンプル")
             )))
             .when(!error_text.is_empty(), |body| {
                 body.child(
