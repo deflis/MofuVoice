@@ -37,6 +37,8 @@ impl Render for MainView {
         let start_guidance = m.start_blocked_message(cx);
         let audio_on = m.active;
         let audio_pending = m.info.phase == "opening" || m.info.phase == "stopping";
+        // Match React busy (running|stopping). Start was accent; Stop was default control.
+        let audio_busy = audio_on || m.info.phase == "stopping";
         let audio_toggle_disabled =
             m.shutting_down() || audio_pending || if audio_on { false } else { !can_start };
         let error_text = if m.error.is_empty() {
@@ -102,12 +104,13 @@ impl Render for MainView {
                     .gap(px(6.))
                     .child(
                         Button::new("audio-toggle")
-                            .primary()
+                            .when(!audio_busy, |b| b.primary())
+                            .when(audio_busy, |b| b.secondary())
                             .w_full()
                             .h(px(46.))
                             .label(t(if audio_pending {
                                 "切り替え中…"
-                            } else if audio_on {
+                            } else if audio_busy {
                                 "音声を停止"
                             } else {
                                 "音声を開始"
