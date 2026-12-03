@@ -1,106 +1,111 @@
-# VB-Audio Matrix 設定ガイド
+# VB-Audio Matrix 連携ガイド（Windows）
 
-[READMEに戻る](../README.md) / [はじめてのセットアップ](quickstart.md)
+[README に戻る](../README.md) / [ガイド一覧](README.md) / [配信・通話ソフト連携](streaming-setup.md)
 
-VB-Audio Matrix（以下 **Matrix**）の **Virtual ASIO（VASIO）** スロットを使い、マイクなどの音源を本アプリ（もふボイス）に通してから、ヘッドホン・仮想出力・別 ASIO へ送ります。
+Windows 環境で **VB-Audio Matrix**（以下 Matrix）の **Virtual ASIO（VASIO）** スロットを使い、マイク入力をもふボイス経由でヘッドホン・仮想出力（VAIO）・別デバイスへルーティングする手順を説明します。
 
-Voicemeeter の **Insert** に相当する「1本の処理ループ」は、Matrix では **ルーティンググリッド上の VASIO 入出力** で作ります。
+---
 
-## 信号の流れ（基本構成）
+## 信号の流れ
+
+Matrix では、ルーティンググリッド上で「マイク → VASIO → もふボイス → VASIO → 出力先」という処理ループを作ります。
 
 ```text
-音源（物理 ASIO / Windows 入力 / VAIO など）
-        ↓  ルーティンググリッド
-   VASIO 入力 チャンネル 1
-        ↓  （ASIO で接続）
-   本アプリ（入力1 → 出力1）
-        ↓
-   VASIO 出力 チャンネル 1
-        ↓  ルーティンググリッド
-   ヘッドホン / VAIO / 別アプリへ
+音源（物理 ASIO マイク入力 / WIN.IN / VAIO 等）
+  ↓  Routing Grid で接続
+VASIO128 の出力側（例: ch1 ＝ もふボイスの ASIO 入力 1ch）
+  ↓  ASIO 接続
+もふボイス（入力 1ch → DSP 処理 → 出力 1ch）
+  ↓  ASIO 接続
+VASIO128 の入力側（例: ch1 ＝ もふボイスの ASIO 出力 1ch）
+  ↓  Routing Grid で接続
+ヘッドホン出力（ASIO / WIN.OUT）や VAIO1 の出力側（Windows 録音デバイス `VBMatrix Out 1`）へ
 ```
 
-本アプリは **ASIO 入力チャンネル1** と **出力チャンネル1** だけを使います。Matrix 側でも **VASIO の ch1 → ch1** で送受信を揃えてください。
+---
 
 ## 事前準備
 
-1. [VB-Audio Matrix](https://vb-audio.com/Matrix/) をインストールし、指示に従って **再起動** します。
-2. 使用するオーディオインターフェース（または Windows マイク）を、Matrix の **ASIO** または **WINDOWS** スロットに割り当てられる状態にします。
-3. 本アプリの `MofuVoice.exe` を用意します。
+1. [VB-Audio Matrix](https://vb-audio.com/Matrix/) をインストールし、PC を再起動します。
+2. マイクやヘッドホン（オーディオインターフェースまたは Windows サウンドデバイス）を Matrix の **ASIO** または **WINDOWS** スロットへ割り当てておきます。
+3. もふボイス（`MofuVoice.exe`）を用意します（入手方法は [導入・セットアップガイド](setup.md#アプリの入手方法) を参照）。
 
-## 1. Matrix のクロックとバッファ
+---
 
-1. Matrix を起動し、**Menu → System settings**（または `Ctrl + ,`）を開きます。
-2. **Preferred main sample rate を 48000 Hz** にします。
-3. **ASIO バッファ** はまず **512 samples** 程度に揃えます（本アプリの **バッファサイズ（サンプル）= 512** と合わせやすいです）。
-4. **マスタークロック** は、遅延を抑えたい場合は **使用する物理 ASIO デバイス** にするとよいです（[マニュアル: Master Clock](https://vb-audio.com/Matrix/VBMatrix_UserManual.pdf)）。Virtual ASIO はマスターに **厳密同期（Strict）** されるため、レートとバッファの不一致はクリップや無音の原因になります。
+## ステップ 1: Matrix のマスタークロックと実稼働設定を確認する
 
-## 2. Virtual ASIO スロットを有効化
+VASIO は **マスタークロック（Master スロット）** に同期して動作します。先に Matrix のマスタースロットと **Menu → System settings**（`Ctrl + ,`）で実稼働レート・バッファを読み取ってください。
 
-Matrix には複数の仮想 ASIO があります（[VASIO スロットの説明](https://vb-audio.com/Matrix/VBMatrix_UserManual.pdf)）。
+1. 遅延を抑える場合は **マスタークロック** にメインの **物理 ASIO デバイス** を指定します（初期例: **48000 Hz / 512 samples**。マスターが 96000 Hz 等なら `44100` または `48000 Hz` へ変更）。
+2. ソフト同期スロット（Windows / VAIO 等）まで同一設定に揃える必要はありません。もふボイスと一致が必要なのは **VASIO の稼働レート（`44100` / `48000 Hz`）と許可されるバッファ値** です。
 
-| スロット例 | Windows に見える名前（例） | クライアント数 | 本構成での目安 |
-| --- | --- | --- | --- |
-| **VASIO128** | `VB-Matrix VASIO-128` | **1** | **推奨**（本アプリだけが独占しやすい） |
-| **VASIO8** | `VB-Matrix VASIO-8` | 最大 4 | 他 ASIO アプリと VASIO-8 を共有する場合 |
-| **VASIO64A / 64B** | `VB-Matrix VASIO-64A` など | 2 | 複数 DAW 併用時 |
+---
+
+## ステップ 2: Virtual ASIO（VASIO）スロットを有効化する
+
+Matrix には複数の VASIO スロットがあります。
+
+| スロット例 | デバイス名（例） | 同時クライアント数 | 用途の目安 |
+| :--- | :--- | :--- | :--- |
+| **VASIO128** | `VB-Matrix VASIO-128` | 1 | **推奨**（もふボイス専用として独占しやすい） |
+| **VASIO8** | `VB-Matrix VASIO-8` | 最大 4 | 他の ASIO アプリとスロットを共有したい場合 |
+| **VASIO64A / 64B** | `VB-Matrix VASIO-64A` など | 2 | 複数の ASIO アプリを併用する場合 |
 
 手順:
+1. Matrix 上部の **VASIO** スロットで、使用するスロット（初回は **VASIO128** 推奨）の **Online** を **Ctrl + クリック** して有効化します。OBS / Discord へ送る場合は **VAIO1** の **Online** も同様に有効化します。
+2. **Routing Grid** の入力側（ソース）および出力側（ターゲット）に有効化したスロットが表示されることを確認します。
 
-1. Matrix 画面上部の **VASIO** スロットで、使うスロット（初回は **VASIO128** 推奨）の **Online** を **Ctrl + クリック** して有効化します。
-2. 有効化したスロットが **Routing Grid** のソース／ターゲットに現れることを確認します。
+---
 
-## 3. ルーティンググリッド（マイク → 処理 → 出力）
+## ステップ 3: ルーティンググリッドで接続する
 
-以下は **物理 ASIO の入力1（マイク）** を処理して **同じ ASIO のヘッドホン出力** に戻す例です。マイクが Windows デバイスの場合は、ソースを **WIN.IN**、出力を **WIN.OUT** や **VAIO** に読み替えます。
+以下は Matrix 側の視点での「物理 ASIO のマイク入力 → もふボイス → 同じ物理 ASIO のヘッドホン出力／VAIO1」の接続例です。USB マイクなど Windows デバイスを使う場合はソースを **WIN.IN**、出力先を **WIN.OUT** や **VAIO** に読み替えてください。
 
-1. **Menu → Routing Grid**（または Matrix ロゴ）を開きます。
-2. **ソース** にマイク側（例: `ASIOxxx` の **Input 1**）、**ターゲット** に `VASIO128` の **Input 1** を選び、交差セルを **Ctrl + クリック** で接続します。
-3. **ソース** を `VASIO128` の **Output 1**、**ターゲット** をヘッドホン側（例: `ASIOxxx` の **Output 1**）にし、同様に接続します。
-4. **VASIO の Output 1 を VASIO の Input 1 に戻すルート** を作らないでください（ハウリングや無音の原因になります）。
+1. **Menu → Routing Grid** を開きます。
+2. **マイク → VASIO128**: ソース（入力側）に物理マイク入力（例: 物理 ASIO の入力 1）、ターゲット（出力側）に **`VASIO128` の出力側 ch1（もふボイスの ASIO 入力 1ch）** を選び、交差セルを **Ctrl + クリック** で接続します。
+3. **VASIO128 → ヘッドホン**: ソース（入力側）に **`VASIO128` の入力側 ch1（もふボイスの ASIO 出力 1ch）**、ターゲット（出力側）にヘッドホン出力（ステレオなら L/R の 2 チャンネル）を選び、同様に **Ctrl + クリック** で接続します。
+4. **VASIO128 → OBS / Discord（`VAIO1` 接続例）**: **VAIO1** が **Online** であることを確認し、Routing Grid でソース **`VASIO128` の入力側 ch1（もふボイスの ASIO 出力 1ch）** をターゲット **`VAIO1` の出力側 ch1（ステレオ時は ch1・ch2）** へ接続します。OBS / Discord のマイク入力で Windows 録音デバイス **`VBMatrix Out 1`** を選び、Matrix 側の入出力レベルと配信・通話側の入力メーターの両方が動くことを確認してください。
 
-モノラル1本のときは、グリッドでも **チャンネル1だけ** をつなぎ、不要な L/R ペアはつながない方が分かりやすいです。
+> [!CAUTION]
+> **`VASIO128` の入力側 ch1（もふボイスの ASIO 出力 1ch）を `VASIO128` の出力側 ch1（もふボイスの ASIO 入力 1ch）へ戻す自己ループは絶対に作らないでください。** ハウリングや無音の原因になります。
 
-### 配信・通話（VAIO）への例
+---
 
-- 処理後の声を Discord / OBS に送る: `VASIO128 Output 1` → **VAIO** スロットの録音側（Line in 系ピン）→ 各アプリで **VB-Audio Matrix VAIO** をマイクに指定します。
-- VAIO 内部バッファが大きいと遅延が増えます。途切れがある場合は [VAIO Latency メニュー](https://vb-audio.com/Matrix/VBMatrix_UserManual.pdf) を調整し、安定と低遅延のバランスを取ります。
+## ステップ 4: もふボイスを設定する
 
-## 4. 本アプリの設定
+1. 設定 → **「音声デバイス」** → **「詳細設定」** で **「音声バックエンド」** を **「自動」** または **「ASIO」** にします。
+2. **「入出力デバイス」** で有効化した VASIO（例: **`VB-Matrix VASIO-128`**）を選びます。
+3. **「サンプルレート」** をステップ 1 で確認した稼働レート（`44100` / `48000` Hz）、**「詳細設定」** の **「バッファサイズ（サンプル）」** を VASIO が許可する値（初期例: `512`）に合わせます。
+4. **チャンネル割り当て** をグリッドに合わせます（上記 1ch ループ例: 入力 **`1ch`**、出力 **`1ch`** のみ）。
+5. **「設定を保存」** → **「音声を開始」** を押します（開けない場合は **「デバイスを検査」** → **「ログ」** で稼働レート・対応バッファ範囲を確認）。
+6. 原音確認後、**停止 → 声の調整 → 保存 → 開始** で仕上げ、配信前に OBS / Discord へ **変換音だけが届き、もふボイスミュート中に生声が届かないこと** を確認します。
 
-1. Matrix で上記ルーティングを済ませた状態で GUI を起動します。
-2. **設定 → 音声デバイス** の **入出力デバイス** で、有効にした VASIO 名（例: **`VB-Matrix VASIO-128`**）を選びます。
-3. **詳細設定** の **バッファサイズ（サンプル）** を **512** にして、**設定を保存** → **音声を開始** を押します。
-4. ピッチ0で原音が出力されることを確認してから、**音声を停止** → パラメータ変更 → **設定を保存** → **音声を開始** で聞き比べます。
+---
 
-他のプログラムが同じ VASIO ドライバを既に開いていると、入出力デバイスに出ない・開けないことがあります。VASIO128 は **1クライアント** のため、本アプリ実行中は同じ `VB-Matrix VASIO-128` を別アプリで開かないでください。
+## Voicemeeter と Matrix を併用する場合のポイント
 
-## 5. Voicemeeter と Matrix を併用する場合（上級）
+1. **ボイスチェンジを挟む場所を 1 か所に絞る**: Voicemeeter Insert か Matrix VASIO ループのどちらか一方だけを使い、二重に通さない。
+2. **VASIO の稼働設定にもふボイスを合わせる**: 接続先 VASIO の稼働レート（`44100` / `48000 Hz`）と許可バッファに合わせる（Matrix のソフト同期スロットまで同一設定に固定する必要はありません）。
+3. **まずは Matrix 単体の VASIO128 ループで動作確認してから拡張する**。
 
-配信ミキサーとして Voicemeeter を使いつつ、Matrix で ASIO ルートを拡張する構成があります。VB-Audio では、**Voicemeeter の A1 を Matrix の Virtual ASIO に接続し、Matrix の ASIO スロットを Voicemeeter の Insert に渡す** ような組み合わせが紹介されています（詳細は [The Voicemeeter And Matrix Wedding](https://www.youtube.com/results?search_query=voicemeeter+matrix+wedding) など）。
+---
 
-本アプリをその中に置く場合の要点:
+## よくある問題
 
-1. **どの段でボイスチェンジするか** を1か所に決める（Voicemeeter Insert **か** Matrix VASIO ループのどちらか。両方に同じマイクを並列接続しない）。
-2. 本アプリが接続する ASIO 名は、**Voicemeeter Insert** か **VB-Matrix VASIO-*** のどちらか一方に固定する。
-3. 全体の **48 kHz** と **バッファサイズ** を一本化する。
+| 症状 | 確認ポイント |
+| :--- | :--- |
+| **一覧に VASIO が出ない** | Matrix が起動しており対象 VASIO が **Online** か確認し、設定画面の **「更新」** を押す。 |
+| **VASIO を開けない / レート・バッファエラー** | `VASIO128` は 1 クライアント専用のため他アプリと競合していないか確認。**「デバイスを検査」** → **「ログ」** で VASIO の稼働レート（44100 / 48000 Hz）と許可バッファを確認して合わせる。 |
+| **動作中なのに無音** | Routing Grid の向き（マイク入力→`VASIO128` 出力側、`VASIO128` 入力側→ヘッドホン／`VAIO1` 出力側）、もふボイスのチャンネル番号、Matrix の入出力レベルを確認。 |
+| **OBS / Discord に音が届かない** | **VAIO1** が **Online** か、Routing Grid で `VASIO128` 入力側→`VAIO1` 出力側へ接続しているか、配信・通話側で録音デバイス **`VBMatrix Out 1`** を選びレベルが動くか確認。 |
+| **ハウリング・二重音** | `VASIO128` 入力側→出力側の自己ループや、OBS / Discord での物理マイク同時取り込みがないか確認。 |
+| **VAIO 経由の遅延が大きい** | Matrix 側の該当 VAIO スロットのレイテンシ設定を確認。 |
 
-初めて Matrix を使う場合は、**Voicemeeter なしで VASIO128 ループだけ** を通してから、併用構成に広げることを推奨します。
+---
 
-## 6. よくある問題
-
-| 症状 | 確認すること |
-| --- | --- |
-| VASIO が 入出力デバイス一覧にない | Matrix で VASIO スロットが **Online** か、Matrix が起動しているか |
-| 開始時にレートエラー | System settings の **48 kHz**、マスターデバイス側のレート |
-| 無音 | グリッドで **マイク → VASIO In1** と **VASIO Out1 → 出力** の両方があるか、ch1 だけつながっているか |
-| ハウリング・二重音 | VASIO 出力が同じ VASIO 入力やマイク入力に戻っていないか、Windows マイクと処理済み VAIO をアプリが同時に使っていないか |
-| 音切れ | 本アプリ / ASIO のバッファサイズを大きくする、グリッド上の不要な高ゲインルートを減らす |
-| Coconut 版 | VASIO-256 などチャンネル数の多いドライバでも、本アプリは **入出力1本** のみ使用 |
-
-## 参考リンク
+## 参考リンク（VB-Audio 公式）
 
 - [VB-Audio Matrix 製品ページ](https://vb-audio.com/Matrix/)
-- [VBMatrix ユーザーマニュアル（PDF）](https://vb-audio.com/Matrix/VBMatrix_UserManual.pdf)
-- [本リポジトリ README（アプリ共通の操作・トラブルシュート）](../README.md)
-- Voicemeeter Insert を使う場合: [Voicemeeter 設定ガイド](./voicemeeter.md)
+- [VBMatrix User Manual — VAIO スロット仕様 (PDF p.22)](https://vb-audio.com/Matrix/VBMatrix_UserManual.pdf#page=22)
+- [VBMatrix User Manual — マスタークロック設定 (PDF p.29)](https://vb-audio.com/Matrix/VBMatrix_UserManual.pdf#page=29)
+- Voicemeeter を使う場合: [Voicemeeter 連携ガイド](voicemeeter.md)
