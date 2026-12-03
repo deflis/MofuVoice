@@ -35,6 +35,10 @@ impl Render for MainView {
         let can_start = m.can_start(cx);
         let unsaved_draft = m.has_unsaved_audio_draft(cx);
         let start_guidance = m.start_blocked_message(cx);
+        let audio_on = m.active;
+        let audio_pending = m.info.phase == "opening" || m.info.phase == "stopping";
+        let audio_toggle_disabled =
+            m.shutting_down() || audio_pending || if audio_on { false } else { !can_start };
         let error_text = if m.error.is_empty() {
             m.info.error.clone().unwrap_or_default()
         } else {
@@ -48,50 +52,81 @@ impl Render for MainView {
                     .flex()
                     .justify_between()
                     .items_center()
+                    .gap_2()
                     .child(div().text_xl().child(t("もふボイス")))
                     .child(
-                        Button::new("language")
-                            .label(if m.preferences.language == Language::Ja {
-                                "English"
-                            } else {
-                                "日本語"
-                            })
-                            .disabled(m.dsp_locked())
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                v.model.update(cx, |m, cx| {
-                                    if m.dsp_locked() {
-                                        return;
-                                    }
-                                    m.preferences.language = m.preferences.language.toggle();
-                                    m.quit_save_failed = false;
-                                    cx.notify();
-                                })
-                            })),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_xl()
+                                    .bg(crate::gui::theme::palette(cx).raised)
+                                    .text_color(crate::gui::theme::palette(cx).accent)
+                                    .child(t(if m.shutting_down() {
+                                        "終了中"
+                                    } else {
+                                        crate::gui::model::phase_label(m.info.phase)
+                                    })),
+                            )
+                            .child(
+                                Button::new("language")
+                                    .label(if m.preferences.language == Language::Ja {
+                                        "English"
+                                    } else {
+                                        "日本語"
+                                    })
+                                    .disabled(m.dsp_locked())
+                                    .on_click(cx.listener(|v, _, _, cx| {
+                                        v.model.update(cx, |m, cx| {
+                                            if m.dsp_locked() {
+                                                return;
+                                            }
+                                            m.preferences.language =
+                                                m.preferences.language.toggle();
+                                            m.quit_save_failed = false;
+                                            cx.notify();
+                                        })
+                                    })),
+                            ),
                     ),
             )
             .child(
                 div()
                     .flex()
-                    .gap_3()
+                    .flex_col()
+                    .w_full()
+                    .gap(px(6.))
                     .child(
-                        Button::new("start-audio")
+                        Button::new("audio-toggle")
                             .primary()
-                            .label(t("音声を開始"))
-                            .disabled(!can_start)
+                            .w_full()
+                            .h(px(46.))
+                            .label(t(if audio_pending {
+                                "切り替え中…"
+                            } else if audio_on {
+                                "音声を停止"
+                            } else {
+                                "音声を開始"
+                            }))
+                            .disabled(audio_toggle_disabled)
                             .on_click(cx.listener(|v, _, _, cx| {
-                                v.model.update(cx, |m, cx| m.start(false, cx))
+                                v.model.update(cx, |m, cx| {
+                                    if m.active {
+                                        m.stop(cx);
+                                    } else {
+                                        m.start(false, cx);
+                                    }
+                                })
                             })),
                     )
                     .child(
-                        Button::new("stop-audio")
-                            .label(t("音声を停止"))
-                            .disabled(!m.active || m.shutting_down())
-                            .on_click(
-                                cx.listener(|v, _, _, cx| v.model.update(cx, |m, cx| m.stop(cx))),
-                            ),
-                    )
-                    .child(
                         Button::new("mute-audio")
+                            .w_full()
+                            .h(px(38.))
                             .label(if m.muted {
                                 format!("{} ({MUTE_HOTKEY_LABEL})", t("ミュート解除"))
                             } else {
@@ -100,14 +135,6 @@ impl Render for MainView {
                             .disabled(m.shutting_down())
                             .on_click(cx.listener(|v, _, _, cx| {
                                 v.model.update(cx, |m, cx| m.toggle_mute(cx))
-                            })),
-                    )
-                    .child(
-                        Button::new("inspect-audio")
-                            .label(t("デバイスを検査"))
-                            .disabled(!can_start)
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                v.model.update(cx, |m, cx| m.start(true, cx))
                             })),
                     ),
             )
@@ -124,6 +151,7 @@ impl Render for MainView {
                     .gap_2()
                     .child(
                         Button::new("voice-settings")
+                            .primary()
                             .label(t("声を調整する"))
                             .disabled(m.shutting_down())
                             .on_click(cx.listener(|v, _, _, cx| {
@@ -153,6 +181,14 @@ impl Render for MainView {
                             .disabled(m.shutting_down())
                             .on_click(cx.listener(|v, _, _, cx| {
                                 v.model.update(cx, |m, cx| m.open_settings(None, cx))
+                            })),
+                    )
+                    .child(
+                        Button::new("inspect-audio")
+                            .label(t("デバイスを検査"))
+                            .disabled(!can_start)
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.model.update(cx, |m, cx| m.start(true, cx))
                             })),
                     ),
             )
@@ -219,14 +255,8 @@ impl Render for MainView {
                 )
             })
             .child(div().child(format!(
-                "{} · {} Hz · {} frames",
-                t(if m.shutting_down() {
-                    "終了中"
-                } else {
-                    crate::gui::model::phase_label(m.info.phase)
-                }),
-                m.saved.sample_rate,
-                m.saved.frames
+                "{} Hz · {} frames",
+                m.saved.sample_rate, m.saved.frames
             )))
             .when(!error_text.is_empty(), |body| {
                 body.child(
@@ -239,7 +269,7 @@ impl Render for MainView {
 }
 
 pub fn window_options() -> WindowOptions {
-    layout::window_options("もふボイス / MofuVoice", 560., 310., 420., 240.)
+    layout::window_options("もふボイス / MofuVoice", 480., 280., 420., 240.)
 }
 
 #[cfg(all(test, feature = "desktop-tests"))]
