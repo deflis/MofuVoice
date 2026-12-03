@@ -21,5 +21,5 @@ pub use sample::Sample;
 #[cfg(feature = "cpal-backend")]
 pub(crate) mod resample;
 
-#[cfg(all(test, not(feature = "cpal-backend")))]
-mod test_alloc;
+#[cfg(test)]
+pub(crate) mod test_alloc;

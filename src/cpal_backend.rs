@@ -1,8 +1,9 @@
 //! CPAL owns platform device access. DSP, channel mapping and bounded transport are ours.
+use crate::live_dsp::{NativePath, Route, RunControl, RunSignals};
 #[cfg(test)]
 use crate::RATE;
 use crate::{
-    audio::{AudioProcessor, DspSettings, MAX_DSP_FRAMES},
+    audio::{AudioProcessor, DspSettings, ProcessError, MAX_DSP_FRAMES},
     audio_queue::{self, Consumer, Producer},
     backend::{AudioBackend, AudioStream, ChannelRouting, Result},
     dsp::Sample,
@@ -435,7 +436,11 @@ impl AudioBackend for CpalBackend {
         self.preview_device = name.into();
         Ok(())
     }
-    fn supported_sample_rates(&self, name: &str) -> Result<crate::backend::DeviceSampleRates> {
+    fn supported_sample_rates(
+        &self,
+        name: &str,
+        _run: &RunControl,
+    ) -> Result<crate::backend::DeviceSampleRates> {
         let input = select_device(true, name)?;
         let output = select_device(false, &self.output_device)?;
         let input_ranges: Vec<_> = input.supported_input_configs()?.collect();
@@ -453,6 +458,7 @@ impl AudioBackend for CpalBackend {
         name: &str,
         frames: u32,
         routing: &ChannelRouting,
+        _run: &RunControl,
     ) -> Result<crate::backend::AudioInspection> {
         let prepared = self.prepare(name, frames, routing, true)?;
         Ok(crate::backend::AudioInspection {
@@ -467,8 +473,12 @@ impl AudioBackend for CpalBackend {
         routing: &ChannelRouting,
         dsp: DspSettings,
         mute: Arc<crate::mute::Mute>,
+        run: Arc<RunControl>,
     ) -> Result<Box<dyn AudioStream>> {
         let prepared = self.prepare(name, frames, routing, false)?;
+        if !run.allow_opening_call() {
+            return Err(crate::backend::OpeningCancelled.into());
+        }
         match (prepared.input_format, prepared.output_format) {
             (SampleFormat::F32, SampleFormat::F32) => build::<f32, f32>(
                 prepared,
@@ -476,6 +486,7 @@ impl AudioBackend for CpalBackend {
                 routing,
                 dsp,
                 mute,
+                run,
                 AudioProcessor::process_block,
             ),
             (SampleFormat::I32, SampleFormat::I32) => build::<i32, i32>(
@@ -484,6 +495,7 @@ impl AudioBackend for CpalBackend {
                 routing,
                 dsp,
                 mute,
+                run,
                 AudioProcessor::process_block,
             ),
             (SampleFormat::I16, SampleFormat::I16) => build::<i16, i16>(
@@ -492,17 +504,28 @@ impl AudioBackend for CpalBackend {
                 routing,
                 dsp,
                 mute,
+                run,
                 AudioProcessor::process_block,
             ),
-            (SampleFormat::F32, _) => build_converted::<f32>(prepared, frames, routing, dsp, mute),
-            (SampleFormat::I32, _) => build_converted::<i32>(prepared, frames, routing, dsp, mute),
-            (SampleFormat::I16, _) => build_converted::<i16>(prepared, frames, routing, dsp, mute),
+            (SampleFormat::F32, _) => {
+                build_converted::<f32>(prepared, frames, routing, dsp, mute, run)
+            }
+            (SampleFormat::I32, _) => {
+                build_converted::<i32>(prepared, frames, routing, dsp, mute, run)
+            }
+            (SampleFormat::I16, _) => {
+                build_converted::<i16>(prepared, frames, routing, dsp, mute, run)
+            }
             _ => Err("Unsupported negotiated input sample format".into()),
         }
     }
 }
 
 struct Metrics {
+    signals: Option<Arc<RunSignals>>,
+    preview: bool,
+    input_period: Option<(u32, u32)>,
+    output_period: Option<(u32, u32)>,
     sample_rate: u32,
     active: AtomicBool,
     faults: AtomicU32,
@@ -532,6 +555,10 @@ impl Metrics {
     }
     fn with_sample_rate(prime_frames: usize, sample_rate: u32) -> Self {
         Self {
+            signals: None,
+            preview: false,
+            input_period: None,
+            output_period: None,
             sample_rate,
             active: AtomicBool::new(false),
             faults: AtomicU32::new(0),
@@ -565,12 +592,49 @@ impl Metrics {
             .min(u64::MAX as u128) as u64
     }
     fn processing(&self) -> bool {
-        self.active.load(Ordering::Acquire) && self.faults.load(Ordering::Relaxed) == 0
+        self.active.load(Ordering::Acquire)
+            && self.signals.as_ref().map_or_else(
+                || self.faults.load(Ordering::Relaxed) == 0,
+                |signals| signals.processing() && (!self.preview || signals.preview_enabled()),
+            )
+    }
+    fn fault(&self, reason: u32) {
+        self.faults.fetch_or(reason, Ordering::Relaxed);
+        if let Some(signals) = &self.signals {
+            if self.preview {
+                signals.disable_preview();
+            } else {
+                signals.fault();
+            }
+        }
+    }
+    fn observe_period(&self, frames: usize, range: Option<(u32, u32)>) {
+        if let (Some(signals), Some((min, max))) = (&self.signals, range) {
+            if !(min as usize..=max as usize).contains(&frames) {
+                signals.revoke();
+            }
+        }
+    }
+}
+
+struct CallbackTimer<'a> {
+    metrics: &'a Metrics,
+    frames: usize,
+    started: Instant,
+}
+
+impl Drop for CallbackTimer<'_> {
+    fn drop(&mut self) {
+        let ns = self.started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        self.metrics.max_output_ns.fetch_max(ns, Ordering::Relaxed);
+        if ns > self.frames as u64 * 1_000_000_000 / u64::from(self.metrics.sample_rate) {
+            self.metrics.deadline_misses.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
 type BlockProcessor<I, O> =
-    fn(&mut AudioProcessor<I>, &[I], &mut [O]) -> std::result::Result<u64, &'static str>;
+    fn(&mut AudioProcessor<I>, &[I], &mut [O]) -> std::result::Result<u64, ProcessError>;
 type InputCallback<I> = Box<dyn FnMut(&[I]) + Send>;
 
 // Queue samples are native output frames, including while capture is resampling.
@@ -620,17 +684,20 @@ impl<I: Sample, O: Sample> Capture<I, O> {
         started: Instant,
         mut before_publish: impl FnMut(),
     ) {
-        if !self.metrics.processing() || data.is_empty() {
+        if data.is_empty()
+            || !self.metrics.active.load(Ordering::Acquire)
+            || self.metrics.faults.load(Ordering::Relaxed) != 0
+        {
             return;
         }
         let start = Instant::now();
         if !data.len().is_multiple_of(self.channels) {
-            self.metrics
-                .faults
-                .fetch_or(INVALID_BUFFER, Ordering::Relaxed);
+            self.metrics.fault(INVALID_BUFFER);
             return;
         }
         let frames = data.len() / self.channels;
+        self.metrics
+            .observe_period(frames, self.metrics.input_period);
         if let Some(preview) = &self.preview {
             preview.metrics.prime_frames.fetch_max(
                 input_reserve(
@@ -654,7 +721,10 @@ impl<I: Sample, O: Sample> Capture<I, O> {
         // Never drop or overwrite queued speech. An xrun terminates this session.
         if frames > self.queue.free() {
             self.metrics.overruns.fetch_add(1, Ordering::Relaxed);
-            self.metrics.faults.fetch_or(OVERRUN, Ordering::Relaxed);
+            self.metrics.fault(OVERRUN);
+            return;
+        }
+        if !self.processor.begin_callback() {
             return;
         }
         for chunk in data.chunks(self.mono.len() * self.channels) {
@@ -670,15 +740,17 @@ impl<I: Sample, O: Sample> Capture<I, O> {
                 &self.mono[..count],
                 &mut self.processed[..count],
             );
-            let Ok(nonzero) = nonzero else {
-                self.metrics
-                    .faults
-                    .fetch_or(INVALID_BUFFER, Ordering::Relaxed);
-                return;
+            let nonzero = match nonzero {
+                Ok(nonzero) => nonzero,
+                Err(ProcessError::Disabled) => return,
+                Err(ProcessError::InvalidBlock) => {
+                    self.metrics.fault(INVALID_BUFFER);
+                    return;
+                }
             };
             before_publish();
             if !self.queue.push_block(&self.processed[..count]) {
-                self.metrics.faults.fetch_or(OVERRUN, Ordering::Relaxed);
+                self.metrics.fault(OVERRUN);
                 return;
             }
             self.metrics.nonzero.fetch_add(nonzero, Ordering::Relaxed);
@@ -716,17 +788,20 @@ struct ResampledCapture<O> {
 
 impl<O: Sample> ResampledCapture<O> {
     fn process<I: Sample>(&mut self, data: &[I]) {
-        if !self.metrics.processing() || data.is_empty() {
+        if data.is_empty()
+            || !self.metrics.active.load(Ordering::Acquire)
+            || self.metrics.faults.load(Ordering::Relaxed) != 0
+        {
             return;
         }
         let start = Instant::now();
         if !data.len().is_multiple_of(self.channels) {
-            self.metrics
-                .faults
-                .fetch_or(INVALID_BUFFER, Ordering::Relaxed);
+            self.metrics.fault(INVALID_BUFFER);
             return;
         }
         let frames = data.len() / self.channels;
+        self.metrics
+            .observe_period(frames, self.metrics.input_period);
         self.metrics
             .max_input_frames
             .fetch_max(frames, Ordering::Relaxed);
@@ -753,6 +828,8 @@ impl<O: Sample> ResampledCapture<O> {
         // Publish the observed input-period requirement before publishing its samples.
         let reserve = input_reserve(frames, self.input_rate, metrics.sample_rate);
         metrics.prime_frames.fetch_max(reserve, Ordering::Relaxed);
+        let mut first = true;
+        let mut processing = true;
         for frame in data.chunks_exact(self.channels) {
             let sample = frame[self.input_channel - 1];
             metrics
@@ -762,10 +839,29 @@ impl<O: Sample> ResampledCapture<O> {
                 if metrics.faults.load(Ordering::Relaxed) != 0 {
                     return;
                 }
-                let mut output = [0.0];
-                if processor.process_block(&[sample], &mut output).is_err() {
-                    metrics.faults.fetch_or(INVALID_BUFFER, Ordering::Relaxed);
+                if first {
+                    if output_converter.next_input_output_count() > queue.free() {
+                        metrics.overruns.fetch_add(1, Ordering::Relaxed);
+                        metrics.fault(OVERRUN);
+                        return;
+                    }
+                    first = false;
+                    processing = processor.begin_callback();
+                }
+                if !processing {
                     return;
+                }
+                let mut output = [0.0];
+                match processor.process_block(&[sample], &mut output) {
+                    Ok(_) => {}
+                    Err(ProcessError::Disabled) => {
+                        processing = false;
+                        return;
+                    }
+                    Err(ProcessError::InvalidBlock) => {
+                        metrics.fault(INVALID_BUFFER);
+                        return;
+                    }
                 }
                 output_converter.push(output[0], |s| {
                     if metrics.faults.load(Ordering::Relaxed) != 0 {
@@ -774,13 +870,13 @@ impl<O: Sample> ResampledCapture<O> {
                     let sample = O::from_normalized(s);
                     if !queue.push_block(&[sample]) {
                         metrics.overruns.fetch_add(1, Ordering::Relaxed);
-                        metrics.faults.fetch_or(OVERRUN, Ordering::Relaxed);
+                        metrics.fault(OVERRUN);
                     } else if let Some(preview) = preview.as_mut() {
                         preview.push(sample.normalized());
                     }
                 });
             });
-            if metrics.faults.load(Ordering::Relaxed) != 0 {
+            if !processing || metrics.faults.load(Ordering::Relaxed) != 0 {
                 return;
             }
         }
@@ -849,12 +945,12 @@ impl<T: Sample> Playback<T> {
             return;
         }
         if !data.len().is_multiple_of(self.channels) {
-            self.metrics
-                .faults
-                .fetch_or(INVALID_BUFFER, Ordering::Relaxed);
+            self.metrics.fault(INVALID_BUFFER);
             return;
         }
         let frames = data.len() / self.channels;
+        self.metrics
+            .observe_period(frames, self.metrics.output_period);
         self.metrics
             .max_output_frames
             .fetch_max(frames, Ordering::Relaxed);
@@ -881,9 +977,7 @@ impl<T: Sample> Playback<T> {
                 .max(observed);
             self.metrics.queue_depth.store(queued, Ordering::Relaxed);
             if target > self.queue.capacity() {
-                self.metrics
-                    .faults
-                    .fetch_or(INVALID_BUFFER, Ordering::Relaxed);
+                self.metrics.fault(INVALID_BUFFER);
                 return;
             }
             let mut wait_periods = 2;
@@ -954,7 +1048,7 @@ impl<T: Sample> Playback<T> {
             if let Some(late) = &mut self.late_frames {
                 *late = late.saturating_add(frames - available);
             } else {
-                self.metrics.faults.fetch_or(UNDERRUN, Ordering::Relaxed);
+                self.metrics.fault(UNDERRUN);
                 return;
             }
         }
@@ -1015,7 +1109,7 @@ impl PreviewTap {
         converter.push(sample, |sample| {
             if !queue.push_block(&[sample as f32]) {
                 metrics.overruns.fetch_add(1, Ordering::Relaxed);
-                metrics.faults.fetch_or(OVERRUN, Ordering::Relaxed);
+                metrics.fault(OVERRUN);
             }
         });
     }
@@ -1048,17 +1142,26 @@ impl PreviewPlayback {
     }
 
     fn process<T: Sample>(&mut self, data: &mut [T]) {
+        let started = Instant::now();
         data.fill(T::default());
         if !self.metrics.processing() || data.is_empty() {
             return;
         }
         if !data.len().is_multiple_of(self.channels) {
-            self.metrics
-                .faults
-                .fetch_or(INVALID_BUFFER, Ordering::Relaxed);
+            self.metrics.fault(INVALID_BUFFER);
             return;
         }
         let frames = data.len() / self.channels;
+        let _timer = CallbackTimer {
+            metrics: &self.metrics,
+            frames,
+            started,
+        };
+        self.metrics
+            .max_output_frames
+            .fetch_max(frames, Ordering::Relaxed);
+        self.metrics
+            .observe_period(frames, self.metrics.output_period);
         // Acquire capture's queue publication before reading its reserve update.
         let queued = self.queue.len();
         let requested = frames.saturating_mul(2);
@@ -1076,9 +1179,7 @@ impl PreviewPlayback {
         // Leave room for capture to publish a burst while consumption waits
         // for priming, plus two samples for interpolation lookahead.
         if target.saturating_mul(2).saturating_add(2) > self.queue.capacity() {
-            self.metrics
-                .faults
-                .fetch_or(INVALID_BUFFER, Ordering::Relaxed);
+            self.metrics.fault(INVALID_BUFFER);
             return;
         }
         let mut available = queued as f64 + 1.0 - self.phase;
@@ -1118,7 +1219,7 @@ impl PreviewPlayback {
             while self.phase >= 1.0 {
                 let Some(sample) = self.queue.pop() else {
                     self.metrics.underruns.fetch_add(1, Ordering::Relaxed);
-                    self.metrics.faults.fetch_or(UNDERRUN, Ordering::Relaxed);
+                    self.metrics.fault(UNDERRUN);
                     data.fill(T::default());
                     return;
                 };
@@ -1182,16 +1283,50 @@ fn preview_queue_layout(
     (reserve, capacity)
 }
 
+fn native_path(format: SampleFormat, config: &StreamConfig) -> NativePath {
+    NativePath {
+        format: match format {
+            SampleFormat::F32 => "f32",
+            SampleFormat::I32 => "i32",
+            SampleFormat::I16 => "i16",
+            _ => "unsupported",
+        },
+        rate: config.sample_rate,
+        frames: match config.buffer_size {
+            cpal::BufferSize::Fixed(frames) => Some((frames, frames)),
+            cpal::BufferSize::Default => None,
+        },
+    }
+}
+
+// CPAL invokes FnMut exclusively. Retain its DSP storage on the owner thread
+// even if the host releases the callback from another thread.
+struct CaptureOwner<I>(std::cell::UnsafeCell<InputCallback<I>>);
+// SAFETY: the only accessor is the single, non-cloned CPAL input closure.
+unsafe impl<I> Sync for CaptureOwner<I> {}
+impl<I> CaptureOwner<I> {
+    fn process(&self, data: &[I]) {
+        // SAFETY: called only through the exclusive FnMut above.
+        unsafe { (&mut *self.0.get())(data) };
+    }
+}
+
 fn build_preview(
     device: &cpal::Device,
     format: SampleFormat,
     config: StreamConfig,
     source_rate: u32,
     layout: (usize, usize),
+    signals: Arc<RunSignals>,
 ) -> Result<(cpal::Stream, PreviewTap, Arc<Metrics>)> {
     let (reserve, capacity) = layout;
     let (producer, consumer) = audio_queue::channel(capacity);
-    let metrics = Arc::new(Metrics::with_sample_rate(reserve, config.sample_rate));
+    let metrics = Arc::new(Metrics {
+        signals: Some(signals),
+        preview: true,
+        output_period: native_path(format, &config).frames,
+        ..Metrics::with_sample_rate(reserve, config.sample_rate)
+    });
     let tap = PreviewTap {
         converter: crate::dsp::resample::RateConverter::new(source_rate, config.sample_rate)?,
         queue: producer,
@@ -1216,7 +1351,7 @@ fn preview_output<T: Sample + cpal::SizedSample>(
         config,
         move |data: &mut [T], _| playback.process(data),
         move |_| {
-            errors.faults.fetch_or(DEVICE_ERROR, Ordering::Relaxed);
+            errors.fault(DEVICE_ERROR);
         },
         Some(Duration::from_secs(5)),
     )?)
@@ -1228,6 +1363,7 @@ fn build_converted<I: Sample + cpal::SizedSample + Send + 'static>(
     routing: &ChannelRouting,
     dsp: DspSettings,
     mute: Arc<crate::mute::Mute>,
+    run: Arc<RunControl>,
 ) -> Result<Box<dyn AudioStream>> {
     match prepared.output_format {
         SampleFormat::F32 => build::<I, f32>(
@@ -1236,6 +1372,7 @@ fn build_converted<I: Sample + cpal::SizedSample + Send + 'static>(
             routing,
             dsp,
             mute,
+            run,
             AudioProcessor::process_into,
         ),
         SampleFormat::I32 => build::<I, i32>(
@@ -1244,6 +1381,7 @@ fn build_converted<I: Sample + cpal::SizedSample + Send + 'static>(
             routing,
             dsp,
             mute,
+            run,
             AudioProcessor::process_into,
         ),
         SampleFormat::I16 => build::<I, i16>(
@@ -1252,6 +1390,7 @@ fn build_converted<I: Sample + cpal::SizedSample + Send + 'static>(
             routing,
             dsp,
             mute,
+            run,
             AudioProcessor::process_into,
         ),
         _ => Err("Unsupported negotiated output sample format".into()),
@@ -1267,14 +1406,9 @@ fn build<
     routing: &ChannelRouting,
     dsp: DspSettings,
     mute: Arc<crate::mute::Mute>,
+    run: Arc<RunControl>,
     process_block: BlockProcessor<I, O>,
 ) -> Result<Box<dyn AudioStream>> {
-    let pitch_neutral_latency = dsp.pitch.neutral_latency(dsp.voice_enabled);
-    let pitch_latency = if dsp.voice_enabled {
-        dsp.pitch.latency()
-    } else {
-        0
-    };
     let (reserve, capacity) = queue_layout(
         frames as usize,
         prepared.input_config.sample_rate,
@@ -1282,10 +1416,18 @@ fn build<
     );
     let (producer, consumer) = audio_queue::channel::<O>(capacity);
     let rate = prepared.configuration.sample_rate as u32;
-    let metrics = Arc::new(Metrics::with_sample_rate(
-        reserve,
-        prepared.output_config.sample_rate,
-    ));
+    let mut route = Route {
+        backend: crate::backend::BackendKind::Cpal,
+        input: native_path(prepared.input_format, &prepared.input_config),
+        main: native_path(prepared.output_format, &prepared.output_config),
+        preview: None,
+    };
+    let metrics = Arc::new(Metrics {
+        signals: Some(run.signals.clone()),
+        input_period: route.input.frames,
+        output_period: route.main.frames,
+        ..Metrics::with_sample_rate(reserve, prepared.output_config.sample_rate)
+    });
     let mut details = prepared.details;
     let (preview, preview_tap, preview_metrics) =
         if let Some((device, format, config, monitor_frames)) = prepared.preview {
@@ -1296,14 +1438,19 @@ fn build<
                 monitor_frames as usize,
                 &config,
             );
+            let path = native_path(format, &config);
             match build_preview(
                 &device,
                 format,
                 config,
                 prepared.output_config.sample_rate,
                 layout,
+                run.signals.clone(),
             ) {
-                Ok((stream, tap, metrics)) => (Some(stream), Some(tap), Some(metrics)),
+                Ok((stream, tap, metrics)) => {
+                    route.preview = Some(path);
+                    (Some(stream), Some(tap), Some(metrics))
+                }
                 Err(error) => {
                     details.push_str(&format!("\nCPAL preview unavailable: {error}"));
                     (None, None, None)
@@ -1312,8 +1459,12 @@ fn build<
         } else {
             (None, None, None)
         };
+    if !run.allow_opening_call() {
+        return Err(crate::backend::OpeningCancelled.into());
+    }
     let output_channels = routing.output_channels.clone();
-    let mut capture: InputCallback<I> = if prepared.input_config.sample_rate != rate
+    let dsp = run.configure(dsp, rate, route, mute)?;
+    let capture: InputCallback<I> = if prepared.input_config.sample_rate != rate
         || prepared.output_config.sample_rate != rate
     {
         let mut capture = ResampledCapture::<O> {
@@ -1328,7 +1479,7 @@ fn build<
                 rate,
                 prepared.output_config.sample_rate,
             )?,
-            processor: AudioProcessor::<f64>::new(rate, 1, dsp, Arc::clone(&mute))?,
+            processor: AudioProcessor::<f64>::live(1, dsp),
             queue: producer,
             preview: preview_tap,
             metrics: metrics.clone(),
@@ -1338,7 +1489,7 @@ fn build<
         let mut capture = Capture {
             input_channel: routing.input_channel,
             process_block,
-            processor: AudioProcessor::new(rate, frames as usize, dsp, mute)?,
+            processor: AudioProcessor::live(frames as usize, dsp),
             mono: vec![I::default(); frames as usize],
             processed: vec![O::default(); frames as usize],
             channels: prepared.input_config.channels as usize,
@@ -1369,26 +1520,49 @@ fn build<
             ),
     };
     let errors = metrics.clone();
-    let input = prepared.input.build_input_stream(
-        prepared.input_config,
-        move |data: &[I], _| capture(data),
-        move |_| {
-            errors.faults.fetch_or(DEVICE_ERROR, Ordering::Relaxed);
-        },
-        Some(Duration::from_secs(5)),
-    )?;
-    let errors = metrics.clone();
-    let output = prepared.output.build_output_stream(
+    if !run.allow_opening_call() {
+        return Err(crate::backend::OpeningCancelled.into());
+    }
+    let output = match prepared.output.build_output_stream(
         prepared.output_config,
         move |data: &mut [O], _| playback.process(data),
         move |_| {
-            errors.faults.fetch_or(DEVICE_ERROR, Ordering::Relaxed);
+            errors.fault(DEVICE_ERROR);
         },
         Some(Duration::from_secs(5)),
-    )?;
+    ) {
+        Ok(stream) => stream,
+        Err(error) => {
+            run.stop();
+            return Err(error.into());
+        }
+    };
+    let capture = Arc::new(CaptureOwner(std::cell::UnsafeCell::new(capture)));
+    let callback_capture = capture.clone();
+    let errors = metrics.clone();
+    if !run.allow_opening_call() {
+        return Err(crate::backend::OpeningCancelled.into());
+    }
+    let input = match prepared.input.build_input_stream(
+        prepared.input_config,
+        move |data: &[I], _| callback_capture.process(data),
+        move |_| {
+            errors.fault(DEVICE_ERROR);
+        },
+        Some(Duration::from_secs(5)),
+    ) {
+        Ok(stream) => stream,
+        Err(error) => {
+            run.stop();
+            while Arc::strong_count(&capture) != 1 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            return Err(error.into());
+        }
+    };
     Ok(Box::new(CpalStream {
-        pitch_latency,
-        pitch_neutral_latency,
+        run,
+        capture: Some(capture),
         preview,
         preview_metrics,
         output: Some(output),
@@ -1404,8 +1578,8 @@ fn build<
 }
 
 struct CpalStream {
-    pitch_latency: usize,
-    pitch_neutral_latency: usize,
+    run: Arc<RunControl>,
+    capture: Option<Arc<dyn Send + Sync>>,
     configuration: crate::backend::AudioConfiguration,
     output: Option<cpal::Stream>,
     preview: Option<cpal::Stream>,
@@ -1418,6 +1592,36 @@ struct CpalStream {
     running: bool,
     started_at: Option<Instant>,
 }
+// Take a separate permit immediately before each potentially blocking driver call.
+fn play_sequence(
+    run: &RunControl,
+    preview: Option<impl FnOnce()>,
+    main: impl FnOnce() -> Result<()>,
+    input: impl FnOnce() -> Result<()>,
+) -> Result<bool> {
+    if let Some(preview) = preview {
+        if !run.allow_opening_call() {
+            return Ok(false);
+        }
+        preview();
+    }
+    if !run.allow_opening_call() {
+        return Ok(false);
+    }
+    main()?;
+    if !run.allow_opening_call() {
+        return Ok(false);
+    }
+    input()?;
+    Ok(true)
+}
+
+fn close_playback<S>(preview: &mut Option<S>, input: &mut Option<S>, output: &mut Option<S>) {
+    preview.take();
+    input.take();
+    output.take();
+}
+
 impl AudioStream for CpalStream {
     fn configuration(&self) -> crate::backend::AudioConfiguration {
         self.configuration.clone()
@@ -1441,30 +1645,45 @@ impl AudioStream for CpalStream {
         };
         self.started = true;
         self.metrics.active.store(true, Ordering::Release);
-        if let Some(metrics) = &self.preview_metrics {
-            metrics.active.store(true, Ordering::Release);
-        }
-        if let Some(stream) = &self.preview {
-            if let Err(error) = stream.play() {
+        let preview = self.preview.is_some().then(|| {
+            || {
                 if let Some(metrics) = &self.preview_metrics {
-                    metrics.active.store(false, Ordering::Release);
+                    if let Some(signals) = &metrics.signals {
+                        signals.enable_preview();
+                    }
+                    metrics.active.store(true, Ordering::Release);
                 }
-                self.preview.take();
-                self.details
-                    .push_str(&format!("\nCPAL preview could not start: {error}"));
+                if let Err(error) = self.preview.as_ref().unwrap().play() {
+                    if let Some(metrics) = &self.preview_metrics {
+                        metrics.active.store(false, Ordering::Release);
+                        if let Some(signals) = &metrics.signals {
+                            signals.disable_preview();
+                        }
+                    }
+                    self.preview.take();
+                    self.details
+                        .push_str(&format!("\nCPAL preview could not start: {error}"));
+                }
             }
-        }
-        crate::spectrum::set_sample_rate(self.metrics.sample_rate);
-        let result = output.play().and_then(|_| input.play());
-        if let Err(error) = result {
-            self.stop()?;
-            return Err(error.into());
+        });
+        let started = play_sequence(
+            &self.run,
+            preview,
+            || {
+                crate::spectrum::set_sample_rate(self.metrics.sample_rate);
+                Ok(output.play()?)
+            },
+            || Ok(input.play()?),
+        )?;
+        if !started {
+            return Ok(());
         }
         self.running = true;
         self.started_at = Some(Instant::now());
         Ok(())
     }
     fn stop(&mut self) -> Result<()> {
+        self.run.stop();
         self.metrics.active.store(false, Ordering::Release);
         // Some ALSA devices cannot pause. Dropping both streams works on every
         // CPAL host and joins/releases callbacks before their storage is freed.
@@ -1472,10 +1691,16 @@ impl AudioStream for CpalStream {
         if let Some(metrics) = &self.preview_metrics {
             metrics.active.store(false, Ordering::Release);
         }
-        self.preview.take();
-        self.input.take();
-        self.output.take();
+        close_playback(&mut self.preview, &mut self.input, &mut self.output);
+        if let Some(owner) = &self.capture {
+            while Arc::strong_count(owner) != 1 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
         Ok(())
+    }
+    fn release_processing(&mut self) {
+        self.capture.take();
     }
     fn blocks(&self) -> u64 {
         self.metrics.input_blocks.load(Ordering::Relaxed)
@@ -1536,9 +1761,11 @@ impl AudioStream for CpalStream {
     fn latency_summary(&self) -> Result<String> {
         let target = self.metrics.prime_frames.load(Ordering::Relaxed);
         let queued = self.metrics.queue_depth.load(Ordering::Relaxed);
-        let latency = self.pitch_latency;
-        let neutral = self.pitch_neutral_latency;
-        Ok(format!("CPAL driver latency unavailable through this adapter; queue startup target={target} frames ({:.3} ms), queued snapshot={queued} frames ({:.3} ms), capacity={} frames; wet DSP={latency} samples ({:.3} ms), neutral DSP={neutral} samples; rate-converter delay is listed in configuration details. Hardware round-trip latency is unmeasured. Preview clock drift is corrected; the primary input/output clocks are unadjusted.",
+        let metadata = self.run.metadata();
+        let (latency, neutral) = metadata.as_ref().map_or((0, 0), |(_, _, meta)| {
+            (meta.active_samples, meta.neutral_samples)
+        });
+        Ok(format!("CPAL driver latency unavailable through this adapter; queue startup target={target} frames ({:.3} ms), queued snapshot={queued} frames ({:.3} ms), capacity={} frames; active DSP={latency} samples ({:.3} ms), neutral DSP={neutral} samples; rate-converter delay is listed in configuration details. Hardware round-trip latency is unmeasured. Preview clock drift is corrected; the primary input/output clocks are unadjusted.",
             target as f64 * 1000.0 / self.metrics.sample_rate as f64, queued as f64 * 1000.0 / self.metrics.sample_rate as f64, self.capacity,
             latency as f64 * 1000.0 / self.configuration.sample_rate))
     }
@@ -1554,7 +1781,7 @@ impl AudioStream for CpalStream {
                     .saturating_sub(metrics.last_output_ns.load(Ordering::Relaxed))
                     > 2_000_000_000
             {
-                metrics.faults.fetch_or(CALLBACK_TIMEOUT, Ordering::Relaxed);
+                metrics.fault(CALLBACK_TIMEOUT);
             }
         }
         let faults = self.metrics.faults.load(Ordering::Relaxed);
@@ -1572,6 +1799,7 @@ impl AudioStream for CpalStream {
                 || now.saturating_sub(self.metrics.last_output_ns.load(Ordering::Relaxed))
                     > 2_000_000_000
             {
+                self.metrics.fault(CALLBACK_TIMEOUT);
                 return Err("No CPAL input or output callbacks for 2 seconds".into());
             }
         }
@@ -1598,6 +1826,136 @@ impl Drop for CpalStream {
     }
 }
 
+#[cfg(all(test, not(debug_assertions)))]
+pub(crate) fn render_profile(
+    route: Route,
+    settings: DspSettings,
+    source: &[f64],
+    transition: Option<(usize, DspSettings)>,
+) -> Vec<Vec<f64>> {
+    const FRAMES: usize = 512;
+    const RATE: u32 = 48_000;
+    assert!(source.len().is_multiple_of(FRAMES));
+    let options = crate::cli::Options::default();
+    let run = RunControl::new(&options).unwrap();
+    let dsp = run
+        .configure(settings, RATE, route, crate::mute::Mute::shared())
+        .unwrap();
+    let (initial, capacity) = queue_layout(FRAMES, RATE, RATE);
+    let metrics = Arc::new(Metrics {
+        signals: Some(run.signals.clone()),
+        input_period: route.input.frames,
+        output_period: route.main.frames,
+        ..Metrics::with_sample_rate(initial, RATE)
+    });
+    metrics.active.store(true, Ordering::Release);
+    let (queue, consumer) = audio_queue::channel(capacity);
+    let monitor = route.preview.map(|path| {
+        let config = StreamConfig {
+            channels: 2,
+            sample_rate: RATE,
+            buffer_size: cpal::BufferSize::Fixed(FRAMES as u32),
+        };
+        let (initial, capacity) = preview_queue_layout(FRAMES, &config, RATE, FRAMES, &config);
+        let (send, receive) = audio_queue::channel(capacity);
+        let metrics = Arc::new(Metrics {
+            signals: Some(run.signals.clone()),
+            preview: true,
+            output_period: path.frames,
+            ..Metrics::with_sample_rate(initial, RATE)
+        });
+        metrics.active.store(true, Ordering::Release);
+        run.signals.enable_preview();
+        let tap = PreviewTap {
+            converter: crate::dsp::resample::RateConverter::new(RATE, RATE).unwrap(),
+            queue: send,
+            metrics: metrics.clone(),
+        };
+        (tap, PreviewPlayback::new(2, receive, metrics))
+    });
+    let (tap, mut monitor) =
+        monitor.map_or((None, None), |(tap, playback)| (Some(tap), Some(playback)));
+    let mut capture = Capture {
+        input_channel: 1,
+        processor: AudioProcessor::live(FRAMES, dsp),
+        process_block: AudioProcessor::process_block,
+        mono: vec![0.0f32; FRAMES],
+        processed: vec![0.0; FRAMES],
+        channels: 1,
+        queue,
+        preview: tap,
+        metrics: metrics.clone(),
+    };
+    let mut playback = Playback {
+        output_channels: vec![1, 3],
+        channels: 3,
+        queue: consumer,
+        metrics: metrics.clone(),
+        primed: false,
+        prime_output_periods: 0,
+        first_capture_pending: false,
+        late_frames: None,
+        observe_input_period: false,
+    };
+    assert!(run.publish_running(|| {}));
+    let mut input = [0.0; FRAMES];
+    let mut main_frame = [0.0; FRAMES * 3];
+    let mut preview_frame = [0.0; FRAMES * 2];
+    let mut main = Vec::with_capacity(source.len());
+    let mut preview = Vec::with_capacity(source.len());
+    let mut transition = transition;
+    let mut change = None;
+    // Drain the initial queue reserve using silence on the same callback schedule.
+    for (index, block) in source
+        .chunks_exact(FRAMES)
+        .chain([&[0.0; FRAMES][..]; 3])
+        .enumerate()
+    {
+        if transition
+            .as_ref()
+            .is_some_and(|(offset, _)| *offset == index * FRAMES)
+        {
+            change = Some(run.test_publish(transition.take().unwrap().1));
+        }
+        for (out, sample) in input.iter_mut().zip(block) {
+            *out = *sample as f32;
+        }
+        capture.process(&input);
+        playback.process_with_meter(&mut main_frame, |_| {});
+        if playback.primed && main.len() < source.len() {
+            for frame in main_frame.chunks_exact(3) {
+                assert_eq!(frame[0], frame[2]);
+                assert_eq!(frame[1], 0.0);
+                main.push(f64::from(frame[0]));
+            }
+        }
+        if let Some(monitor) = &mut monitor {
+            monitor.process(&mut preview_frame);
+            if monitor.target.is_some() && preview.len() < source.len() {
+                for frame in preview_frame.chunks_exact(2) {
+                    assert_eq!(frame[0], frame[1]);
+                    preview.push(f64::from(frame[0]));
+                }
+            }
+        }
+    }
+    assert_eq!(metrics.faults.load(Ordering::Relaxed), 0);
+    assert_eq!(main.len(), source.len());
+    if let Some(change) = change {
+        run.maintain(false, None);
+        assert!(run
+            .apply_result(change.revision)
+            .is_some_and(|(ack, done)| ack.applied && done));
+    }
+    if let Some(monitor) = monitor {
+        assert_eq!(monitor.metrics.faults.load(Ordering::Relaxed), 0);
+        assert_eq!(preview.len(), source.len());
+        vec![main, preview]
+    } else {
+        vec![main]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1608,6 +1966,703 @@ mod tests {
             + std::time::Duration::from_nanos(
                 (tick as u64 * 1_000_000_000).div_ceil(metrics.sample_rate as u64),
             )
+    }
+
+    fn live_capture_fixture(
+        input_rate: u32,
+        main_rate: u32,
+        preview: bool,
+    ) -> (Arc<RunControl>, crate::live_dsp::LiveDsp, DspSettings) {
+        let options = Options {
+            voice_enabled: false,
+            ..Options::default()
+        };
+        let path = |rate, format| NativePath {
+            format,
+            rate,
+            frames: Some((1, 256)),
+        };
+        let route = Route {
+            backend: crate::backend::BackendKind::Cpal,
+            input: path(input_rate, "f32"),
+            main: path(
+                main_rate,
+                if input_rate == main_rate {
+                    "i16"
+                } else {
+                    "f32"
+                },
+            ),
+            preview: preview.then(|| path(main_rate, "f32")),
+        };
+        let run = RunControl::test_with_profiles(&options, RATE, &[route]);
+        let dsp = run
+            .configure((&options).into(), RATE, route, crate::mute::Mute::shared())
+            .unwrap();
+        assert!(run.publish_running(|| {}));
+        let mut candidate = DspSettings::from(&options);
+        candidate.pitch.semitones = 1.0;
+        (run, dsp, candidate)
+    }
+
+    #[test]
+    fn cpal_session_distinguishes_main_stall_from_live_timeout_with_no_dsp_samples() {
+        use crate::{
+            backend::{AudioConfiguration, BackendKind},
+            session::{AudioInfo, AudioLog},
+        };
+        use std::{
+            cell::RefCell,
+            sync::{mpsc, Mutex},
+        };
+
+        enum Step {
+            Advance,
+            StallMain,
+            NoDspSample,
+        }
+        struct Probe {
+            stream: CpalStream,
+            capture: RefCell<ResampledCapture<f32>>,
+            playback: RefCell<Playback<f32>>,
+            rendezvous: mpsc::SyncSender<()>,
+            commands: mpsc::Receiver<Step>,
+            callbacks: std::cell::Cell<usize>,
+        }
+        impl AudioStream for Probe {
+            fn configuration(&self) -> AudioConfiguration {
+                self.stream.configuration()
+            }
+            fn start(&mut self) -> Result<()> {
+                self.stream.metrics.active.store(true, Ordering::Release);
+                self.stream.running = true;
+                self.stream.started_at = Some(self.stream.metrics.origin);
+                // Prime the input converter. The next single-frame callback
+                // at 96 kHz will consume input without producing a DSP sample.
+                self.capture.get_mut().process(&[0.25]);
+                Ok(())
+            }
+            fn stop(&mut self) -> Result<()> {
+                self.stream.stop()
+            }
+            fn details(&self) -> String {
+                self.stream.details()
+            }
+            fn blocks(&self) -> u64 {
+                self.stream.blocks()
+            }
+            fn telemetry(&self) -> crate::backend::AudioTelemetry {
+                self.stream.telemetry()
+            }
+            fn latency_ms(&self) -> Result<(Option<f64>, Option<f64>)> {
+                self.stream.latency_ms()
+            }
+            fn summary(&self) -> String {
+                self.stream.summary()
+            }
+            fn latency_summary(&self) -> Result<String> {
+                self.stream.latency_summary()
+            }
+            fn check_test_result(&self) -> Result<()> {
+                Ok(())
+            }
+            fn check_events(&self) -> Result<()> {
+                let calls = self.callbacks.get();
+                self.callbacks.set(calls + 1);
+                if calls == 0 {
+                    self.playback
+                        .borrow_mut()
+                        .process_with_meter(&mut [0.0f32], |_| {});
+                    return self.stream.check_events();
+                }
+                self.rendezvous.send(()).unwrap();
+                let command = self.commands.recv_timeout(Duration::from_secs(2)).unwrap();
+                let emitted = self.playback.borrow().queue.len();
+                let input_blocks = self.stream.blocks();
+                if matches!(command, Step::Advance) {
+                    self.capture.borrow_mut().process(&[0.25; 2]);
+                    assert_eq!(self.playback.borrow().queue.len(), emitted + 1);
+                } else {
+                    self.capture.borrow_mut().process(&[0.25]);
+                    assert_eq!(self.playback.borrow().queue.len(), emitted);
+                }
+                assert_eq!(self.stream.blocks(), input_blocks + 1);
+                match command {
+                    Step::StallMain => self
+                        .stream
+                        .metrics
+                        .last_output_ns
+                        .store(0, Ordering::Relaxed),
+                    Step::Advance | Step::NoDspSample => self
+                        .playback
+                        .borrow_mut()
+                        .process_with_meter(&mut [0.0f32], |_| {}),
+                }
+                self.stream.check_events()
+            }
+        }
+
+        for main_stalled in [true, false] {
+            let options = Options {
+                voice_enabled: false,
+                ..Options::default()
+            };
+            let path = |rate| NativePath {
+                format: "f32",
+                rate,
+                frames: Some((1, 256)),
+            };
+            let route = Route {
+                backend: BackendKind::Cpal,
+                input: path(96_000),
+                main: path(RATE),
+                preview: None,
+            };
+            let run = RunControl::test_with_profiles(&options, RATE, &[route]);
+            let controller = run.clone();
+            let (rendezvous, tick) = mpsc::sync_channel(0);
+            let (advance, commands) = mpsc::sync_channel(0);
+            let metrics = Arc::new(Metrics {
+                signals: Some(run.signals.clone()),
+                input_period: route.input.frames,
+                output_period: route.main.frames,
+                origin: Instant::now() - Duration::from_secs(3),
+                ..Metrics::new(4)
+            });
+            let observed = metrics.clone();
+            let worker = std::thread::spawn(move || {
+                let (queue, consumer) = audio_queue::channel(512);
+                let dsp = controller
+                    .configure((&options).into(), RATE, route, crate::mute::Mute::shared())
+                    .unwrap();
+                let stream = CpalStream {
+                    run: controller.clone(),
+                    capture: None,
+                    input: None,
+                    output: None,
+                    preview: None,
+                    preview_metrics: None,
+                    configuration: AudioConfiguration {
+                        device: "fake".into(),
+                        output_device: "fake".into(),
+                        sample_rate: RATE as f64,
+                        inputs: 1,
+                        outputs: 1,
+                    },
+                    metrics: metrics.clone(),
+                    details: String::new(),
+                    capacity: 512,
+                    started: true,
+                    running: false,
+                    started_at: None,
+                };
+                let mut probe = Probe {
+                    stream,
+                    capture: RefCell::new(ResampledCapture {
+                        input_channel: 1,
+                        channels: 1,
+                        input_rate: 96_000,
+                        input_converter: crate::dsp::resample::RateConverter::new(96_000, RATE)
+                            .unwrap(),
+                        output_converter: crate::dsp::resample::RateConverter::new(RATE, RATE)
+                            .unwrap(),
+                        processor: AudioProcessor::live(1, dsp),
+                        queue,
+                        preview: None,
+                        metrics: metrics.clone(),
+                    }),
+                    playback: RefCell::new(Playback {
+                        output_channels: vec![1],
+                        channels: 1,
+                        queue: consumer,
+                        metrics,
+                        primed: false,
+                        prime_output_periods: 0,
+                        first_capture_pending: false,
+                        late_frames: None,
+                        observe_input_period: false,
+                    }),
+                    rendezvous,
+                    commands,
+                    callbacks: std::cell::Cell::new(0),
+                };
+                let info = Mutex::new(AudioInfo::default());
+                let result = crate::session::run_stream(
+                    &mut probe,
+                    &options,
+                    &controller,
+                    &Mutex::new(String::new()),
+                    &info,
+                    &Mutex::new(AudioLog::default()),
+                    &AtomicBool::new(false),
+                    BackendKind::Cpal,
+                );
+                result.unwrap_err().to_string()
+            });
+            tick.recv_timeout(Duration::from_secs(1)).unwrap();
+            advance.send(Step::Advance).unwrap();
+            tick.recv_timeout(Duration::from_secs(1)).unwrap();
+            assert_eq!(observed.input_blocks.load(Ordering::Relaxed), 2);
+            assert_eq!(observed.output_blocks.load(Ordering::Relaxed), 2);
+            let mut settings = DspSettings::from(&Options {
+                voice_enabled: false,
+                ..Options::default()
+            });
+            settings.pitch.semitones = 3.0;
+            let published_at = Instant::now();
+            let update = run.test_publish(settings);
+            if !main_stalled {
+                run.test_age_publication(Duration::from_secs(3));
+            }
+            advance
+                .send(if main_stalled {
+                    Step::StallMain
+                } else {
+                    Step::NoDspSample
+                })
+                .unwrap();
+            let reason = worker.join().unwrap();
+            if main_stalled {
+                assert!(published_at.elapsed() < Duration::from_secs(2));
+            }
+            assert!(run.closed());
+            assert_eq!(observed.input_blocks.load(Ordering::Relaxed), 3);
+            assert_eq!(
+                observed.faults.load(Ordering::Relaxed),
+                if main_stalled { CALLBACK_TIMEOUT } else { 0 }
+            );
+            assert_eq!(
+                reason,
+                if main_stalled {
+                    "No CPAL input or output callbacks for 2 seconds"
+                } else {
+                    "Live DSP transition timed out"
+                }
+            );
+            assert!(!run.apply_result(update.revision).unwrap().0.applied);
+        }
+    }
+
+    #[test]
+    fn cpal_session_stop_during_first_play_drops_all_streams_without_later_calls() {
+        use crate::backend::AudioConfiguration;
+        use std::sync::mpsc;
+
+        struct Stream(mpsc::Sender<&'static str>, &'static str);
+        impl Drop for Stream {
+            fn drop(&mut self) {
+                self.0.send(self.1).unwrap();
+            }
+        }
+
+        struct Probe {
+            run: Arc<RunControl>,
+            started: mpsc::SyncSender<&'static str>,
+            resume: mpsc::Receiver<()>,
+            preview: Option<Stream>,
+            input: Option<Stream>,
+            main: Option<Stream>,
+        }
+        impl AudioStream for Probe {
+            fn configuration(&self) -> AudioConfiguration {
+                AudioConfiguration {
+                    device: "fake".into(),
+                    output_device: "fake".into(),
+                    sample_rate: 48_000.0,
+                    inputs: 1,
+                    outputs: 1,
+                }
+            }
+            fn start(&mut self) -> Result<()> {
+                let first = |name| {
+                    self.started.send(name).unwrap();
+                    self.resume.recv().unwrap();
+                };
+                assert!(!play_sequence(
+                    &self.run,
+                    self.preview.as_ref().map(|_| || first("preview")),
+                    || {
+                        assert!(self.preview.is_none(), "main play after preview Stop");
+                        first("main");
+                        Ok(())
+                    },
+                    || panic!("input play after Stop"),
+                )?);
+                Ok(())
+            }
+            fn stop(&mut self) -> Result<()> {
+                close_playback(&mut self.preview, &mut self.input, &mut self.main);
+                Ok(())
+            }
+            fn details(&self) -> String {
+                String::new()
+            }
+            fn blocks(&self) -> u64 {
+                0
+            }
+            fn telemetry(&self) -> crate::backend::AudioTelemetry {
+                Default::default()
+            }
+            fn latency_ms(&self) -> Result<(Option<f64>, Option<f64>)> {
+                panic!("initial latency after Stop")
+            }
+            fn summary(&self) -> String {
+                String::new()
+            }
+            fn latency_summary(&self) -> Result<String> {
+                Ok(String::new())
+            }
+            fn check_events(&self) -> Result<()> {
+                Ok(())
+            }
+            fn check_test_result(&self) -> Result<()> {
+                unreachable!()
+            }
+        }
+
+        for has_preview in [false, true] {
+            let options = Options::default();
+            let run = RunControl::new(&options).unwrap();
+            let controller = run.clone();
+            let (started, first) = mpsc::sync_channel(0);
+            let (resume, wait) = mpsc::sync_channel(0);
+            let (stream_drop, closed) = mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let mut probe = Probe {
+                    run: controller.clone(),
+                    started,
+                    resume: wait,
+                    preview: has_preview.then(|| Stream(stream_drop.clone(), "preview")),
+                    input: Some(Stream(stream_drop.clone(), "input")),
+                    main: Some(Stream(stream_drop, "main")),
+                };
+                let info = std::sync::Mutex::new(crate::session::AudioInfo::default());
+                crate::session::run_stream(
+                    &mut probe,
+                    &options,
+                    &controller,
+                    &std::sync::Mutex::new(String::new()),
+                    &info,
+                    &std::sync::Mutex::new(crate::session::AudioLog::default()),
+                    &AtomicBool::new(false),
+                    crate::backend::BackendKind::Cpal,
+                )
+                .unwrap();
+                assert_eq!(info.lock().unwrap().phase, "stopped");
+            });
+            let expected_first = if has_preview { "preview" } else { "main" };
+            assert_eq!(
+                first.recv_timeout(Duration::from_secs(1)).unwrap(),
+                expected_first
+            );
+            run.stop();
+            run.observation(|phase, handle, _, _, _| {
+                assert_eq!(phase, "stopping");
+                assert!(handle.is_none());
+            });
+            resume.send(()).unwrap();
+            worker.join().unwrap();
+            let expected_closed = if has_preview {
+                vec!["preview", "input", "main"]
+            } else {
+                vec!["input", "main"]
+            };
+            assert_eq!(closed.into_iter().collect::<Vec<_>>(), expected_closed);
+        }
+    }
+
+    #[test]
+    fn cpal_chunk_and_converter_sample_mute_ramps_match_unsliced_references() {
+        use crate::{backend::BackendKind, live_dsp::assert_mute_overlap_at_backend_boundary};
+
+        for unit in [64, 1] {
+            assert_mute_overlap_at_backend_boundary(
+                BackendKind::Cpal,
+                unit,
+                |run, dsp, actual: &mut [f32]| {
+                    let (queue, mut output) = audio_queue::channel(512);
+                    let metrics = Arc::new(Metrics {
+                        signals: Some(run.signals.clone()),
+                        ..Metrics::new(0)
+                    });
+                    metrics.active.store(true, Ordering::Release);
+                    if unit == 1 {
+                        let mut capture = ResampledCapture {
+                            input_channel: 1,
+                            channels: 1,
+                            input_rate: RATE,
+                            input_converter: crate::dsp::resample::RateConverter::new(RATE, RATE)
+                                .unwrap(),
+                            output_converter: crate::dsp::resample::RateConverter::new(RATE, RATE)
+                                .unwrap(),
+                            processor: AudioProcessor::live(1, dsp),
+                            queue,
+                            preview: None,
+                            metrics,
+                        };
+                        capture.process(&[0.25f32; 512]);
+                    } else {
+                        let mut capture = Capture {
+                            input_channel: 1,
+                            channels: 1,
+                            processor: AudioProcessor::live(unit, dsp),
+                            process_block: AudioProcessor::process_block,
+                            mono: vec![0.0f32; unit],
+                            processed: vec![0.0; unit],
+                            queue,
+                            preview: None,
+                            metrics,
+                        };
+                        capture.process(&[0.25; 512]);
+                    }
+                    assert_eq!(output.len(), actual.len());
+                    for sample in actual {
+                        *sample = output.pop().unwrap();
+                    }
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn rejected_first_sample_does_not_reach_main_preview_or_converter() {
+        use crate::live_dsp::RtPoint;
+
+        for resampled in [false, true] {
+            let input_rate = if resampled { 96_000 } else { RATE };
+            let main_rate = if resampled { 32_000 } else { RATE };
+            let (run, mut dsp, candidate) = live_capture_fixture(input_rate, main_rate, false);
+            dsp.at = |point, signals| {
+                if point == RtPoint::Commit {
+                    signals.fault();
+                }
+            };
+            let (queue, main) = audio_queue::channel::<f32>(512);
+            let (preview_queue, preview) = audio_queue::channel::<f32>(512);
+            let preview_metrics = Arc::new(Metrics::new(0));
+            preview_metrics.active.store(true, Ordering::Release);
+            let preview_tap = Some(PreviewTap {
+                converter: crate::dsp::resample::RateConverter::new(main_rate, main_rate).unwrap(),
+                queue: preview_queue,
+                metrics: preview_metrics,
+            });
+            let metrics = Arc::new(Metrics {
+                signals: Some(run.signals.clone()),
+                input_period: Some((1, 256)),
+                ..Metrics::with_sample_rate(0, main_rate)
+            });
+            metrics.active.store(true, Ordering::Release);
+            let change = run.test_publish(candidate);
+            if resampled {
+                let mut capture = ResampledCapture {
+                    input_channel: 1,
+                    channels: 1,
+                    input_rate,
+                    input_converter: crate::dsp::resample::RateConverter::new(input_rate, RATE)
+                        .unwrap(),
+                    output_converter: crate::dsp::resample::RateConverter::new(RATE, main_rate)
+                        .unwrap(),
+                    processor: AudioProcessor::live(1, dsp),
+                    queue,
+                    preview: preview_tap,
+                    metrics,
+                };
+                capture.process(&[0.25; 256]);
+                capture.process(&[0.25; 32]);
+                let count = capture.output_converter.next_input_output_count();
+                assert_eq!((main.len(), preview.len(), count), (96, 96, 1));
+                capture.process(&[0.25; 32]);
+                assert_eq!(
+                    (
+                        main.len(),
+                        preview.len(),
+                        capture.output_converter.next_input_output_count()
+                    ),
+                    (96, 96, count)
+                );
+            } else {
+                let mut capture = Capture {
+                    input_channel: 1,
+                    channels: 1,
+                    processor: AudioProcessor::live(256, dsp),
+                    process_block: AudioProcessor::process_block,
+                    mono: vec![0.0f32; 256],
+                    processed: vec![0.0; 256],
+                    queue,
+                    preview: preview_tap,
+                    metrics,
+                };
+                capture.process(&[0.25; 256]);
+                assert_eq!((main.len(), preview.len()), (0, 0));
+            }
+            assert!(run.maintain(false, None).is_some());
+            run.maintain(true, Some("fault at first sample commit"));
+            assert!(!run.apply_result(change.revision).unwrap().0.applied);
+        }
+    }
+
+    #[test]
+    fn main_and_preview_period_revoke_before_reserve_publish_and_acquire() {
+        for preview in [false, true] {
+            for ordering in 0..3 {
+                let (run, mut dsp, candidate) = live_capture_fixture(RATE, RATE, preview);
+                if preview {
+                    run.signals.enable_preview();
+                }
+                let metrics = Arc::new(Metrics {
+                    signals: Some(run.signals.clone()),
+                    preview,
+                    output_period: Some((64, 64)),
+                    ..Metrics::new(0)
+                });
+                metrics.active.store(true, Ordering::Release);
+                let detect = || {
+                    let mut output = [0.0f32; 65];
+                    if preview {
+                        let (_, queue) = audio_queue::channel::<f32>(1);
+                        let mut playback = PreviewPlayback::new(1, queue, metrics.clone());
+                        playback.process(&mut output);
+                        assert_ne!(metrics.faults.load(Ordering::Relaxed), 0);
+                        assert!(!run.signals.preview_enabled());
+                    } else {
+                        let (_, queue) = audio_queue::channel::<f32>(512);
+                        let mut playback = Playback {
+                            output_channels: vec![1],
+                            channels: 1,
+                            queue,
+                            metrics: metrics.clone(),
+                            primed: false,
+                            prime_output_periods: 0,
+                            first_capture_pending: false,
+                            late_frames: None,
+                            observe_input_period: false,
+                        };
+                        playback.process(&mut output);
+                    }
+                };
+                let handle = run.observation(|_, handle, _, _, _| handle.unwrap());
+                if ordering == 0 {
+                    detect();
+                }
+                let reserved = handle.reserve(&candidate);
+                if ordering == 0 {
+                    assert!(reserved.is_err());
+                    assert!(run.signals.processing());
+                    continue;
+                }
+                let reservation = reserved.unwrap().unwrap();
+                let prepared = reservation.prepare(candidate).unwrap();
+                if ordering == 1 {
+                    detect();
+                }
+                let published = reservation.publish(prepared);
+                if ordering == 1 {
+                    assert!(published.is_err());
+                    assert!(run.signals.processing());
+                    continue;
+                }
+                let change = published.unwrap();
+                detect();
+                assert!(!dsp.begin_callback());
+                assert!(run.maintain(false, None).is_some());
+                run.maintain(true, None);
+                assert!(!run.apply_result(change.revision).unwrap().0.applied);
+            }
+        }
+    }
+
+    #[test]
+    fn direct_live_capture_acquires_once_after_buffer_and_queue_validation() {
+        let (run, dsp, candidate) = live_capture_fixture(RATE, RATE, false);
+        let (queue, mut output) = audio_queue::channel::<i16>(512);
+        let metrics = Arc::new(Metrics {
+            signals: Some(run.signals.clone()),
+            input_period: Some((1, 256)),
+            ..Metrics::new(0)
+        });
+        metrics.active.store(true, Ordering::Release);
+        let mut capture = Capture {
+            input_channel: 1,
+            channels: 2,
+            processor: AudioProcessor::live(64, dsp),
+            process_block: AudioProcessor::process_into,
+            mono: vec![0.0f32; 64],
+            processed: vec![0; 64],
+            queue,
+            preview: None,
+            metrics,
+        };
+        let change = run.test_publish(candidate);
+        capture.process(&[]);
+        assert!(run.apply_result(change.revision).is_none());
+        COUNT.with(|count| count.set(Some(0)));
+        DEALLOCATIONS.with(|count| count.set(Some(0)));
+        capture.process(&[0.25; 512]);
+        assert_eq!(COUNT.with(|count| count.replace(None)), Some(0));
+        assert_eq!(DEALLOCATIONS.with(|count| count.replace(None)), Some(0));
+        assert_eq!(output.len(), 256);
+        for sample in 0..256 {
+            let gain = if sample < 144 {
+                1.0 - (sample + 1) as f64 / 144.0
+            } else {
+                (sample - 143) as f64 / 144.0
+            };
+            assert_eq!(output.pop(), Some(i16::from_normalized(0.25 * gain)));
+        }
+        assert!(run.maintain(false, None).is_none());
+        assert!(run.apply_result(change.revision).unwrap().0.switching);
+        capture.process(&[0.25; 64]);
+        run.maintain(false, None);
+        assert!(run.apply_result(change.revision).unwrap().1);
+    }
+
+    #[test]
+    fn resampled_capture_can_ack_before_the_next_main_output_sample() {
+        let input_rate = 96_000;
+        let main_rate = 32_000;
+        let (run, dsp, candidate) = live_capture_fixture(input_rate, main_rate, false);
+        let (queue, consumer) = audio_queue::channel::<f32>(512);
+        let metrics = Arc::new(Metrics {
+            signals: Some(run.signals.clone()),
+            input_period: Some((1, 256)),
+            ..Metrics::with_sample_rate(0, main_rate)
+        });
+        metrics.active.store(true, Ordering::Release);
+        let mut capture = ResampledCapture {
+            input_channel: 1,
+            channels: 1,
+            input_rate,
+            input_converter: crate::dsp::resample::RateConverter::new(input_rate, RATE).unwrap(),
+            output_converter: crate::dsp::resample::RateConverter::new(RATE, main_rate).unwrap(),
+            processor: AudioProcessor::live(1, dsp),
+            queue,
+            preview: None,
+            metrics,
+        };
+        capture.process(&[0.25; 3]);
+        let change = run.test_publish(candidate);
+        // The fourth native sample produces no DSP sample at 2:1 conversion.
+        capture.process(&[0.25; 1]);
+        assert_eq!(consumer.len(), 2);
+        COUNT.with(|count| count.set(Some(0)));
+        DEALLOCATIONS.with(|count| count.set(Some(0)));
+        capture.process(&[0.25; 256]);
+        capture.process(&[0.25; 32]);
+        assert_eq!(COUNT.with(|count| count.replace(None)), Some(0));
+        assert_eq!(DEALLOCATIONS.with(|count| count.replace(None)), Some(0));
+        assert!(run.maintain(false, None).is_none());
+        assert!(run.apply_result(change.revision).is_none());
+        let prior = consumer.len();
+        COUNT.with(|count| count.set(Some(0)));
+        DEALLOCATIONS.with(|count| count.set(Some(0)));
+        capture.process(&[0.25; 1]);
+        capture.process(&[0.25; 1]);
+        assert_eq!(COUNT.with(|count| count.replace(None)), Some(0));
+        assert_eq!(DEALLOCATIONS.with(|count| count.replace(None)), Some(0));
+        assert_eq!(consumer.len(), prior);
+        run.maintain(false, None);
+        let (result, terminal) = run.apply_result(change.revision).unwrap();
+        assert!(result.applied && !terminal);
     }
 
     #[test]
@@ -1936,8 +2991,8 @@ mod tests {
             let mut output_frames = 0_u64;
             let mut previous = 0.0_f32;
             let mut heard = [0.0_f32; MONITOR];
-            ALLOCATIONS.set(0);
-            COUNTING.set(true);
+            COUNT.with(|count| count.set(Some(0)));
+            DEALLOCATIONS.with(|count| count.set(Some(0)));
             while input_frames < RATE * seconds {
                 if (input_frames + CAPTURE as u64) * monitor_rate as u64 * clock
                     <= (output_frames + MONITOR as u64) * RATE * SCALE
@@ -1966,8 +3021,8 @@ mod tests {
                 }
                 assert_eq!(metrics.faults.load(Ordering::Relaxed), 0, "clock {clock}");
             }
-            COUNTING.set(false);
-            assert_eq!(ALLOCATIONS.get(), 0);
+            assert_eq!(COUNT.with(|count| count.replace(None)), Some(0));
+            assert_eq!(DEALLOCATIONS.with(|count| count.replace(None)), Some(0));
             assert!(
                 metrics.played_frames.load(Ordering::Relaxed)
                     >= monitor_rate as u64 * (seconds - 1)
@@ -1980,8 +3035,8 @@ mod tests {
     fn preview_faults_do_not_interrupt_primary_playback_or_session_checks() {
         let (mut capture, mut primary, metrics) = callbacks::<i32>(64, 1, &[]);
         let mut stream = CpalStream {
-            pitch_latency: 0,
-            pitch_neutral_latency: 0,
+            run: RunControl::new(&Options::default()).unwrap(),
+            capture: None,
             configuration: crate::backend::AudioConfiguration {
                 device: "input".into(),
                 output_device: "output".into(),
@@ -2150,8 +3205,8 @@ mod tests {
         capture.process(&[0.25; 64]);
         playback.process(&mut [0.0; 48]);
         let stream = CpalStream {
-            pitch_latency: crate::pitch::PitchAlgorithm::PhaseLocked.latency(),
-            pitch_neutral_latency: 0,
+            run: RunControl::new(&Options::default()).unwrap(),
+            capture: None,
             configuration: crate::backend::AudioConfiguration {
                 device: "input".into(),
                 output_device: "output".into(),
@@ -2663,37 +3718,7 @@ mod tests {
         );
     }
 
-    use std::{
-        alloc::{GlobalAlloc, Layout, System},
-        cell::Cell,
-    };
-    struct CountingAllocator;
-    thread_local! {
-        static COUNTING: Cell<bool> = const { Cell::new(false) };
-        static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
-    }
-    // SAFETY: allocations are delegated unchanged; thread-local counters isolate tests.
-    unsafe impl GlobalAlloc for CountingAllocator {
-        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            if COUNTING.try_with(Cell::get).unwrap_or(false) {
-                let _ = ALLOCATIONS.try_with(|count| count.set(count.get() + 1));
-            }
-            unsafe { System.alloc(layout) }
-        }
-        unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
-            unsafe {
-                System.dealloc(pointer, layout);
-            }
-        }
-        unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-            if COUNTING.try_with(Cell::get).unwrap_or(false) {
-                let _ = ALLOCATIONS.try_with(|count| count.set(count.get() + 1));
-            }
-            unsafe { System.realloc(pointer, layout, size) }
-        }
-    }
-    #[global_allocator]
-    static ALLOCATOR: CountingAllocator = CountingAllocator;
+    use crate::dsp::test_alloc::{COUNT, DEALLOCATIONS};
 
     #[test]
     fn every_format_pair_matches_f64_dsp_through_channel_mapping_without_allocations() {
@@ -2727,8 +3752,8 @@ mod tests {
                 let (mut capture, mut playback, metrics) =
                     callbacks_with_processor::<I, O>(64, 2, &args, AudioProcessor::process_into);
                 let mut actual = [O::default(); 512 * 3];
-                ALLOCATIONS.with(|n| n.set(0));
-                COUNTING.with(|c| c.set(true));
+                COUNT.with(|count| count.set(Some(0)));
+                DEALLOCATIONS.with(|count| count.set(Some(0)));
                 // Host blocks cross both DSP chunk and interleaved channel boundaries.
                 for chunk in input.chunks(2 * 73) {
                     capture.process(chunk);
@@ -2742,8 +3767,8 @@ mod tests {
                         break;
                     }
                 }
-                COUNTING.with(|c| c.set(false));
-                assert_eq!(ALLOCATIONS.with(Cell::get), 0);
+                assert_eq!(COUNT.with(|count| count.replace(None)), Some(0));
+                assert_eq!(DEALLOCATIONS.with(|count| count.replace(None)), Some(0));
                 assert_eq!(metrics.faults.load(Ordering::Relaxed), 0);
                 assert_eq!(
                     metrics.nonzero.load(Ordering::Relaxed),
@@ -3372,15 +4397,15 @@ mod tests {
                 };
                 // An unselected nonzero channel must never leak into the mono path.
                 let input = [I::from_normalized(0.8), I::default()].repeat(9600);
-                ALLOCATIONS.with(|n| n.set(0));
-                COUNTING.with(|c| c.set(true));
+                COUNT.with(|count| count.set(Some(0)));
+                DEALLOCATIONS.with(|count| count.set(Some(0)));
                 let start = Instant::now();
                 for chunk in input.chunks(146) {
                     capture.process(chunk);
                 }
                 let elapsed = start.elapsed();
-                COUNTING.with(|c| c.set(false));
-                assert_eq!(ALLOCATIONS.with(Cell::get), 0);
+                assert_eq!(COUNT.with(|count| count.replace(None)), Some(0));
+                assert_eq!(DEALLOCATIONS.with(|count| count.replace(None)), Some(0));
                 assert_eq!(metrics.faults.load(Ordering::Relaxed), 0);
                 assert_eq!(metrics.nonzero.load(Ordering::Relaxed), 0);
                 assert_eq!(output.len(), 4410);
@@ -3414,15 +4439,15 @@ mod tests {
         );
         let input = [0.1; 128];
         let mut output = [0.0; 192];
-        ALLOCATIONS.with(|count| count.set(0));
-        COUNTING.with(|enabled| enabled.set(true));
+        COUNT.with(|count| count.set(Some(0)));
+        DEALLOCATIONS.with(|count| count.set(Some(0)));
         capture.process(&input);
         for _ in 0..128 {
             capture.process(&input);
             playback.process(&mut output);
         }
-        COUNTING.with(|enabled| enabled.set(false));
-        assert_eq!(ALLOCATIONS.with(Cell::get), 0);
+        assert_eq!(COUNT.with(|count| count.replace(None)), Some(0));
+        assert_eq!(DEALLOCATIONS.with(|count| count.replace(None)), Some(0));
         assert_eq!(metrics.faults.load(Ordering::Relaxed), 0);
     }
 }

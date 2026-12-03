@@ -3,55 +3,95 @@ use gpui_kit::base::TestSupportExt as _;
 
 impl SettingsView {
     pub fn discover(&mut self, cx: &mut Context<Self>) {
-        if self.pending() {
+        if self.model.read(cx).shutting_down() || self.pending() {
             return;
         }
-        self.discovery_deferred = self.model.read(cx).locked();
-        if self.discovery_deferred {
+        self.discovery_deferred = self.model.update(cx, |m, _| {
+            m.device_operation_locked().then(|| m.quit_epoch())
+        });
+        if self.discovery_deferred.is_some() {
             return;
         }
         let kind = self.draft.backend;
         self.operation = Some(Operation::Discover);
         self.rates = None;
+        self.rate_source = None;
         self.device_error.clear();
-        self.model.update(cx, |m, cx| {
-            m.busy = true;
+        let ticket = self.model.update(cx, |m, cx| {
+            let ticket = m.begin_device_operation();
             cx.notify();
+            ticket
         });
+        let worker_ticket = ticket.clone();
         let device = self.draft.device.clone();
         let output = self.draft.output_device.clone();
+        let discovered_input = device.clone();
+        let discovered_output = output.clone();
         let generation = self.generation.advance();
         let handle = self.handle;
         let task = cx.background_executor().spawn(async move {
-            let choices = model::device_choices(kind)?;
-            let rates = (|| {
-                if choices.resolved == BackendKind::Asio && device.is_empty() {
-                    return Ok(None);
-                }
-                #[cfg(all(windows, feature = "asio"))]
-                let _apartment = if choices.resolved == BackendKind::Asio {
-                    Some(crate::session::ComApartment::initialize().map_err(|e| e.to_string())?)
-                } else {
-                    None
-                };
-                backend::select(choices.resolved, &output)
-                    .and_then(|s| s.supported_sample_rates(&device))
-                    .map(Some)
-                    .map_err(|e| e.to_string())
-            })();
-            Ok::<_, String>((choices, rates))
+            let discover = || {
+                let choices = model::device_choices(kind)?;
+                let rates = (|| {
+                    if choices.resolved == BackendKind::Asio && device.is_empty() {
+                        return Ok(None);
+                    }
+                    #[cfg(all(windows, feature = "asio"))]
+                    let _apartment = if choices.resolved == BackendKind::Asio {
+                        Some(
+                            crate::session::ComApartment::initialize()
+                                .map_err(|e| e.to_string())?,
+                        )
+                    } else {
+                        None
+                    };
+                    let run = crate::live_dsp::RunControl::new(&Options {
+                        inspect: true,
+                        backend: kind,
+                        device: device.clone(),
+                        output_device: output.clone(),
+                        ..Options::default()
+                    })?;
+                    let result = backend::select(choices.resolved, &output)
+                        .and_then(|s| s.supported_sample_rates(&device, &run))
+                        .map(Some)
+                        .map_err(|e| e.to_string());
+                    #[cfg(all(windows, feature = "asio"))]
+                    if run.native_retained() {
+                        std::mem::forget(_apartment);
+                    }
+                    result
+                })();
+                Ok::<_, String>((choices, rates))
+            };
+            let result = std::panic::catch_unwind(discover)
+                .unwrap_or_else(|_| Err("デバイスの再検出が中断されました。".into()));
+            worker_ticket.complete();
+            result
         });
         let model = self.model.clone();
         cx.spawn(async move |this, cx| {
             let result = task.await;
+            let rates = result.as_ref().ok().and_then(|(choices, rates)| {
+                Some(model::DiscoveredRates {
+                    backend: kind,
+                    input: discovered_input,
+                    output: discovered_output,
+                    resolved: choices.resolved,
+                    rates: rates.as_ref().ok()?.as_ref()?.clone(),
+                })
+            });
             // Always release the app-level operation gate, even if the view disappeared.
-            model.update(cx, |m, cx| {
-                m.update_saved_device_warning(
-                    kind,
-                    result.as_ref().ok().map(|(choices, _)| choices),
-                );
-                m.busy = false;
+            let apply = model.update(cx, |m, cx| {
+                let apply = m.finish_device_operation(&ticket, rates.clone());
+                if apply {
+                    m.update_saved_device_warning(
+                        kind,
+                        result.as_ref().ok().map(|(choices, _)| choices),
+                    );
+                }
                 cx.notify();
+                apply
             });
             _ = handle.update(cx, |_, window, cx| {
                 _ = this.update(cx, |v, cx| {
@@ -59,10 +99,13 @@ impl SettingsView {
                         return;
                     }
                     v.operation = None;
-                    v.apply_discovery(result, window, cx);
+                    if apply {
+                        v.rate_source = rates;
+                        v.apply_discovery(result, window, cx);
+                    }
                     let target = v.close;
                     cx.notify();
-                    if target != CloseTarget::None {
+                    if apply && target != CloseTarget::None {
                         v.save(target, cx);
                     }
                 });
@@ -223,7 +266,7 @@ impl SettingsView {
                     Button::new(SharedString::from(format!("input-channel:{channel}")))
                         .label(label)
                         .selected(input == channel)
-                        .disabled(m.locked() || self.pending())
+                        .disabled(m.transport_locked() || self.pending())
                         .on_click(move |_, w, cx| {
                             owner.update(cx, |v, cx| v.set_input_channel(channel, w, cx))
                         }),
@@ -256,7 +299,7 @@ impl SettingsView {
                     Button::new(SharedString::from(format!("output-channel:{channel}")))
                         .label(label)
                         .selected(selected.contains(&channel))
-                        .disabled(m.locked() || self.pending())
+                        .disabled(m.transport_locked() || self.pending())
                         .on_click(move |_, w, cx| {
                             owner.update(cx, |v, cx| v.set_output_channels(next.clone(), w, cx))
                         }),
@@ -296,7 +339,7 @@ impl SettingsView {
                     .test_support()
                     .child(t("対応レートを取得できませんでした。")),
             );
-        } else if self.discovery_deferred {
+        } else if self.discovery_deferred.is_some() {
             body = body.child(t("音声を停止すると対応レートを確認できます。"));
         } else if self.operation == Some(Operation::Discover) {
             body = body.child(
@@ -318,7 +361,7 @@ impl SettingsView {
             .child(
                 Button::new("refresh-devices")
                     .label(t("更新"))
-                    .disabled(m.locked() || self.pending())
+                    .disabled(m.transport_locked() || self.pending())
                     .on_click(move |_, _, cx| refresh.update(cx, |v, cx| v.discover(cx))),
             )
             .child(self.detail_button(Section::Devices, owner, cx));

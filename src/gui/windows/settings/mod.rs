@@ -109,13 +109,14 @@ pub struct SettingsView {
     handle: AnyWindowHandle,
     generation: Generation,
     operation: Option<Operation>,
-    discovery_deferred: bool,
+    discovery_deferred: Option<u64>,
     discard_target: CloseTarget,
     close: CloseTarget,
     error: Option<DraftError>,
     device_error: String,
     notice: String,
     rates: Option<backend::DeviceSampleRates>,
+    rate_source: Option<model::DiscoveredRates>,
     observed: ObservedModel,
 }
 
@@ -125,8 +126,10 @@ struct ObservedModel {
     section: Section,
     active: bool,
     busy: bool,
+    saving: bool,
     closing: bool,
     quit_requested: bool,
+    quit_epoch: u64,
     auto_backend: BackendKind,
 }
 
@@ -137,14 +140,16 @@ impl ObservedModel {
             section: model.preferences.section,
             active: model.active,
             busy: model.busy,
+            saving: model.saving,
             closing: model.closing,
             quit_requested: model.quit_requested,
+            quit_epoch: model.quit_epoch(),
             auto_backend: model.resolve_backend(BackendKind::Auto),
         }
     }
 
     fn locked(&self) -> bool {
-        self.active || self.busy || self.closing || self.quit_requested
+        self.active || self.busy || self.saving || self.closing || self.quit_requested
     }
 }
 
@@ -177,7 +182,14 @@ impl SettingsView {
                 && !view.pending()
                 && !snapshot.busy
                 && !snapshot.closing;
-            let resume_discover = view.discovery_deferred && !snapshot.locked();
+            if view
+                .discovery_deferred
+                .is_some_and(|epoch| epoch != snapshot.quit_epoch)
+            {
+                view.discovery_deferred = None;
+            }
+            let resume_discover =
+                view.discovery_deferred == Some(snapshot.quit_epoch) && !snapshot.locked();
             if !model_changed && !resume_close && !resume_discover {
                 return;
             }
@@ -199,7 +211,9 @@ impl SettingsView {
                             && !view.model.read(cx).closing
                         {
                             view.save(view.close, cx);
-                        } else if view.discovery_deferred && !view.model.read(cx).locked() {
+                        } else if view.discovery_deferred == Some(view.model.read(cx).quit_epoch())
+                            && !view.model.read(cx).transport_locked()
+                        {
                             view.discover(cx);
                         }
                     });
@@ -223,13 +237,14 @@ impl SettingsView {
             handle: window.window_handle(),
             generation: Generation::default(),
             operation: None,
-            discovery_deferred: false,
+            discovery_deferred: None,
             discard_target: CloseTarget::None,
             close: CloseTarget::None,
             error: None,
             device_error: String::new(),
             notice: String::new(),
             rates: None,
+            rate_source: None,
         };
         for field in this.draft.number_fields() {
             let control = this.create_number_control(field, window, cx);
@@ -249,7 +264,7 @@ impl SettingsView {
         match target {
             CloseTarget::None => {}
             CloseTarget::Application => {
-                self.model.update(cx, |m, cx| m.shutdown(cx));
+                self.model.update(cx, |m, cx| m.discard_and_quit(cx));
             }
             CloseTarget::Settings => {
                 self.generation.advance();
@@ -276,124 +291,253 @@ impl SettingsView {
         cx.notify();
     }
 
+    pub fn quit_candidate(
+        &self,
+        preferences: crate::gui::preferences::Preferences,
+    ) -> Result<Options, String> {
+        self.draft
+            .to_options()
+            .map_err(|error| error.format(&preferences, self.draft.pitch_unit))
+    }
+
+    pub(in crate::gui) fn quit_rates(&self) -> Option<model::DiscoveredRates> {
+        self.rate_source.clone()
+    }
+
+    pub fn close_requested(&mut self, cx: &mut Context<Self>) {
+        self.save(CloseTarget::Settings, cx);
+    }
+
     pub fn save(&mut self, target: CloseTarget, cx: &mut Context<Self>) {
-        self.close = self.close.max(target);
-        if self.pending() {
+        if target == CloseTarget::Application {
+            let model = self.model.clone();
+            cx.defer(move |cx| model.update(cx, |m, cx| m.request_quit(cx)));
             return;
         }
-        let model = self.model.read(cx);
-        if model.busy || model.closing {
+        if self.model.read(cx).shutting_down() {
             return;
         }
-        let options = self.draft.to_options().and_then(|options| {
-            if self.close == CloseTarget::None || options != model.saved {
-                self.validate_discovered_rates(&options)?;
-            }
-            Ok(options)
-        });
-        let options = match options {
-            Ok(o) => o,
-            Err(e) => {
-                let application_close = self.close == CloseTarget::Application;
-                self.error = Some(e);
-                self.discard_target = self.close;
-                self.close = CloseTarget::None;
-                self.model.update(cx, |m, cx| {
-                    m.quit_requested = false;
-                    cx.notify();
-                });
-                if application_close {
-                    let handle = self.handle;
-                    cx.defer(move |cx| {
-                        _ = handle.update(cx, |_, window, _| window.activate_window());
-                    });
-                }
+        if self.operation == Some(Operation::Save) {
+            if target == CloseTarget::Settings {
+                self.close = target;
+            } else {
+                self.notice = self.model.read(cx).text("保存・反映処理中");
                 cx.notify();
+            }
+            return;
+        }
+        let options = match self.draft.to_options() {
+            Ok(options) => options,
+            Err(error) => {
+                self.save_failed(error, target, cx);
                 return;
             }
         };
-        if self.close != CloseTarget::None
-            && options == model.saved
-            && model.preferences == model.persisted_preferences
-            && options == model.persisted_options
-        {
-            let target = self.close;
+        if target == CloseTarget::Settings && self.model.read(cx).close_matches(&options) {
             self.finish_close(target, None, cx);
-            cx.notify();
             return;
         }
-        self.discard_target = CloseTarget::None;
-        let path = model.path.clone();
-        let persisted = model.preferences;
-        let prefs = persisted.stored();
-        let saved = options.clone();
-        self.operation = Some(Operation::Save);
-        self.model.update(cx, |m, cx| {
-            m.busy = true;
+        if self.pending() || self.model.read(cx).busy {
+            self.save_failed(
+                DraftError::plain("デバイス操作の完了後に設定を保存してください。"),
+                target,
+                cx,
+            );
+            return;
+        }
+        let plan = self.model.update(cx, |m, cx| {
+            let result = m.normal_save(options, self.rate_source.as_ref());
             cx.notify();
+            result
         });
-        let generation = self.generation.advance();
-        let handle = self.handle;
+        let plan = match plan {
+            Ok(plan) => plan,
+            Err(error) => {
+                self.save_failed(error, target, cx);
+                return;
+            }
+        };
+        self.close = target;
+        self.error = None;
+        self.discard_target = CloseTarget::None;
+        self.notice.clear();
+        self.operation = Some(Operation::Save);
         let model = self.model.clone();
-        let task = cx.background_executor().spawn(async move {
-            crate::gui_settings::save(&path, &saved, &prefs).map_err(|e| e.to_string())
-        });
+        let path = model.read(cx).path.clone();
+        let write = model
+            .read(cx)
+            .write_needed(&plan.options, model.read(cx).preferences);
+        let generation = self.generation.advance();
+        let executor = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
-            let result = task.await;
-            model.update(cx, |m, cx| {
-                m.busy = false;
-                cx.notify();
-            });
-            _ = handle.update(cx, |_, window, cx| {
-                _ = this.update(cx, |v, cx| {
-                    if !v.generation.accepts(generation) {
-                        return;
-                    }
-                    v.operation = None;
-                    match result {
-                        Ok(()) => {
-                            v.error = None;
-                            v.discard_target = CloseTarget::None;
-                            v.base = options.clone();
-                            v.notice = "設定を保存しました。".into();
-                            let target = v.close;
-                            let prefs_changed = v.model.read(cx).preferences != persisted;
-                            v.model.update(cx, |m, cx| {
-                                let options_changed = m.saved != options;
-                                m.saved = options.clone();
-                                m.persisted_options = options;
-                                m.persisted_preferences = persisted;
-                                m.quit_save_failed = false;
-                                if target != CloseTarget::Application
-                                    && !m.active
-                                    && options_changed
-                                {
-                                    m.check_saved_devices(cx);
-                                }
-                                cx.notify();
-                            });
-                            if prefs_changed && target != CloseTarget::None {
-                                v.save(target, cx);
-                                return;
-                            }
-                            v.finish_close(target, Some(window), cx);
-                        }
-                        Err(e) => {
-                            v.error = Some(DraftError::plain(e));
-                            v.discard_target = v.close;
-                            v.close = CloseTarget::None;
-                            v.model.update(cx, |m, cx| {
-                                m.quit_requested = false;
-                                cx.notify();
-                            });
-                            window.activate_window();
-                        }
+            let mut plan = plan;
+            let validation = if let Some(ticket) = plan.device_operation.take() {
+                let worker_ticket = ticket.clone();
+                let (checked_plan, validation) = executor
+                    .spawn(async move {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            plan.validate_device()
+                        }))
+                        .unwrap_or_else(|_| Err("デバイスの検査が中断されました。".into()));
+                        worker_ticket.complete();
+                        (plan, result)
+                    })
+                    .await;
+                plan = checked_plan;
+                let continue_save = model.update(cx, |m, cx| {
+                    let ordinary = m.finish_device_operation(&ticket, None);
+                    m.disk_pending = ordinary && validation.is_ok();
+                    if !ordinary {
+                        m.saving = false;
                     }
                     cx.notify();
+                    ordinary
                 });
+                if !continue_save {
+                    _ = this.update(cx, |v, cx| {
+                        if v.generation.accepts(generation) {
+                            v.operation = None;
+                            v.close = CloseTarget::None;
+                            cx.notify();
+                        }
+                    });
+                    return;
+                }
+                validation
+            } else {
+                Ok(())
+            };
+            let disk = match validation {
+                Ok(()) => {
+                    executor
+                        .spawn(async move {
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                plan.execute(path, write)
+                            }))
+                            .unwrap_or_else(|_| Err("設定の保存処理が中断されました。".into()))
+                        })
+                        .await
+                }
+                Err(error) => Err(error),
+            };
+            let written = match disk {
+                Ok(written) => written,
+                Err(error) => {
+                    model.update(cx, |m, cx| {
+                        m.saving = false;
+                        m.disk_pending = false;
+                        m.report(&error, cx);
+                    });
+                    _ = this.update(cx, |v, cx| {
+                        if v.generation.accepts(generation) {
+                            v.operation = None;
+                            v.save_failed(DraftError::plain(error), v.close, cx);
+                        }
+                    });
+                    return;
+                }
+            };
+            let (options, published, mut message) = model.update(cx, |m, cx| {
+                let result = m.saved_on_disk(written);
+                cx.notify();
+                result
+            });
+            _ = this.update(cx, |v, cx| {
+                if v.generation.accepts(generation) {
+                    v.base = options;
+                    v.notice = message.clone();
+                    cx.notify();
+                }
+            });
+            if let Some(published) = published {
+                loop {
+                    executor.timer(std::time::Duration::from_millis(10)).await;
+                    if let Some((result, terminal)) = published.run.apply_result(published.revision)
+                    {
+                        let updated = model.update(cx, |m, _| {
+                            let status = if result.switching {
+                                "処理に反映済み・切替中"
+                            } else if result.applied {
+                                "処理に反映済み"
+                            } else {
+                                "保存済み・次回開始から有効"
+                            };
+                            let mut text = format!(
+                                "{} ({} / {})",
+                                m.text(status),
+                                published.run.id(),
+                                result.revision
+                            );
+                            if let Some(reason) = &result.reason {
+                                text.push_str(&format!(" · {}", m.text(reason)));
+                            }
+                            if result.applied && result.active_samples != result.previous_samples {
+                                let scale = 1000.0 / f64::from(result.rate);
+                                let measured = match (result.source_shift_ms, result.gap_ms) {
+                                    (Some(shift), Some(gap)) => format!(
+                                        "{} {shift:+.2} ms · {} {gap:.2} ms",
+                                        m.text("ソース位置移動"),
+                                        m.text("切替ギャップ")
+                                    ),
+                                    _ => m.text("切替のソース移動量・無音時間は未計測"),
+                                };
+                                text.push_str(&format!(
+                                    " · DSP {:.2} → {:.2} ms · {} / {} · {measured}",
+                                    result.previous_samples as f64 * scale,
+                                    result.active_samples as f64 * scale,
+                                    result.profile,
+                                    m.text(if result.preview {
+                                        "プレビューあり"
+                                    } else {
+                                        "プレビューなし"
+                                    })
+                                ));
+                            }
+                            text
+                        });
+                        if updated != message {
+                            message = updated;
+                            model.update(cx, |m, cx| {
+                                m.apply_notice = message.clone();
+                                cx.notify();
+                            });
+                            _ = this.update(cx, |v, cx| {
+                                if v.generation.accepts(generation) {
+                                    v.notice = message.clone();
+                                    cx.notify();
+                                }
+                            });
+                        }
+                        if terminal {
+                            break;
+                        }
+                    }
+                }
+            }
+            model.update(cx, |m, cx| {
+                m.saving = false;
+                cx.notify();
+            });
+            _ = this.update(cx, |v, cx| {
+                if v.generation.accepts(generation) {
+                    v.operation = None;
+                    v.finish_close(v.close, None, cx);
+                    cx.notify();
+                }
             });
         })
         .detach();
+        cx.notify();
+    }
+
+    pub fn report_quit_error(&mut self, error: String, cx: &mut Context<Self>) {
+        self.save_failed(DraftError::plain(error), CloseTarget::Application, cx);
+    }
+
+    fn save_failed(&mut self, error: DraftError, target: CloseTarget, cx: &mut Context<Self>) {
+        self.error = Some(error);
+        self.discard_target = target;
+        self.close = CloseTarget::None;
         cx.notify();
     }
 }
@@ -402,7 +546,7 @@ impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let model = self.model.read(cx);
         let section = model.preferences.section;
-        let locked = model.locked() || self.pending();
+        let locked = model.busy || model.saving || model.shutting_down() || self.pending();
         let t = |s: &str| model.text(s);
         let mut nav = div()
             .id("settings-navigation")
@@ -418,11 +562,11 @@ impl Render for SettingsView {
                 Button::new(SharedString::from(format!("nav-{}", item.id())))
                     .label(t(item.label()))
                     .selected(selected)
-                    .disabled(model.shutting_down())
+                    .disabled(model.dsp_locked())
                     .on_click(cx.listener(move |v, _, _, cx| {
                         let mut changed = false;
                         v.model.update(cx, |m, cx| {
-                            if !m.shutting_down() && m.preferences.section != item {
+                            if !m.dsp_locked() && m.preferences.section != item {
                                 m.preferences.section = item;
                                 m.quit_save_failed = false;
                                 changed = true;
@@ -452,7 +596,11 @@ impl Render for SettingsView {
         let error = self.error_text(cx);
         let notice = self.notice.clone();
         let save = t("設定を保存");
-        let hint = t("音声を停止してから設定を変更してください。");
+        let hint = t(if model.info.phase == "running" {
+            "DSP 設定は保存すると反映されます。デバイス設定の変更には停止が必要です。"
+        } else {
+            "音声の操作が終わってから設定を保存してください。"
+        });
         layout::surface(cx)
             .child(
                 div()
@@ -463,6 +611,9 @@ impl Render for SettingsView {
                     .child(nav)
                     .child(content),
             )
+            .when(model.active && section == Section::Voice, |body| {
+                body.child(div().text_size(px(12.)).child(t("高遅延の設定に切り替えると、一時的な音切れやモニターの時間差の変化が生じることがあります。")))
+            })
             .when(!error.is_empty(), |body| {
                 body.child(
                     div()

@@ -279,7 +279,6 @@ impl PitchSettings {
         }
     }
 
-    #[cfg(any(feature = "cpal-backend", all(windows, feature = "asio")))]
     pub(crate) fn neutral_latency(self, voice_enabled: bool) -> usize {
         PitchSettings {
             semitones: 0.0,

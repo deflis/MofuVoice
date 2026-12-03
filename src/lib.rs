@@ -68,3 +68,5 @@ mod tests {
         assert_eq!(output[0], 7);
     }
 }
+
+pub mod live_dsp;

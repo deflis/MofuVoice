@@ -8,7 +8,7 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.model.read(cx).locked() || self.pending() {
+        if self.model.read(cx).dsp_locked() {
             return;
         }
         if add {

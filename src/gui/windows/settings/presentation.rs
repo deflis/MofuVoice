@@ -266,9 +266,15 @@ impl SettingsView {
         cx: &App,
     ) -> AnyElement {
         let enabled = self.draft.section_enabled(section);
+        let model = self.model.read(cx);
+        let locked = if section == Section::Devices {
+            model.transport_locked()
+        } else {
+            model.dsp_locked()
+        };
         Button::new(SharedString::from(format!("details:{}", section.id())))
             .label(self.model.read(cx).text("詳細設定"))
-            .disabled(self.model.read(cx).locked() || self.pending() || !enabled)
+            .disabled(locked || !enabled)
             .on_click(move |_, w, cx| owner.update(cx, |v, cx| v.open_details(section, w, cx)))
             .into_any_element()
     }

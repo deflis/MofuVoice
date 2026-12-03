@@ -12,6 +12,7 @@ use std::{error::Error, sync::Arc};
 /// before starting streams so process paths never assert on the working buffer.
 pub const MAX_DSP_FRAMES: usize = 8192;
 
+#[derive(Clone, Debug, PartialEq)]
 pub struct DspSettings {
     pub input_eq: crate::eq::EqSettings,
     pub pre_conversion_eq: crate::eq::EqSettings,
@@ -117,18 +118,13 @@ pub struct DspChain {
     pub(crate) gate: NoiseGate,
     pub(crate) level: AutoLevel,
     pub(crate) deesser: crate::deesser::DeEsser,
-    mute: MuteFader,
 }
 
 impl DspChain {
-    pub fn new(settings: DspSettings, mute: Arc<Mute>) -> Result<Self, Box<dyn Error>> {
-        Self::with_sample_rate(settings, crate::RATE, mute)
+    pub fn new(settings: DspSettings) -> Result<Self, Box<dyn Error>> {
+        Self::with_sample_rate(settings, crate::RATE)
     }
-    pub fn with_sample_rate(
-        settings: DspSettings,
-        rate: u32,
-        mute: Arc<Mute>,
-    ) -> Result<Self, Box<dyn Error>> {
+    pub fn with_sample_rate(settings: DspSettings, rate: u32) -> Result<Self, Box<dyn Error>> {
         crate::validate_sample_rate(rate)?;
         Ok(Self {
             working: vec![0.0; MAX_DSP_FRAMES],
@@ -149,7 +145,6 @@ impl DspChain {
                 settings.deesser_parameters,
                 rate,
             )?,
-            mute: MuteFader::new(mute, rate),
         })
     }
 
@@ -162,37 +157,13 @@ impl DspChain {
         }
     }
 
-    /// Equal input/output lengths, scratch at least that long. No allocation or I/O.
-    /// All stages use f64; quantization happens only at the output boundary.
-    /// Process one selected mono input; the backend maps/silences output channels.
-    /// Returns the nonzero device input count, before any DSP attenuation or tails.
-    pub fn process_block<T: Sample>(
-        &mut self,
-        input: &[T],
-        output: &mut [T],
-        scratch: &mut [f64],
-    ) -> u64 {
-        self.process_with(input, output, scratch, |source, value| {
-            if source.normalized().to_bits() == value.to_bits() {
-                source
-            } else {
-                T::from_normalized(value)
-            }
-        })
+    pub(crate) fn process_normalized<T: Sample>(&mut self, input: &[T], scratch: &mut [f64]) {
+        let working = self.process(input, scratch);
+        scratch[..input.len()].copy_from_slice(working);
     }
 
-    fn process_with<I: Sample, O: Sample>(
-        &mut self,
-        input: &[I],
-        output: &mut [O],
-        scratch: &mut [f64],
-        convert: impl Fn(I, f64) -> O,
-    ) -> u64 {
-        assert_eq!(input.len(), output.len());
-        assert!(scratch.len() >= input.len());
+    fn process<T: Sample>(&mut self, input: &[T], scratch: &mut [f64]) -> &mut [f64] {
         let scratch = &mut scratch[..input.len()];
-        assert!(input.len() <= self.working.len());
-        let nonzero = input.iter().filter(|s| **s != I::default()).count() as u64;
         for (source, dest) in input.iter().zip(scratch.iter_mut()) {
             *dest = source.normalized();
         }
@@ -230,17 +201,46 @@ impl DspChain {
                 FilterStage::Voice => unreachable!(),
             }
         }
-        self.mute.apply(working);
-        for ((source, value), dest) in input.iter().zip(working.iter()).zip(output.iter_mut()) {
-            *dest = convert(*source, *value);
-        }
-        nonzero
+        working
     }
 }
 
+enum Processor {
+    Offline {
+        chain: Box<DspChain>,
+        mute: MuteFader,
+    },
+    Live(crate::live_dsp::LiveDsp),
+}
+
+pub(crate) fn preserve_sample<T: Sample>(source: T, value: f64) -> T {
+    if source.normalized().to_bits() == value.to_bits() {
+        source
+    } else {
+        T::from_normalized(value)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcessError {
+    InvalidBlock,
+    Disabled,
+}
+
+impl std::fmt::Display for ProcessError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::InvalidBlock => "Invalid audio block lengths",
+            Self::Disabled => "Audio processing was disabled by a fault",
+        })
+    }
+}
+
+impl Error for ProcessError {}
+
 /// Typed, preallocated callback storage for CPAL and other native adapters.
 pub struct AudioProcessor<T: Sample> {
-    chain: DspChain,
+    processor: Processor,
     scratch: Vec<f64>,
     sample_type: std::marker::PhantomData<T>,
 }
@@ -255,36 +255,75 @@ impl<T: Sample> AudioProcessor<T> {
         crate::validate_sample_rate(rate)?;
         DspChain::validate_block_frames(max_frames)?;
         Ok(Self {
-            chain: DspChain::with_sample_rate(settings, rate, mute)?,
+            processor: Processor::Offline {
+                chain: Box::new(DspChain::with_sample_rate(settings, rate)?),
+                mute: MuteFader::new(mute, rate),
+            },
             scratch: vec![0.0; max_frames],
             sample_type: std::marker::PhantomData,
         })
     }
+    pub(crate) fn live(max_frames: usize, runtime: crate::live_dsp::LiveDsp) -> Self {
+        Self {
+            processor: Processor::Live(runtime),
+            scratch: vec![0.0; max_frames],
+            sample_type: std::marker::PhantomData,
+        }
+    }
+
+    pub(crate) fn begin_callback(&mut self) -> bool {
+        match &mut self.processor {
+            Processor::Offline { .. } => true,
+            Processor::Live(runtime) => runtime.begin_callback(),
+        }
+    }
+
     /// Convert independent input/output formats only at the chain boundaries.
-    /// Integer output rounds and saturates once, after all DSP stages.
     pub fn process_into<O: Sample>(
         &mut self,
         input: &[T],
         output: &mut [O],
-    ) -> Result<u64, &'static str> {
-        if input.len() != output.len() || input.len() > self.scratch.len() {
-            output.fill(O::default());
-            return Err("Invalid audio block lengths");
-        }
-        Ok(self
-            .chain
-            .process_with(input, output, &mut self.scratch, |_, value| {
-                O::from_normalized(value)
-            }))
+    ) -> Result<u64, ProcessError> {
+        self.process(input, output, |_, value| O::from_normalized(value))
     }
 
     /// Variable-size blocks up to max_frames; state continues across block boundaries.
-    /// On invalid lengths, silence output and leave DSP state unchanged.
-    pub fn process_block(&mut self, input: &[T], output: &mut [T]) -> Result<u64, &'static str> {
-        if input.len() != output.len() || input.len() > self.scratch.len() {
-            output.fill(T::default());
-            return Err("Invalid audio block lengths");
-        }
-        Ok(self.chain.process_block(input, output, &mut self.scratch))
+    pub fn process_block(&mut self, input: &[T], output: &mut [T]) -> Result<u64, ProcessError> {
+        self.process(input, output, preserve_sample)
     }
+
+    fn process<O: Sample>(
+        &mut self,
+        input: &[T],
+        output: &mut [O],
+        convert: impl Fn(T, f64) -> O,
+    ) -> Result<u64, ProcessError> {
+        if input.len() != output.len() || input.len() > self.scratch.len() {
+            output.fill(O::default());
+            return Err(ProcessError::InvalidBlock);
+        }
+        let scratch = &mut self.scratch;
+        match &mut self.processor {
+            Processor::Live(runtime) => runtime.process(input, output, scratch, convert),
+            Processor::Offline { chain, mute } => {
+                Ok(process_steady(chain, mute, input, output, scratch, convert))
+            }
+        }
+    }
+}
+
+pub(crate) fn process_steady<I: Sample, O: Sample>(
+    chain: &mut DspChain,
+    mute: &mut MuteFader,
+    input: &[I],
+    output: &mut [O],
+    scratch: &mut [f64],
+    convert: impl Fn(I, f64) -> O,
+) -> u64 {
+    let normalized = chain.process(input, scratch);
+    mute.apply(normalized);
+    for ((source, value), dest) in input.iter().zip(normalized).zip(output) {
+        *dest = convert(*source, *value);
+    }
+    input.iter().filter(|s| **s != I::default()).count() as u64
 }

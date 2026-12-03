@@ -381,7 +381,7 @@ impl SettingsView {
     }
 
     pub(super) fn editable_toggle(&self, field: ToggleField, cx: &App) -> bool {
-        if self.pending() || self.model.read(cx).locked() {
+        if self.model.read(cx).dsp_locked() {
             return false;
         }
         match field {
@@ -393,11 +393,13 @@ impl SettingsView {
     }
 
     pub(super) fn editable_select(&self, field: SelectField, cx: &App) -> bool {
-        if self.pending() || self.model.read(cx).locked() {
+        if self.model.read(cx).dsp_locked() {
             return false;
         }
         match field {
-            SelectField::Backend | SelectField::Device(_) | SelectField::SampleRate => true,
+            SelectField::Backend | SelectField::Device(_) | SelectField::SampleRate => {
+                !self.model.read(cx).transport_locked()
+            }
             SelectField::StftMode => {
                 self.draft.voice_enabled && self.draft.pitch_algorithm == PitchAlgorithm::StftAsym
             }
@@ -414,11 +416,11 @@ impl SettingsView {
     }
 
     pub(super) fn editable_number(&self, field: NumberField, cx: &App) -> bool {
-        if self.pending() || self.model.read(cx).locked() {
+        if self.model.read(cx).dsp_locked() {
             return false;
         }
         match field {
-            NumberField::Frames => true,
+            NumberField::Frames => !self.model.read(cx).transport_locked(),
             NumberField::Pitch => self.draft.voice_enabled,
             NumberField::FormantShift => self.draft.voice_enabled && self.draft.preserve_formants,
             NumberField::StftFormantStrength => {
@@ -674,7 +676,7 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.pending() || self.model.read(cx).locked() {
+        if self.pending() || self.model.read(cx).transport_locked() {
             return;
         }
         self.draft.input_channel = channel;
@@ -688,7 +690,7 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.pending() || self.model.read(cx).locked() {
+        if self.pending() || self.model.read(cx).transport_locked() {
             return;
         }
         self.draft.output_channels = channels;

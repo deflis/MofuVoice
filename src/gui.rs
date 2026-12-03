@@ -14,7 +14,7 @@ gpui_kit::actions!(mofuvoice, [Quit]);
 
 pub struct Startup {
     pub options: Options,
-    persisted_options: Options,
+    persisted: Option<model::PersistedSnapshot>,
     preferences: preferences::Preferences,
 }
 
@@ -23,22 +23,38 @@ pub fn initial_settings(args: impl IntoIterator<Item = String>) -> Result<Startu
     if args.iter().any(|arg| arg == "--help") {
         let options = Options::parse_gui(args)?;
         return Ok(Startup {
-            persisted_options: options.clone(),
+            persisted: None,
             options,
             preferences: preferences::Preferences::system(),
         });
     }
-    let saved = gui_settings::load(&gui_settings::path()?)?;
+    let persisted = gui_settings::load_existing(&gui_settings::path()?)?;
+    let (options, preferences, persisted) = match persisted {
+        Some(saved) => {
+            let preferences = preferences::Preferences::from_saved(saved.ui);
+            let options = gui_settings::merge(&saved.options, args)?;
+            let persisted = model::PersistedSnapshot::new(saved.options, preferences);
+            (options, preferences, Some(persisted))
+        }
+        None => {
+            let defaults = gui_settings::default_settings()?;
+            (
+                gui_settings::merge(&defaults.options, args)?,
+                preferences::Preferences::from_saved(defaults.ui),
+                None,
+            )
+        }
+    };
     Ok(Startup {
-        options: gui_settings::merge(&saved.options, args)?,
-        persisted_options: saved.options,
-        preferences: preferences::Preferences::from_saved(saved.ui),
+        options,
+        preferences,
+        persisted,
     })
 }
 pub fn run(
     Startup {
         options,
-        persisted_options,
+        persisted,
         preferences,
     }: Startup,
     on_window_error: impl FnOnce(String) + 'static,
@@ -49,8 +65,8 @@ pub fn run(
         .run(move |cx| {
             gpui_kit::init(cx);
             theme::init(cx);
-            let model = cx
-                .new(|cx| model::AppModel::new(options, persisted_options, path, preferences, cx));
+            let model =
+                cx.new(|cx| model::AppModel::new(options, persisted, path, preferences, cx));
             model.update(cx, |m, cx| m.check_saved_devices(cx));
             let quit_model = model.clone();
             cx.bind_keys([KeyBinding::new(

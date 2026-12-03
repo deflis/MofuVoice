@@ -56,10 +56,10 @@ impl Render for MainView {
                             } else {
                                 "日本語"
                             })
-                            .disabled(m.busy || m.shutting_down())
+                            .disabled(m.dsp_locked())
                             .on_click(cx.listener(|v, _, _, cx| {
                                 v.model.update(cx, |m, cx| {
-                                    if m.busy || m.shutting_down() {
+                                    if m.dsp_locked() {
                                         return;
                                     }
                                     m.preferences.language = m.preferences.language.toggle();
@@ -160,14 +160,43 @@ impl Render for MainView {
                 body.child(
                     Button::new("refresh-saved-devices")
                         .label(t("音声デバイスを再検出する"))
-                        .disabled(m.locked())
+                        .disabled(m.transport_locked())
                         .on_click(cx.listener(|v, _, _, cx| {
                             v.model.update(cx, |m, cx| m.check_saved_devices(cx))
                         })),
                 )
             })
+            .when_some(
+                m.info
+                    .dsp_ms
+                    .zip(m.info.pitch_algorithm)
+                    .zip(m.info.dsp_revision),
+                |body, ((ms, algorithm), revision)| {
+                    body.child(format!("{algorithm} · DSP {ms:.2} ms · r{revision}"))
+                },
+            )
+            .when(!m.apply_notice.is_empty(), |body| {
+                body.child(m.apply_notice.clone())
+            })
+            .when(
+                m.quit_save_failed || (m.quit_requested && !m.closing && !m.quit_writing),
+                |body| {
+                    body.child(
+                        Button::new("quit-without-saving")
+                            .label(t("保存せず終了"))
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.model.update(cx, |m, cx| m.discard_and_quit(cx))
+                            })),
+                    )
+                },
+            )
             .when_some(start_guidance, |body, message| {
-                body.child(t(message)).child(
+                body.child(t(if unsaved_draft && m.info.phase == "running" {
+                    "未保存の DSP 設定があります"
+                } else {
+                    message
+                }))
+                .child(
                     Button::new("device-settings")
                         .label(t(if unsaved_draft {
                             "設定を確認する"
@@ -232,7 +261,7 @@ mod tests {
                 };
                 AppModel::new(
                     options.clone(),
-                    options,
+                    None,
                     std::path::PathBuf::new(),
                     crate::gui::preferences::Preferences::from_saved(
                         crate::gui_settings::UiPreferences {

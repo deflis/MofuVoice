@@ -10,7 +10,14 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.pending() || self.model.read(cx).locked() || !self.draft.section_enabled(section) {
+        if !self.draft.section_enabled(section) {
+            return;
+        }
+        if section == Section::Devices {
+            if self.model.update(cx, |m, _| m.device_operation_locked()) {
+                return;
+            }
+        } else if self.model.read(cx).dsp_locked() {
             return;
         }
         let mode_changed = if let Some(kind) = EqKind::from_section(section) {
@@ -124,7 +131,7 @@ impl SettingsView {
                     body = body
                         .child(self.render_select(SelectField::StftMode, cx))
                         .child(self.render_number(NumberField::StftFormantStrength, FieldStyle::Number, window, cx))
-                        .child(model.text("48 kHz専用。合成窓512サンプル、ホップ128サンプル固定。経路を変更するには停止してください。"));
+                        .child(model.text("48 kHz 専用。合成窓 512 サンプル、ホップ 128 サンプル固定。ライブ反映には検証済みの経路と設定が必要です。"));
                 }
             }
             Section::Deesser => {
@@ -289,7 +296,7 @@ impl SettingsView {
                     cx,
                 ));
                 let count = eq.bands.len();
-                let locked = model.locked() || self.pending();
+                let locked = model.dsp_locked();
                 let add_owner = owner.clone();
                 let remove_owner = owner;
                 body = body.child(
@@ -337,16 +344,14 @@ impl SettingsView {
         Button::new(SharedString::from(format!("reset:{}", target.id())))
             .label(self.model.read(cx).text(label))
             .disabled(
-                self.model.read(cx).locked()
-                    || self.pending()
-                    || !self.draft.section_enabled(target.section()),
+                self.model.read(cx).dsp_locked() || !self.draft.section_enabled(target.section()),
             )
             .on_click(move |_, w, cx| owner.update(cx, |v, cx| v.reset(target, w, cx)))
             .into_any_element()
     }
 
     pub(super) fn reset(&mut self, target: ResetTarget, w: &mut Window, cx: &mut Context<Self>) {
-        if self.model.read(cx).locked() || self.pending() {
+        if self.model.read(cx).dsp_locked() {
             return;
         }
         let defaults = Options::default();

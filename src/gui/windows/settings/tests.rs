@@ -41,7 +41,7 @@ fn open_with_options(
         cx.new(|cx| {
             AppModel::new(
                 options.clone(),
-                options.clone(),
+                None,
                 directory.join("settings.ini"),
                 Preferences {
                     language: Language::En,
@@ -289,7 +289,7 @@ fn changing_eq_band_count_preserves_discovered_device_choices(cx: &mut TestAppCo
 }
 
 #[gpui_kit::test]
-fn settings_close_retries_after_another_app_operation_and_saves_the_draft(cx: &mut TestAppContext) {
+fn settings_close_can_be_retried_after_another_device_operation(cx: &mut TestAppContext) {
     let dir = directory();
     std::fs::create_dir(&dir).unwrap();
     let (model, window, view) = open(cx, &dir);
@@ -306,6 +306,10 @@ fn settings_close_retries_after_another_app_operation_and_saves_the_draft(cx: &m
         cx.notify();
     });
     cx.run_until_parked();
+    assert!(view.read_with(cx, |v, _| v.error.is_some()));
+    assert!(!dir.join("settings.ini").exists());
+    view.update(cx, |v, cx| v.save(CloseTarget::Settings, cx));
+    cx.run_until_parked();
     assert!(model.read_with(cx, |m, _| m.settings.is_none()));
     assert_eq!(
         crate::gui_settings::load(&dir.join("settings.ini"))
@@ -317,6 +321,509 @@ fn settings_close_retries_after_another_app_operation_and_saves_the_draft(cx: &m
     );
     assert!(window.update(cx, |_, _, _| ()).is_err());
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[gpui_kit::test]
+fn live_save_admission_uses_the_pinned_opening_stopping_and_inspect_snapshot(
+    cx: &mut TestAppContext,
+) {
+    use crate::live_dsp::{NativePath, Route, RunControl};
+    use std::{sync::mpsc, time::Duration};
+
+    for phase in ["opening", "stopping", "inspect", "running"] {
+        for persisted in ["none", "same", "pitch override", "device override"] {
+            if phase == "running" && !persisted.ends_with("override") {
+                continue;
+            }
+            let mut options = Options {
+                backend: BackendKind::Cpal,
+                ..Options::default()
+            };
+            if persisted == "pitch override" {
+                options.pitch.semitones = 3.0;
+            } else if persisted == "device override" {
+                options.device = "argv microphone".into();
+            }
+            let dir = directory();
+            let path = dir.join("settings.ini");
+            let (model, window, view) = open_with_options(cx, &dir, options.clone());
+            let (entered, opening) = mpsc::sync_channel(0);
+            let (release, hold) = mpsc::channel();
+            let start_options = Options {
+                inspect: phase == "inspect",
+                ..options.clone()
+            };
+            let run = RunControl::new(&start_options).unwrap();
+            model.update(cx, |m, cx| {
+                if persisted != "none" {
+                    let options = if persisted == "same" {
+                        options.clone()
+                    } else {
+                        Options {
+                            backend: BackendKind::Cpal,
+                            ..Options::default()
+                        }
+                    };
+                    crate::gui_settings::save(&path, &options, &m.preferences.stored()).unwrap();
+                    m.persisted = Some(crate::gui::model::PersistedSnapshot::new(
+                        options,
+                        m.preferences,
+                    ));
+                }
+                m.session
+                    .lock()
+                    .unwrap()
+                    .start_test_worker(start_options, run.clone(), move |options, run, shared| {
+                        let _runtime = if phase == "running" {
+                            let path = NativePath {
+                                format: "f32",
+                                rate: 48_000,
+                                frames: Some((512, 512)),
+                            };
+                            let route = Route {
+                                backend: BackendKind::Cpal,
+                                input: path,
+                                main: path,
+                                preview: None,
+                            };
+                            let runtime = run.configure(
+                                (&options).into(),
+                                48_000,
+                                route,
+                                shared.mute.clone(),
+                            )?;
+                            assert!(run.publish_running(|| {}));
+                            Some(runtime)
+                        } else {
+                            None
+                        };
+                        entered.send(()).unwrap();
+                        hold.recv().unwrap();
+                        Ok(())
+                    })
+                    .unwrap();
+                m.active = true;
+                if phase == "stopping" {
+                    m.stop(cx);
+                }
+                cx.notify();
+            });
+            opening.recv_timeout(Duration::from_secs(1)).unwrap();
+            assert!(model.read_with(cx, |m, _| m.transport_locked() && !m.dsp_locked()));
+            assert!(
+                view.read_with(cx, |v, cx| v.editable_number(NumberField::Pitch, cx)
+                    && !v.editable_number(NumberField::Frames, cx))
+            );
+            set_number(&view, window, NumberField::Pitch, "6", cx);
+            view.update(cx, |v, cx| v.save(CloseTarget::None, cx));
+            cx.run_until_parked();
+            assert!(view.read_with(cx, |v, _| v.error.is_some()));
+            set_number(
+                &view,
+                window,
+                NumberField::Pitch,
+                &options.pitch.semitones.to_string(),
+                cx,
+            );
+            if persisted == "none" {
+                view.update(cx, |v, cx| v.save(CloseTarget::None, cx));
+                cx.run_until_parked();
+                assert!(view.read_with(cx, |v, _| v.error.is_some()));
+                assert!(!path.exists());
+                let section = model.read_with(cx, |m, _| m.preferences.section);
+                model.update(cx, |m, _| m.preferences.section = Section::NoiseGate);
+                view.update(cx, |v, cx| v.close_requested(cx));
+                cx.run_until_parked();
+                assert!(view.read_with(cx, |v, _| v.error.is_some()));
+                assert!(model.read_with(cx, |m, _| m.settings.is_some()));
+                assert!(
+                    !path.exists(),
+                    "display-only close must reject first creation"
+                );
+                model.update(cx, |m, _| m.preferences.section = section);
+            }
+            if persisted == "same" {
+                model.update(cx, |m, _| m.preferences.section = Section::NoiseGate);
+                view.update(cx, |v, cx| v.save(CloseTarget::None, cx));
+                cx.run_until_parked();
+                assert!(view.read_with(cx, |v, _| v.error.is_none()));
+                assert_eq!(
+                    crate::gui_settings::load(&path)
+                        .unwrap()
+                        .ui
+                        .section
+                        .as_deref(),
+                    Some("noiseGate")
+                );
+            } else {
+                view.update(cx, |v, cx| v.close_requested(cx));
+                cx.run_until_parked();
+                if persisted == "none" {
+                    assert!(model.read_with(cx, |m, _| m.settings.is_none()));
+                    assert!(!path.exists());
+                } else if phase == "running" {
+                    assert!(model.read_with(cx, |m, _| m.settings.is_none()));
+                    assert_eq!(run.metadata().unwrap().0, 0);
+                    let written = crate::gui_settings::load(&path).unwrap();
+                    assert_eq!(written.options.pitch.semitones, options.pitch.semitones);
+                    assert_eq!(written.options.device, options.device);
+                } else {
+                    assert!(view.read_with(cx, |v, _| v.error.is_some()));
+                    assert_eq!(
+                        crate::gui_settings::load(&path)
+                            .unwrap()
+                            .options
+                            .pitch
+                            .semitones,
+                        0.0
+                    );
+                    assert!(crate::gui_settings::load(&path)
+                        .unwrap()
+                        .options
+                        .device
+                        .is_empty());
+                }
+            }
+            release.send(()).unwrap();
+            if model.read_with(cx, |m, _| m.settings.is_some()) {
+                cleanup(model, window, cx);
+            }
+            if dir.exists() {
+                std::fs::remove_dir_all(dir).unwrap();
+            }
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn normal_save_and_settings_close_persist_and_ack_via_the_session_worker(cx: &mut TestAppContext) {
+    use crate::{
+        backend::{AudioConfiguration, AudioStream, AudioTelemetry, Result},
+        live_dsp::{NativePath, Route, RunControl},
+    };
+    use std::{
+        cell::Cell,
+        sync::{mpsc, Arc},
+        time::Duration,
+    };
+
+    struct Probe {
+        run: Arc<RunControl>,
+        callback_blocks: Arc<AtomicU64>,
+        started: mpsc::SyncSender<()>,
+        settled: mpsc::SyncSender<()>,
+        switching: mpsc::SyncSender<()>,
+        released: mpsc::SyncSender<()>,
+        latency_reads: Cell<u32>,
+    }
+    impl AudioStream for Probe {
+        fn start(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn stop(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn release(&mut self) -> Result<()> {
+            let _ = self.released.try_send(());
+            Ok(())
+        }
+        fn blocks(&self) -> u64 {
+            let _ = self.started.try_send(());
+            if let Some((result, terminal)) = self.run.apply_result(1) {
+                if terminal {
+                    let _ = self.settled.try_send(());
+                } else if result.switching {
+                    let _ = self.switching.try_send(());
+                }
+            }
+            self.callback_blocks.load(Ordering::Relaxed)
+        }
+        fn configuration(&self) -> AudioConfiguration {
+            AudioConfiguration {
+                device: "fake".into(),
+                output_device: "fake".into(),
+                sample_rate: 48_000.0,
+                inputs: 1,
+                outputs: 1,
+            }
+        }
+        fn details(&self) -> String {
+            String::new()
+        }
+        fn telemetry(&self) -> AudioTelemetry {
+            AudioTelemetry::default()
+        }
+        fn latency_ms(&self) -> Result<(Option<f64>, Option<f64>)> {
+            assert_eq!(
+                self.latency_reads.replace(1),
+                0,
+                "Running must use cached driver latency"
+            );
+            Ok((Some(1.0), Some(1.0)))
+        }
+        fn summary(&self) -> String {
+            String::new()
+        }
+        fn latency_summary(&self) -> Result<String> {
+            Ok(String::new())
+        }
+        fn check_events(&self) -> Result<()> {
+            Ok(())
+        }
+        fn check_test_result(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    fn assert_frozen(
+        model: &Entity<AppModel>,
+        view: &Entity<SettingsView>,
+        settings: AnyWindowHandle,
+        main: AnyWindowHandle,
+        cx: &mut TestAppContext,
+    ) {
+        let language = model.read_with(cx, |m, _| m.preferences.language);
+        main.update(cx, |_, w, cx| {
+            w.render_frame(cx);
+            w.click("language", cx);
+            w.click("voice-settings", cx);
+        })
+        .unwrap();
+        settings
+            .update(cx, |_, w, cx| {
+                w.render_frame(cx);
+                w.click("nav-devices", cx);
+                w.click("stage-inputEq", cx);
+                view.update(cx, |v, cx| {
+                    v.set_number(NumberField::Pitch, "-6".into(), w, cx)
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(model.read_with(cx, |m, _| m.saving
+            && m.preferences.language == language
+            && m.preferences.section == Section::Overview));
+        assert_eq!(
+            view.read_with(cx, |v, _| v.draft.to_options().unwrap().pitch.semitones),
+            3.0
+        );
+    }
+
+    for (kind, target, cancel) in [
+        (BackendKind::Cpal, CloseTarget::None, false),
+        (BackendKind::Asio, CloseTarget::Settings, false),
+        (BackendKind::Asio, CloseTarget::Settings, true),
+    ] {
+        let options = Options {
+            backend: kind,
+            ..Options::default()
+        };
+        let dir = directory();
+        let (model, window, view) = open_with_options(cx, &dir, options.clone());
+        let main = cx
+            .update(|cx| {
+                gpui_kit::open_window(
+                    crate::gui::windows::main::window_options(),
+                    cx,
+                    |window, cx| {
+                        cx.new(|cx| {
+                            crate::gui::windows::main::MainView::new(model.clone(), window, cx)
+                        })
+                    },
+                )
+            })
+            .unwrap()
+            .0;
+        let native = NativePath {
+            format: if kind == BackendKind::Asio {
+                "i32"
+            } else {
+                "f32"
+            },
+            rate: 48_000,
+            frames: Some((512, 512)),
+        };
+        let route = Route {
+            backend: options.backend,
+            input: native,
+            main: native,
+            preview: None,
+        };
+        // The two Session deadlines stay at the same instant while the GUI
+        // checks each phase. The test advances DSP by issuing callbacks.
+        let run = RunControl::test_with_frozen_deadlines(&options);
+        let callback_blocks = Arc::new(AtomicU64::new(0));
+        let observed_blocks = callback_blocks.clone();
+        let (sender, runtime) = mpsc::sync_channel(1);
+        let (started, running) = mpsc::sync_channel(1);
+        let (settled, completed) = mpsc::sync_channel(1);
+        let (switching, applied) = mpsc::sync_channel(1);
+        let (released, stopped) = mpsc::sync_channel(1);
+        model.update(cx, |m, cx| {
+            m.session
+                .lock()
+                .unwrap()
+                .start_test_worker(options, run.clone(), move |options, run, shared| {
+                    sender
+                        .send(run.configure(
+                            (&options).into(),
+                            48_000,
+                            route,
+                            shared.mute.clone(),
+                        )?)
+                        .unwrap();
+                    let mut probe = Probe {
+                        run: run.clone(),
+                        callback_blocks: observed_blocks,
+                        started,
+                        settled,
+                        switching,
+                        released,
+                        latency_reads: Cell::new(0),
+                    };
+                    crate::session::run_stream(
+                        &mut probe,
+                        &options,
+                        run,
+                        &shared.status,
+                        &shared.info,
+                        &shared.log,
+                        &shared.logging,
+                        kind,
+                    )
+                })
+                .unwrap();
+            m.active = true;
+            cx.notify();
+        });
+        let mut runtime = runtime.recv_timeout(Duration::from_secs(1)).unwrap();
+        running.recv_timeout(Duration::from_secs(1)).unwrap();
+        navigate(&model, window, Section::Devices, cx);
+        window
+            .update(cx, |_, window, cx| {
+                window.render_frame(cx);
+                assert!(window.find("details:devices").visible());
+                window.click("details:devices", cx);
+                view.update(cx, |v, cx| {
+                    v.open_details(Section::Devices, window, cx);
+                    assert!(window.try_find("details-content").is_none());
+                    v.discover(cx);
+                    assert!(v.discovery_deferred.is_some());
+                    assert!(!v.pending());
+                });
+            })
+            .unwrap();
+        navigate(&model, window, Section::Overview, cx);
+        set_number(&view, window, NumberField::Pitch, "3", cx);
+        view.update(cx, |v, cx| {
+            if target == CloseTarget::Settings {
+                v.close_requested(cx);
+            } else {
+                v.save(target, cx);
+            }
+        });
+        cx.run_until_parked();
+        assert!(model.read_with(cx, |m, _| m.saving
+            && !m.disk_pending
+            && m.settings.is_some()));
+        assert_eq!(
+            crate::gui_settings::load(&dir.join("settings.ini"))
+                .unwrap()
+                .options
+                .pitch
+                .semitones,
+            3.0
+        );
+        assert_eq!(run.metadata().unwrap().0, 0);
+        assert_frozen(&model, &view, window, main, cx);
+        assert!(run.apply_result(1).is_none());
+        let executor = cx.update(|cx| cx.background_executor().clone());
+        assert!(model.read_with(cx, |m, _| m.dsp_locked()));
+        assert!(!view.read_with(cx, |v, cx| v.editable_number(NumberField::Pitch, cx)));
+        model.update(cx, |m, cx| {
+            let section = m.preferences.section;
+            m.open_settings(Some(Section::NoiseGate), cx);
+            assert_eq!(m.preferences.section, section);
+            m.toggle_mute(cx);
+            assert!(m.muted);
+            m.toggle_mute(cx);
+            assert!(!m.muted);
+        });
+
+        if target == CloseTarget::Settings {
+            view.update(cx, |v, cx| v.close_requested(cx));
+        }
+        let path = dir.join("settings.ini");
+        let marked_file = if cancel {
+            // A second save serializes the INI from scratch and would erase
+            // this marker, even when it persisted the same settings values.
+            let mut original = std::fs::read_to_string(&path).unwrap();
+            original.push_str("# persisted once before cancellation\n");
+            std::fs::write(&path, &original).unwrap();
+            main.update(cx, |_, w, cx| {
+                w.render_frame(cx);
+                w.click("stop-audio", cx);
+            })
+            .unwrap();
+            assert!(run.closed());
+            Some(original)
+        } else {
+            assert!(runtime.begin_callback());
+            runtime
+                .process(
+                    &[0.2; 145],
+                    &mut [0.0; 145],
+                    &mut [0.0; 145],
+                    crate::audio::preserve_sample,
+                )
+                .unwrap();
+            callback_blocks.fetch_add(1, Ordering::Relaxed);
+            applied.recv_timeout(Duration::from_secs(1)).unwrap();
+            executor.advance_clock(Duration::from_millis(20));
+            cx.run_until_parked();
+            assert_eq!(run.metadata().unwrap().0, 1);
+            assert!(model.read_with(cx, |m, _| m.apply_notice.contains("transition in progress")));
+            assert_frozen(&model, &view, window, main, cx);
+            assert!(runtime.begin_callback());
+            runtime
+                .process(
+                    &[0.2; 143],
+                    &mut [0.0; 143],
+                    &mut [0.0; 143],
+                    crate::audio::preserve_sample,
+                )
+                .unwrap();
+            callback_blocks.fetch_add(1, Ordering::Relaxed);
+            None
+        };
+        if cancel {
+            stopped.recv_timeout(Duration::from_secs(1)).unwrap();
+        } else {
+            completed.recv_timeout(Duration::from_secs(1)).unwrap();
+        }
+        executor.advance_clock(Duration::from_millis(20));
+        cx.run_until_parked();
+        assert_eq!(run.metadata().unwrap().0, u64::from(!cancel));
+        assert!(model.read_with(cx, |m, _| !m.saving
+            && (m.settings.is_some() == (target == CloseTarget::None))));
+        if target == CloseTarget::None {
+            cleanup(model.clone(), window, cx);
+        } else {
+            assert!(window.update(cx, |_, _, _| ()).is_err());
+        }
+        if let Some(marked_file) = marked_file {
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), marked_file);
+            assert!(
+                model.read_with(cx, |m, _| m.apply_notice.contains("Saved for next start")
+                    && m.apply_notice.contains("Audio stopped."))
+            );
+        } else {
+            run.stop();
+            stopped.recv_timeout(Duration::from_secs(1)).unwrap();
+        }
+        main.update(cx, |_, w, _| w.remove_window()).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 #[gpui_kit::test]
@@ -507,10 +1014,9 @@ fn failed_save_keeps_the_draft_and_cancels_application_close(cx: &mut TestAppCon
     std::fs::write(&directory, "parent is a file").unwrap(); // A parent file prevents create_dir_all.
     let (model, window, view) = open(cx, &directory);
     set_number(&view, window, NumberField::Pitch, "8", cx);
-    model.update(cx, |m, _| m.quit_requested = true);
-    view.update(cx, |v, cx| {
-        v.save(CloseTarget::Application, cx);
-        v.save(CloseTarget::Application, cx);
+    model.update(cx, |m, cx| {
+        m.request_quit(cx);
+        m.request_quit(cx);
     });
     cx.run_until_parked();
     assert!(view.read_with(cx, |v, _| v.error.is_some() && !v.pending()));
@@ -795,7 +1301,7 @@ fn pitch_percent_does_not_change_formant_units_or_discard_an_unfinished_other_fi
 }
 
 #[gpui_kit::test]
-fn stft_asym_settings_expose_every_mode_and_lock_while_running(cx: &mut TestAppContext) {
+fn stft_asym_settings_remain_editable_while_running(cx: &mut TestAppContext) {
     use crate::gui::draft::SelectField;
 
     let dir = directory();
@@ -830,9 +1336,10 @@ fn stft_asym_settings_expose_every_mode_and_lock_while_running(cx: &mut TestAppC
     window
         .update(cx, |_, w, cx| {
             view.update(cx, |v, cx| {
-                assert!(!v.editable_select(SelectField::StftMode, cx));
+                assert!(v.editable_select(SelectField::StftMode, cx));
+                assert!(!v.editable_select(SelectField::SampleRate, cx));
                 v.set_stft_mode(StftMode::AFull, w, cx);
-                assert_eq!(v.draft.stft_mode, StftMode::HybridBA);
+                assert_eq!(v.draft.stft_mode, StftMode::AFull);
             });
         })
         .unwrap();
@@ -878,7 +1385,7 @@ fn voice_dependencies_and_hidden_manual_threshold_match_react(cx: &mut TestAppCo
 }
 
 #[gpui_kit::test]
-fn invalid_numeric_draft_disables_simple_slider_and_audio_locks_details(cx: &mut TestAppContext) {
+fn invalid_numeric_draft_disables_simple_slider_and_save_locks_details(cx: &mut TestAppContext) {
     let dir = directory();
     let (model, window, view) = open(cx, &dir);
     set_toggle(&view, window, ToggleField::DeesserEnabled, true, cx);
@@ -897,7 +1404,7 @@ fn invalid_numeric_draft_disables_simple_slider_and_audio_locks_details(cx: &mut
         .unwrap();
     cx.run_until_parked();
     model.update(cx, |m, cx| {
-        m.active = true;
+        m.saving = true;
         cx.notify();
     });
     cx.run_until_parked();
@@ -924,7 +1431,7 @@ fn invalid_numeric_draft_disables_simple_slider_and_audio_locks_details(cx: &mut
             .to_string()),
         "-"
     );
-    model.update(cx, |m, _| m.active = false);
+    model.update(cx, |m, _| m.saving = false);
     cleanup(model, window, cx);
 }
 
@@ -1783,6 +2290,13 @@ fn asio_unsupported_sample_rate_rejects_options(cx: &mut TestAppContext) {
             output: vec![48000],
             common: vec![48000],
         });
+        v.rate_source = Some(crate::gui::model::DiscoveredRates {
+            backend: BackendKind::Asio,
+            input: v.draft.device.clone(),
+            output: v.draft.output_device.clone(),
+            resolved: BackendKind::Asio,
+            rates: v.rates.clone().unwrap(),
+        });
     });
     let error = view.read_with(cx, |v, _| v.options().unwrap_err());
     assert_eq!(error.field, Some(ErrorField::SampleRate));
@@ -1800,7 +2314,10 @@ fn asio_unsupported_sample_rate_rejects_options(cx: &mut TestAppContext) {
     let saved = view.read_with(cx, |v, _| v.draft.to_options().unwrap());
     model.update(cx, |m, _| {
         m.saved = saved.clone();
-        m.persisted_options = saved;
+        m.persisted = Some(crate::gui::model::PersistedSnapshot::new(
+            saved,
+            m.preferences,
+        ));
     });
     assert_eq!(
         model.read_with(cx, |m, cx| m.start_blocked_message(cx)),
