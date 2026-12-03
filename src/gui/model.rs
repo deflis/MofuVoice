@@ -1011,7 +1011,13 @@ impl AppModel {
             self.quit_failed(error, cx);
             return false;
         }
-        let rate = request.rate.unwrap_or(request.options.sample_rate);
+        // Ended runs leave a stale DSP rate in Session::observe while the run
+        // handle is already None; validate the next-start candidate rate then.
+        let rate = request
+            .run
+            .as_ref()
+            .and(request.rate)
+            .unwrap_or(request.options.sample_rate);
         let settings = DspSettings::from(&request.options);
         let validation = cx.background_executor().spawn(async move {
             DspChain::with_sample_rate(settings, rate)
@@ -1322,6 +1328,57 @@ mod tests {
                 common: vec![sample_rate],
             },
         }
+    }
+
+    #[cfg(feature = "desktop-tests")]
+    #[gpui_kit::test]
+    fn quit_validates_candidate_rate_when_ended_run_leaves_stale_rate(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use crate::pitch::PitchAlgorithm;
+        use gpui_kit::AppContext;
+
+        let directory = std::env::temp_dir().join(format!(
+            "mofu-quit-stale-rate-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let settings_path = directory.join("settings.ini");
+        let prefs = super::Preferences::system();
+        let model = cx.update(|cx| {
+            cx.new(|cx| {
+                super::AppModel::new(
+                    Options::default(),
+                    Some(super::PersistedSnapshot::new(Options::default(), prefs)),
+                    settings_path,
+                    prefs,
+                    cx,
+                )
+            })
+        });
+        model.update(cx, |m, cx| {
+            let mut options = Options {
+                sample_rate: 48_000,
+                ..Options::default()
+            };
+            options.pitch.algorithm = PitchAlgorithm::StftAsym;
+            m.request_quit(cx);
+            let generation = m.quit_epoch();
+            let quit = m.quit.as_mut().unwrap();
+            quit.run = None;
+            quit.rate = Some(44_100);
+            quit.options = options;
+            assert!(!m.advance_quit(generation, cx));
+        });
+        cx.run_until_parked();
+        assert!(model.read_with(cx, |m, _| m.closing
+            && m.error.is_empty()
+            && !m.quit_save_failed));
+        let _ = std::fs::remove_dir_all(directory);
     }
 
     #[cfg(feature = "desktop-tests")]
