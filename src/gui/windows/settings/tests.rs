@@ -764,7 +764,7 @@ fn normal_save_and_settings_close_persist_and_ack_via_the_session_worker(cx: &mu
             std::fs::write(&path, &original).unwrap();
             main.update(cx, |_, w, cx| {
                 w.render_frame(cx);
-                w.click("stop-audio", cx);
+                w.click("audio-toggle", cx);
             })
             .unwrap();
             assert!(run.closed());
