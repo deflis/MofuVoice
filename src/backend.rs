@@ -383,11 +383,13 @@ impl AudioBackend for AsioBackend {
         let mut engine = crate::asio::Engine::open_with_sample_rate(
             driver,
             owner,
-            frames,
-            routing,
-            dsp,
-            mute,
-            self.sample_rate,
+            crate::asio::OpenConfig {
+                frames,
+                rate: self.sample_rate,
+                routing,
+                dsp,
+                mute,
+            },
             run,
         )?;
         engine.set_device_name(name);

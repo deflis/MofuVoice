@@ -210,6 +210,7 @@ enum Processor {
         chain: Box<DspChain>,
         mute: MuteFader,
     },
+    #[cfg(feature = "cpal-backend")]
     Live(crate::live_dsp::LiveDsp),
 }
 
@@ -263,6 +264,7 @@ impl<T: Sample> AudioProcessor<T> {
             sample_type: std::marker::PhantomData,
         })
     }
+    #[cfg(feature = "cpal-backend")]
     pub(crate) fn live(max_frames: usize, runtime: crate::live_dsp::LiveDsp) -> Self {
         Self {
             processor: Processor::Live(runtime),
@@ -271,6 +273,7 @@ impl<T: Sample> AudioProcessor<T> {
         }
     }
 
+    #[cfg(feature = "cpal-backend")]
     pub(crate) fn begin_callback(&mut self) -> bool {
         match &mut self.processor {
             Processor::Offline { .. } => true,
@@ -304,6 +307,7 @@ impl<T: Sample> AudioProcessor<T> {
         }
         let scratch = &mut self.scratch;
         match &mut self.processor {
+            #[cfg(feature = "cpal-backend")]
             Processor::Live(runtime) => runtime.process(input, output, scratch, convert),
             Processor::Offline { chain, mute } => {
                 Ok(process_steady(chain, mute, input, output, scratch, convert))

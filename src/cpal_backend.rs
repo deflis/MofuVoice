@@ -1645,25 +1645,23 @@ impl AudioStream for CpalStream {
         };
         self.started = true;
         self.metrics.active.store(true, Ordering::Release);
-        let preview = self.preview.is_some().then(|| {
-            || {
+        let preview = self.preview.is_some().then_some(|| {
+            if let Some(metrics) = &self.preview_metrics {
+                if let Some(signals) = &metrics.signals {
+                    signals.enable_preview();
+                }
+                metrics.active.store(true, Ordering::Release);
+            }
+            if let Err(error) = self.preview.as_ref().unwrap().play() {
                 if let Some(metrics) = &self.preview_metrics {
+                    metrics.active.store(false, Ordering::Release);
                     if let Some(signals) = &metrics.signals {
-                        signals.enable_preview();
+                        signals.disable_preview();
                     }
-                    metrics.active.store(true, Ordering::Release);
                 }
-                if let Err(error) = self.preview.as_ref().unwrap().play() {
-                    if let Some(metrics) = &self.preview_metrics {
-                        metrics.active.store(false, Ordering::Release);
-                        if let Some(signals) = &metrics.signals {
-                            signals.disable_preview();
-                        }
-                    }
-                    self.preview.take();
-                    self.details
-                        .push_str(&format!("\nCPAL preview could not start: {error}"));
-                }
+                self.preview.take();
+                self.details
+                    .push_str(&format!("\nCPAL preview could not start: {error}"));
             }
         });
         let started = play_sequence(
@@ -2191,10 +2189,12 @@ mod tests {
                     &mut probe,
                     &options,
                     &controller,
-                    &Mutex::new(String::new()),
-                    &info,
-                    &Mutex::new(AudioLog::default()),
-                    &AtomicBool::new(false),
+                    crate::session::StreamState {
+                        status: &Mutex::new(String::new()),
+                        info: &info,
+                        log: &Mutex::new(AudioLog::default()),
+                        logging: &AtomicBool::new(false),
+                    },
                     BackendKind::Cpal,
                 );
                 result.unwrap_err().to_string()
@@ -2341,10 +2341,12 @@ mod tests {
                     &mut probe,
                     &options,
                     &controller,
-                    &std::sync::Mutex::new(String::new()),
-                    &info,
-                    &std::sync::Mutex::new(crate::session::AudioLog::default()),
-                    &AtomicBool::new(false),
+                    crate::session::StreamState {
+                        status: &std::sync::Mutex::new(String::new()),
+                        info: &info,
+                        log: &std::sync::Mutex::new(crate::session::AudioLog::default()),
+                        logging: &AtomicBool::new(false),
+                    },
                     crate::backend::BackendKind::Cpal,
                 )
                 .unwrap();

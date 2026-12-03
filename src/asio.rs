@@ -547,6 +547,14 @@ pub(crate) fn release_unstarted(
     Ok(())
 }
 
+pub(crate) struct OpenConfig<'a> {
+    pub(crate) frames: u32,
+    pub(crate) rate: u32,
+    pub(crate) routing: &'a crate::backend::ChannelRouting,
+    pub(crate) dsp: DspSettings,
+    pub(crate) mute: std::sync::Arc<crate::mute::Mute>,
+}
+
 impl Engine {
     pub fn set_device_name(&mut self, name: &str) {
         self.configuration.device = name.to_string();
@@ -555,13 +563,16 @@ impl Engine {
     pub(crate) fn open_with_sample_rate(
         driver: Driver,
         owner: EngineOwner,
-        frames: u32,
-        routing: &crate::backend::ChannelRouting,
-        dsp: DspSettings,
-        mute: std::sync::Arc<crate::mute::Mute>,
-        rate: u32,
+        open: OpenConfig<'_>,
         run: Arc<RunControl>,
     ) -> Result<Self> {
+        let OpenConfig {
+            frames,
+            rate,
+            routing,
+            dsp,
+            mute,
+        } = open;
         let initialized = (|| -> Result<_> {
             if !run.allow_opening_call() {
                 return Err(crate::backend::OpeningCancelled.into());
@@ -1345,11 +1356,10 @@ mod tests {
             };
             let input_buffers = vec![info(input_a.as_mut_ptr(), input_b.as_mut_ptr())];
             let output_buffers: Vec<_> = out
-                .chunks_exact_mut(2)
-                .map(|pair| {
-                    let [a, b] = pair else { unreachable!() };
-                    info(a.as_mut_ptr(), b.as_mut_ptr())
-                })
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .map(|[a, b]| info(a.as_mut_ptr(), b.as_mut_ptr()))
                 .collect();
             let state = CallbackState {
                 sample_rate: RATE,

@@ -685,10 +685,12 @@ fn normal_save_and_settings_close_persist_and_ack_via_the_session_worker(cx: &mu
                         &mut probe,
                         &options,
                         run,
-                        &shared.status,
-                        &shared.info,
-                        &shared.log,
-                        &shared.logging,
+                        crate::session::StreamState {
+                            status: &shared.status,
+                            info: &shared.info,
+                            log: &shared.log,
+                            logging: &shared.logging,
+                        },
                         kind,
                     )
                 })

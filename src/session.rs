@@ -370,7 +370,13 @@ fn run_audio(
     } else {
         None
     };
-    let result = run_native(&options, run, status, info, log, logging, mute, kind);
+    let state = StreamState {
+        status,
+        info,
+        log,
+        logging,
+    };
+    let result = run_native(&options, run, state, mute, kind);
     #[cfg(all(windows, feature = "asio"))]
     if run.native_retained() {
         std::mem::forget(apartment);
@@ -378,16 +384,22 @@ fn run_audio(
     result
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct StreamState<'a> {
+    pub(crate) status: &'a Mutex<String>,
+    pub(crate) info: &'a Mutex<AudioInfo>,
+    pub(crate) log: &'a Mutex<AudioLog>,
+    pub(crate) logging: &'a AtomicBool,
+}
+
 fn run_native(
     options: &Options,
     run: &Arc<RunControl>,
-    status: &Mutex<String>,
-    info: &Mutex<AudioInfo>,
-    log: &Mutex<AudioLog>,
-    logging: &AtomicBool,
+    state: StreamState<'_>,
     mute: Arc<Mute>,
     kind: backend::BackendKind,
 ) -> Result<(), Box<dyn Error>> {
+    let StreamState { status, info, .. } = state;
     let mut backend =
         backend::select_with_sample_rate(kind, &options.output_device, options.sample_rate)?;
     backend.set_preview_device(&options.preview_device)?;
@@ -418,28 +430,22 @@ fn run_native(
         mute,
         run.clone(),
     )?;
-    run_stream(
-        engine.as_mut(),
-        options,
-        run,
-        status,
-        info,
-        log,
-        logging,
-        kind,
-    )
+    run_stream(engine.as_mut(), options, run, state, kind)
 }
 
 pub(crate) fn run_stream(
     engine: &mut dyn backend::AudioStream,
     options: &Options,
     run: &Arc<RunControl>,
-    status: &Mutex<String>,
-    info: &Mutex<AudioInfo>,
-    log: &Mutex<AudioLog>,
-    logging: &AtomicBool,
+    state: StreamState<'_>,
     kind: backend::BackendKind,
 ) -> backend::Result<()> {
+    let StreamState {
+        status,
+        info,
+        log,
+        logging,
+    } = state;
     let started = Instant::now();
     let running = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<(), Box<dyn Error>> {
         let config = engine.configuration();
@@ -663,10 +669,12 @@ mod tests {
                 &mut engine,
                 &options,
                 &run,
-                &Mutex::new(String::new()),
-                &worker_info,
-                &Mutex::new(AudioLog::default()),
-                &AtomicBool::new(false),
+                StreamState {
+                    status: &Mutex::new(String::new()),
+                    info: &worker_info,
+                    log: &Mutex::new(AudioLog::default()),
+                    logging: &AtomicBool::new(false),
+                },
                 backend::BackendKind::Cpal,
             )
             .unwrap();
@@ -861,10 +869,12 @@ mod tests {
             &mut engine,
             &options,
             &run,
-            &status,
-            &info,
-            &Mutex::new(AudioLog::default()),
-            &AtomicBool::new(false),
+            StreamState {
+                status: &status,
+                info: &info,
+                log: &Mutex::new(AudioLog::default()),
+                logging: &AtomicBool::new(false),
+            },
             options.backend,
         );
         assert_eq!(result.unwrap_err().to_string(), "native processing fault");
