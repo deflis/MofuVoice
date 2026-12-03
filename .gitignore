@@ -1,4 +1,5 @@
 /target/
+/vendor/asio-sys/target/
 /.tools/
 /logs/
 /mise.local.toml

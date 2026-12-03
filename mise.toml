@@ -47,6 +47,10 @@ depends = ["lint:all-features", "lint:core", "lint:cpal"]
 description = "Run CI-equivalent fmt and Clippy gates"
 depends = ["fmt:check", "lint"]
 
+[tasks."hooks:install"]
+description = "Configure Git to use repository hooks in .githooks"
+run = "git config core.hooksPath .githooks"
+
 [tasks."setup:ci"]
 description = "Install LLVM for GitHub Actions"
 depends = ["setup:ci:llvm"]

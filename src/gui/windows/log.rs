@@ -59,7 +59,7 @@ impl Render for LogView {
                         view.model.update(cx, |m, cx| m.set_logging(*enabled, cx));
                     })),
             )
-            .child(body.child(m.status.clone()))
+            .child(body.child(m.apply_notice.clone()).child(m.status.clone()))
     }
 }
 
@@ -204,7 +204,7 @@ mod tests {
             cx.new(|cx| {
                 AppModel::new(
                     Default::default(),
-                    Default::default(),
+                    None,
                     Default::default(),
                     Preferences::system(),
                     cx,
@@ -237,7 +237,7 @@ mod tests {
             cx.new(|cx| {
                 AppModel::new(
                     Default::default(),
-                    Default::default(),
+                    None,
                     Default::default(),
                     Preferences {
                         language: Language::Ja,

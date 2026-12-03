@@ -1,5 +1,11 @@
 //! Owns the audio worker independently of the presentation layer.
-use crate::{audio::DspSettings, backend, cli::Options, mute::Mute};
+use crate::{
+    audio::DspSettings,
+    backend,
+    cli::Options,
+    live_dsp::{RunControl, RunningDspHandle},
+    mute::Mute,
+};
 use std::{
     error::Error,
     sync::{
@@ -49,6 +55,9 @@ pub struct AudioInfo {
     pub frames: Option<u32>,
     pub period_ms: Option<f64>,
     pub dsp_ms: Option<f64>,
+    pub dsp_revision: Option<u64>,
+    pub pitch_algorithm: Option<&'static str>,
+    pub latency_stale: bool,
     pub input_latency_ms: Option<f64>,
     pub output_latency_ms: Option<f64>,
 }
@@ -59,12 +68,28 @@ pub struct AudioLog {
     pub telemetry: Option<backend::AudioTelemetry>,
 }
 
+type SessionSnapshot = (
+    AudioInfo,
+    Option<RunningDspHandle>,
+    Option<Arc<RunControl>>,
+    Option<u32>,
+);
+
+pub(crate) struct WorkerState {
+    pub(crate) status: Arc<Mutex<String>>,
+    pub(crate) info: Arc<Mutex<AudioInfo>>,
+    pub(crate) log: Arc<Mutex<AudioLog>>,
+    pub(crate) logging: Arc<AtomicBool>,
+    pub(crate) mute: Arc<Mute>,
+}
+
 pub struct Session {
     worker: Option<JoinHandle<()>>,
+    detached: bool,
     info: Arc<Mutex<AudioInfo>>,
     log: Arc<Mutex<AudioLog>>,
     logging: Arc<AtomicBool>,
-    stop: Arc<AtomicBool>,
+    run: Option<Arc<RunControl>>,
     status: Arc<Mutex<String>>,
     mute: Arc<Mute>,
 }
@@ -72,48 +97,94 @@ impl Session {
     pub fn new() -> Self {
         Self {
             worker: None,
+            detached: false,
             info: Arc::new(Mutex::new(AudioInfo {
                 phase: "ready",
                 ..AudioInfo::default()
             })),
             log: Arc::new(Mutex::new(AudioLog::default())),
             logging: Arc::new(AtomicBool::new(false)),
-            stop: Arc::new(AtomicBool::new(false)),
+            run: None,
             status: Arc::new(Mutex::new("Ready. Inspect settings or start audio.".into())),
             mute: Mute::shared(),
         }
     }
     pub fn start(&mut self, options: Options) -> Result<(), String> {
-        if self.poll() {
-            return Err("Audio is already active".into());
+        let run = RunControl::new(&options)?;
+        self.start_worker(options, run, |options, run, shared| {
+            run_audio(
+                options,
+                run,
+                &shared.status,
+                &shared.info,
+                &shared.log,
+                &shared.logging,
+                shared.mute.clone(),
+            )
+        })
+    }
+
+    fn start_worker(
+        &mut self,
+        options: Options,
+        run: Arc<RunControl>,
+        work: impl FnOnce(Options, &Arc<RunControl>, &WorkerState) -> backend::Result<()>
+            + Send
+            + 'static,
+    ) -> Result<(), String> {
+        if self.poll() || crate::live_dsp::native_resources_retained() {
+            return Err("Audio is already active or native resources are still held".into());
         }
-        self.stop.store(false, Ordering::Release);
-        let stop = Arc::clone(&self.stop);
-        let status = Arc::clone(&self.status);
-        let info = Arc::clone(&self.info);
-        let log = Arc::clone(&self.log);
-        *log.lock().unwrap() = AudioLog::default();
-        let logging = Arc::clone(&self.logging);
-        let mute = Arc::clone(&self.mute);
-        *info.lock().unwrap() = AudioInfo {
+        self.run = Some(run.clone());
+        let shared = WorkerState {
+            status: self.status.clone(),
+            info: self.info.clone(),
+            log: self.log.clone(),
+            logging: self.logging.clone(),
+            mute: self.mute.clone(),
+        };
+        *shared.log.lock().unwrap() = AudioLog::default();
+        *shared.info.lock().unwrap() = AudioInfo {
             phase: "opening",
             ..AudioInfo::default()
         };
-        set_status(&status, "Opening audio device...".into());
+        set_status(&shared.status, "Opening audio device...".into());
         match thread::Builder::new()
             .name("audio-control".into())
             .spawn(move || {
-                let result = run_audio(options, &stop, &status, &info, &log, &logging, mute);
-                if let Err(error) = result {
-                    let mut info = info.lock().unwrap();
-                    info.phase = "error";
-                    info.error = Some(error.to_string());
-                    let previous = status.lock().unwrap().clone();
-                    set_status(&status, format!("ERROR: {error}\n\n{previous}"));
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    work(options, &run, &shared)
+                }))
+                .unwrap_or_else(|_| Err("Audio worker panicked".into()));
+                run.stop();
+                if run.inspect() {
+                    run.inspection_finished();
                 }
+                if let Err(error) = result {
+                    let retained = run.native_retained();
+                    let mut info = shared.info.lock().unwrap();
+                    if error.is::<backend::OpeningCancelled>() && !retained {
+                        info.phase = "stopped";
+                        set_status(&shared.status, "Stopped before playback.".into());
+                    } else {
+                        info.phase = if retained { "stopping" } else { "error" };
+                        info.error = Some(error.to_string());
+                        let previous = shared.status.lock().unwrap().clone();
+                        set_status(&shared.status, format!("ERROR: {error}\n\n{previous}"));
+                    }
+                }
+                if run.native_retained() {
+                    // Native ownership cannot be safely reused. Keep the worker
+                    // and COM thread alive until the process exits.
+                    loop {
+                        thread::park();
+                    }
+                }
+                run.ended();
             }) {
             Ok(worker) => self.worker = Some(worker),
             Err(error) => {
+                self.run.take();
                 let message = format!("Cannot start audio thread: {error}");
                 let mut info = self.info.lock().unwrap();
                 info.phase = "error";
@@ -123,19 +194,29 @@ impl Session {
         }
         Ok(())
     }
+    #[cfg(all(test, feature = "desktop-tests"))]
+    pub(crate) fn start_test_worker(
+        &mut self,
+        options: Options,
+        run: Arc<RunControl>,
+        work: impl FnOnce(Options, &Arc<RunControl>, &WorkerState) -> backend::Result<()>
+            + Send
+            + 'static,
+    ) -> Result<(), String> {
+        self.start_worker(options, run, work)
+    }
+
     pub fn poll(&mut self) -> bool {
         if self
             .worker
             .as_ref()
             .is_some_and(|worker| worker.is_finished())
-            && self.worker.take().unwrap().join().is_err()
         {
-            set_status(&self.status, "ERROR: Audio worker panicked.".into());
-            let mut info = self.info.lock().unwrap();
-            info.phase = "error";
-            info.error = Some("Audio worker panicked".into());
+            // The worker has published its result and dropped its resources.
+            // Discard the completed thread handle without joining under Session's lock.
+            self.worker.take();
         }
-        self.worker.is_some()
+        self.detached || self.worker.is_some()
     }
 }
 impl Default for Session {
@@ -145,7 +226,9 @@ impl Default for Session {
 }
 impl Session {
     pub fn stop(&self) {
-        self.stop.store(true, Ordering::Release);
+        if let Some(run) = &self.run {
+            run.stop();
+        }
     }
     pub fn set_logging(&self, logging: bool) {
         self.logging.store(logging, Ordering::Release);
@@ -163,7 +246,35 @@ impl Session {
         Arc::clone(&self.mute)
     }
     pub fn info(&self) -> AudioInfo {
-        self.info.lock().unwrap().clone()
+        self.snapshot().0
+    }
+    pub(crate) fn snapshot(&self) -> SessionSnapshot {
+        self.observe(None).0
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn save_snapshot(&self, settings: &DspSettings) -> (SessionSnapshot, bool) {
+        self.observe(Some(settings))
+    }
+
+    fn observe(&self, candidate: Option<&DspSettings>) -> (SessionSnapshot, bool) {
+        let Some(run) = &self.run else {
+            return ((self.info.lock().unwrap().clone(), None, None, None), false);
+        };
+        run.observation(|phase, handle, rate, active, metadata| {
+            let mut info = self.info.lock().unwrap().clone();
+            if phase != "ended" {
+                info.phase = if phase == "inspect" { "opening" } else { phase };
+            }
+            if let Some((revision, metadata)) = metadata {
+                info.dsp_revision = Some(revision);
+                info.pitch_algorithm = Some(metadata.algorithm);
+                info.dsp_ms =
+                    rate.map(|rate| metadata.active_samples as f64 * 1000.0 / f64::from(rate));
+            }
+            let snapshot = (info, handle, (phase != "ended").then(|| run.clone()), rate);
+            (snapshot, candidate == Some(active))
+        })
     }
     pub fn log_info(&self) -> Option<AudioLog> {
         if !self.logging.load(Ordering::Acquire) {
@@ -174,19 +285,37 @@ impl Session {
     pub fn status(&self) -> String {
         self.status.lock().unwrap().clone()
     }
-    pub fn shutdown(&mut self) {
-        self.stop();
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
+    pub(crate) fn detach_worker(&mut self) {
+        if self
+            .worker
+            .take()
+            .is_some_and(|worker| !worker.is_finished())
+        {
+            // Detachment gives up the ability to prove quiescence. This Session
+            // is now exit-only, even if the old worker eventually returns.
+            self.detached = true;
         }
+    }
+
+    pub fn shutdown(&mut self) {
+        self.shutdown_until(Instant::now() + Duration::from_secs(2));
+    }
+
+    fn shutdown_until(&mut self, deadline: Instant) {
+        self.stop();
+        while !self.detached && self.poll() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            thread::sleep(left.min(Duration::from_millis(10)));
+        }
+        self.detach_worker();
     }
 }
 impl Drop for Session {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
+        self.stop();
     }
 }
 fn set_status(status: &Mutex<String>, message: String) {
@@ -216,28 +345,73 @@ fn update_configuration(
 
 fn run_audio(
     options: Options,
-    stop: &AtomicBool,
+    run: &Arc<RunControl>,
     status: &Mutex<String>,
     info: &Mutex<AudioInfo>,
     log: &Mutex<AudioLog>,
     logging: &AtomicBool,
     mute: Arc<Mute>,
 ) -> Result<(), Box<dyn Error>> {
+    struct CloseOnExit<'a>(&'a RunControl);
+    impl Drop for CloseOnExit<'_> {
+        fn drop(&mut self) {
+            self.0.stop();
+        }
+    }
+    let _close = CloseOnExit(run);
+    if !run.allow_opening_call() {
+        info.lock().unwrap().phase = "stopped";
+        return Ok(());
+    }
     let kind = backend::resolve(options.backend);
     #[cfg(all(windows, feature = "asio"))]
-    let _apartment = if kind == backend::BackendKind::Asio {
+    let apartment = if kind == backend::BackendKind::Asio {
         Some(ComApartment::initialize()?)
     } else {
         None
     };
+    let state = StreamState {
+        status,
+        info,
+        log,
+        logging,
+    };
+    let result = run_native(&options, run, state, mute, kind);
+    #[cfg(all(windows, feature = "asio"))]
+    if run.native_retained() {
+        std::mem::forget(apartment);
+    }
+    result
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct StreamState<'a> {
+    pub(crate) status: &'a Mutex<String>,
+    pub(crate) info: &'a Mutex<AudioInfo>,
+    pub(crate) log: &'a Mutex<AudioLog>,
+    pub(crate) logging: &'a AtomicBool,
+}
+
+fn run_native(
+    options: &Options,
+    run: &Arc<RunControl>,
+    state: StreamState<'_>,
+    mute: Arc<Mute>,
+    kind: backend::BackendKind,
+) -> Result<(), Box<dyn Error>> {
+    let StreamState { status, info, .. } = state;
     let mut backend =
         backend::select_with_sample_rate(kind, &options.output_device, options.sample_rate)?;
     backend.set_preview_device(&options.preview_device)?;
-    let routing = backend::ChannelRouting::from(&options);
+    let routing = backend::ChannelRouting::from(options);
+    if !run.allow_opening_call() {
+        info.lock().unwrap().phase = "stopped";
+        return Ok(());
+    }
     if options.inspect {
         let inspection =
-            backend.inspect_configuration(&options.device, options.frames, &routing)?;
-        update_configuration(info, &inspection.configuration, &options, "inspected", kind);
+            backend.inspect_configuration(&options.device, options.frames, &routing, run)?;
+        update_configuration(info, &inspection.configuration, options, "inspected", kind);
         set_status(
             status,
             format!(
@@ -247,109 +421,161 @@ fn run_audio(
         );
         return Ok(());
     }
-    // Cancellation before or during driver initialization must not start playback afterward.
-    if stop.load(Ordering::Acquire) {
-        info.lock().unwrap().phase = "stopped";
-        set_status(status, "Stopped before playback.".into());
-        return Ok(());
-    }
+    // The engine owner stays outside the unwind boundary until explicit quiesce.
     let mut engine = backend.open(
         &options.device,
         options.frames,
         &routing,
-        DspSettings::from(&options),
+        options.into(),
         mute,
+        run.clone(),
     )?;
-    let configuration = engine.configuration();
-    update_configuration(info, &configuration, &options, "opening", kind);
-    let format_details = |details: &str| {
-        format!(
-            "Device: {}\n{details}\nPitch algorithm: {}",
-            configuration.device,
-            options.pitch.algorithm.name()
-        )
-    };
-    let mut stream_details = engine.details();
-    let mut details = format_details(&stream_details);
-    set_status(status, details.clone());
-    if stop.load(Ordering::Acquire) {
-        info.lock().unwrap().phase = "stopped";
-        set_status(status, format!("Stopped before playback.\n{details}"));
-        return Ok(());
-    }
-    if kind != backend::BackendKind::Cpal {
-        crate::spectrum::set_sample_rate(options.sample_rate);
-    }
-    engine.start()?;
-    let (input, output) = engine.latency_ms()?;
-    {
-        let mut info = info.lock().unwrap();
-        info.phase = "running";
-        info.dsp_ms = Some(
-            options.pitch.active_latency(options.voice_enabled) as f64 * 1000.0
-                / configuration.sample_rate,
-        );
-        info.input_latency_ms = input;
-        info.output_latency_ms = output;
-    }
+    run_stream(engine.as_mut(), options, run, state, kind)
+}
+
+pub(crate) fn run_stream(
+    engine: &mut dyn backend::AudioStream,
+    options: &Options,
+    run: &Arc<RunControl>,
+    state: StreamState<'_>,
+    kind: backend::BackendKind,
+) -> backend::Result<()> {
+    let StreamState {
+        status,
+        info,
+        log,
+        logging,
+    } = state;
     let started = Instant::now();
-    let mut last_progress = Instant::now();
-    let mut last_blocks = 0;
-    let result: Result<(), Box<dyn Error>> = (|| {
-        while !stop.load(Ordering::Acquire) {
+    let running = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<(), Box<dyn Error>> {
+        let config = engine.configuration();
+        update_configuration(info, &config, options, "opening", kind);
+        if !run.allow_opening_call() {
+            return Ok(());
+        }
+        if kind != backend::BackendKind::Cpal {
+            crate::spectrum::set_sample_rate(options.sample_rate);
+        }
+        engine.start()?;
+        if !run.allow_opening_call() {
+            // A stopped or faulted start cannot proceed to a native latency call.
             engine.check_events()?;
-            let current_details = engine.details();
-            if current_details != stream_details {
-                stream_details = current_details;
-                details = format_details(&stream_details);
+            return Ok(());
+        }
+        let (input, output) = engine.latency_ms()?;
+        engine.check_events()?;
+        update_dsp_info(run, info);
+        if !run.publish_running(|| {
+            let mut snapshot = info.lock().unwrap();
+            snapshot.input_latency_ms = input;
+            snapshot.output_latency_ms = output;
+        }) {
+            engine.check_events()?;
+            return Ok(());
+        }
+        let mut last_progress = run.deadline_now();
+        let mut last_blocks = 0;
+        let mut shown = String::new();
+        loop {
+            engine.check_events()?;
+            if let Some(error) = run.maintain(false, None) {
+                return Err(error.into());
+            }
+            update_dsp_info(run, info);
+            if run.closed() {
+                return Ok(());
+            }
+            let mut details = engine.details();
+            if let Some((revision, rate, metadata)) = run.metadata() {
+                details.push_str(&format!("\nDSP revision {revision} / {} / voice {} / {:.3} ms active (wet={} samples, neutral={} samples); measured round trip unavailable",
+                    metadata.algorithm, metadata.voice_enabled, metadata.active_samples as f64 * 1000.0 / rate as f64,
+                    metadata.wet_samples, metadata.neutral_samples));
+            }
+            if engine.latency_stale() {
+                info.lock().unwrap().latency_stale = true;
+                details.push_str("\nDriver latency changed; cached values have not been refreshed.");
+            }
+            if details != shown {
                 set_status(status, details.clone());
+                shown = details;
             }
             let blocks = engine.blocks();
+            let now = run.deadline_now();
             if blocks != last_blocks {
-                last_progress = Instant::now();
+                last_progress = now;
                 last_blocks = blocks;
             }
-            if last_progress.elapsed() > Duration::from_secs(2) {
+            if now - last_progress > Duration::from_secs(2) {
+                run.signals.fault();
                 return Err("No audio callbacks for 2 seconds".into());
             }
             if logging.load(Ordering::Acquire) {
-                let latency = engine.latency_ms();
-                let mut info = info.lock().unwrap();
                 *log.lock().unwrap() = AudioLog {
                     elapsed_seconds: Some(started.elapsed().as_secs_f64()),
                     telemetry: Some(engine.telemetry()),
                 };
-                if let Ok((input, output)) = latency {
-                    info.input_latency_ms = input;
-                    info.output_latency_ms = output;
-                }
             }
-            thread::sleep(Duration::from_millis(100));
+            thread::sleep(Duration::from_millis(10));
         }
-        Ok(())
-    })();
-    let stop_result = engine.stop();
-    info.lock().unwrap().phase = "stopped";
+    })).unwrap_or_else(|_| Err("Audio worker panicked".into()));
+    run.stop();
+    let stop = engine.stop();
+    let reason = running
+        .as_ref()
+        .err()
+        .or(stop.as_ref().err())
+        .map(ToString::to_string);
+    // Both backend stop implementations detach processing before returning,
+    // including an ASIO native stop failure. Native release is separate.
+    run.maintain(true, reason.as_deref());
+    engine.release_processing();
+    update_dsp_info(run, info);
     if logging.load(Ordering::Acquire) {
         *log.lock().unwrap() = AudioLog {
             elapsed_seconds: Some(started.elapsed().as_secs_f64()),
             telemetry: Some(engine.telemetry()),
         };
     }
-    let summary = format!(
-        "Stopped.\n{details}\n{}\n{}",
-        engine.latency_summary()?,
-        engine.summary()
-    );
-    set_status(status, summary);
-    result?;
-    stop_result?;
-    engine.check_events()?;
-    // A user cancelling immediately may stop before the first callback.
-    if engine.has_playback() {
-        engine.check_test_result()?;
+    let summary = engine.summary();
+    // Publish the fault and final processing result before optional native I/O.
+    if let Some(reason) = &reason {
+        info.lock().unwrap().error = Some(reason.clone());
     }
-    Ok(())
+    set_status(
+        status,
+        format!("{}\n{summary}", reason.as_deref().unwrap_or("Stopped.")),
+    );
+    let test = if engine.has_playback() {
+        engine.check_test_result()
+    } else {
+        Ok(())
+    };
+    let latency = if stop.is_ok() {
+        engine
+            .latency_summary()
+            .unwrap_or_else(|error| format!("Driver latency unavailable: {error}"))
+    } else {
+        "Driver latency unavailable: native stop failed".into()
+    };
+    set_status(
+        status,
+        format!(
+            "{}\n{summary}\n{latency}",
+            reason.as_deref().unwrap_or("Stopped.")
+        ),
+    );
+    let release = engine.release();
+    info.lock().unwrap().phase = "stopped";
+    running.and(stop).and(release).and(test)
+}
+
+fn update_dsp_info(run: &RunControl, info: &Mutex<AudioInfo>) {
+    if let Some((revision, rate, metadata)) = run.metadata() {
+        let mut snapshot = info.lock().unwrap();
+        snapshot.dsp_revision = Some(revision);
+        snapshot.pitch_algorithm = Some(metadata.algorithm);
+        snapshot.dsp_ms = Some(metadata.active_samples as f64 * 1000.0 / rate as f64);
+    }
 }
 
 #[cfg(test)]
@@ -368,6 +594,103 @@ mod tests {
         .join()
         .unwrap();
     }
+    struct PausedStart {
+        entered: std::sync::mpsc::SyncSender<()>,
+        resume: std::sync::mpsc::Receiver<()>,
+        calls: Vec<&'static str>,
+    }
+
+    impl backend::AudioStream for PausedStart {
+        fn start(&mut self) -> backend::Result<()> {
+            self.calls.push("start");
+            self.entered.send(()).unwrap();
+            self.resume.recv().unwrap();
+            Ok(())
+        }
+        fn stop(&mut self) -> backend::Result<()> {
+            self.calls.push("stop");
+            Ok(())
+        }
+        fn release(&mut self) -> backend::Result<()> {
+            self.calls.push("release");
+            Ok(())
+        }
+        fn configuration(&self) -> backend::AudioConfiguration {
+            backend::AudioConfiguration {
+                device: "fake".into(),
+                output_device: "fake".into(),
+                sample_rate: 48_000.0,
+                inputs: 1,
+                outputs: 1,
+            }
+        }
+        fn latency_ms(&self) -> backend::Result<(Option<f64>, Option<f64>)> {
+            panic!("Stop won before latency acquisition")
+        }
+        fn latency_summary(&self) -> backend::Result<String> {
+            Ok(String::new())
+        }
+        fn telemetry(&self) -> backend::AudioTelemetry {
+            backend::AudioTelemetry::default()
+        }
+        fn blocks(&self) -> u64 {
+            0
+        }
+        fn details(&self) -> String {
+            String::new()
+        }
+        fn summary(&self) -> String {
+            String::new()
+        }
+        fn check_events(&self) -> backend::Result<()> {
+            Ok(())
+        }
+        fn check_test_result(&self) -> backend::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn stop_closes_opening_before_a_permitted_blocking_driver_call_returns() {
+        let mut session = Session::new();
+        let options = Options::default();
+        let run = RunControl::new(&options).unwrap();
+        session.run = Some(run.clone());
+        let worker_info = session.info.clone();
+        let (entered, wait_start) = std::sync::mpsc::sync_channel(0);
+        let (resume_call, resume) = std::sync::mpsc::sync_channel(0);
+        let worker = thread::spawn(move || {
+            let mut engine = PausedStart {
+                entered,
+                resume,
+                calls: Vec::new(),
+            };
+            run_stream(
+                &mut engine,
+                &options,
+                &run,
+                StreamState {
+                    status: &Mutex::new(String::new()),
+                    info: &worker_info,
+                    log: &Mutex::new(AudioLog::default()),
+                    logging: &AtomicBool::new(false),
+                },
+                backend::BackendKind::Cpal,
+            )
+            .unwrap();
+            run.ended();
+            engine.calls
+        });
+        wait_start.recv().unwrap();
+        assert_eq!(session.info().phase, "opening");
+        session.stop();
+        assert_eq!(session.info().phase, "stopping");
+        assert!(session.snapshot().1.is_none());
+        resume_call.send(()).unwrap();
+        assert_eq!(worker.join().unwrap(), ["start", "stop", "release"]);
+        assert_eq!(session.info().phase, "stopped");
+    }
+
     #[test]
     fn status_uses_opened_devices_and_keeps_requested_period_separate() {
         let options = Options::parse(
@@ -425,9 +748,10 @@ mod tests {
     #[test]
     fn stop_and_shutdown_join_worker_without_audio_hardware() {
         let mut session = Session::new();
-        let stop = Arc::clone(&session.stop);
+        let run = RunControl::new(&Options::default()).unwrap();
+        session.run = Some(run.clone());
         session.worker = Some(thread::spawn(move || {
-            while !stop.load(Ordering::Acquire) {
+            while !run.closed() {
                 thread::yield_now();
             }
         }));
@@ -439,19 +763,176 @@ mod tests {
         assert!(!session.poll());
     }
     #[test]
-    fn completed_worker_can_be_reaped_and_panics_are_reported() {
+    fn final_ack_and_fault_survive_a_failed_native_latency_summary() {
+        use crate::live_dsp::{LiveDsp, NativePath, Route};
+        use std::cell::{Cell, RefCell};
+
+        struct FailedLatency {
+            run: Arc<RunControl>,
+            runtime: RefCell<LiveDsp>,
+            checked: Cell<bool>,
+            released: bool,
+        }
+        impl backend::AudioStream for FailedLatency {
+            fn start(&mut self) -> backend::Result<()> {
+                Ok(())
+            }
+            fn stop(&mut self) -> backend::Result<()> {
+                Ok(())
+            }
+            fn release(&mut self) -> backend::Result<()> {
+                self.released = true;
+                Ok(())
+            }
+            fn blocks(&self) -> u64 {
+                0
+            }
+            fn configuration(&self) -> backend::AudioConfiguration {
+                backend::AudioConfiguration {
+                    device: "fake ASIO".into(),
+                    output_device: "fake ASIO".into(),
+                    sample_rate: 48_000.0,
+                    inputs: 1,
+                    outputs: 1,
+                }
+            }
+            fn details(&self) -> String {
+                String::new()
+            }
+            fn telemetry(&self) -> backend::AudioTelemetry {
+                backend::AudioTelemetry::default()
+            }
+            fn latency_ms(&self) -> backend::Result<(Option<f64>, Option<f64>)> {
+                Ok((None, None))
+            }
+            fn summary(&self) -> String {
+                "final".into()
+            }
+            fn latency_summary(&self) -> backend::Result<String> {
+                let (result, terminal) = self.run.apply_result(1).unwrap();
+                assert!(terminal && result.applied);
+                assert_eq!(self.run.metadata().unwrap().0, 1);
+                Err("native latency query failed".into())
+            }
+            fn check_events(&self) -> backend::Result<()> {
+                if !self.checked.replace(true) {
+                    return Ok(());
+                }
+                let mut candidate = DspSettings::from(&Options::default());
+                candidate.pitch.semitones = 3.0;
+                self.run.test_publish(candidate);
+                let mut dsp = self.runtime.borrow_mut();
+                assert!(dsp.begin_callback());
+                dsp.process(
+                    &[0.25; 145],
+                    &mut [0.0; 145],
+                    &mut [0.0; 145],
+                    crate::audio::preserve_sample,
+                )
+                .unwrap();
+                self.run.signals.fault();
+                Err("native processing fault".into())
+            }
+            fn check_test_result(&self) -> backend::Result<()> {
+                Ok(())
+            }
+        }
+
+        let options = Options {
+            backend: backend::BackendKind::Asio,
+            ..Options::default()
+        };
+        let run = RunControl::new(&options).unwrap();
+        let path = NativePath {
+            format: "i32",
+            rate: 48_000,
+            frames: Some((512, 512)),
+        };
+        let route = Route {
+            backend: options.backend,
+            input: path,
+            main: path,
+            preview: None,
+        };
+        let runtime = run
+            .configure((&options).into(), 48_000, route, Mute::shared())
+            .unwrap();
+        let mut engine = FailedLatency {
+            run: run.clone(),
+            runtime: RefCell::new(runtime),
+            checked: Cell::new(false),
+            released: false,
+        };
+        let info = Mutex::new(AudioInfo::default());
+        let status = Mutex::new(String::new());
+        let result = run_stream(
+            &mut engine,
+            &options,
+            &run,
+            StreamState {
+                status: &status,
+                info: &info,
+                log: &Mutex::new(AudioLog::default()),
+                logging: &AtomicBool::new(false),
+            },
+            options.backend,
+        );
+        assert_eq!(result.unwrap_err().to_string(), "native processing fault");
+        let info = info.into_inner().unwrap();
+        assert_eq!(info.dsp_revision, Some(1));
+        assert_eq!(info.error.as_deref(), Some("native processing fault"));
+        assert!(status
+            .into_inner()
+            .unwrap()
+            .contains("native latency query failed"));
+        assert!(engine.released);
+    }
+
+    #[test]
+    fn timed_out_shutdown_detaches_and_permanently_excludes_start_and_inspect() {
         let mut session = Session::new();
-        let worker = thread::spawn(|| panic!("test worker failure"));
+        let options = Options::default();
+        let run = RunControl::new(&options).unwrap();
+        let (stopping, reached_stop) = std::sync::mpsc::sync_channel(0);
+        let (resume, release) = std::sync::mpsc::sync_channel(0);
+        let (done, released) = std::sync::mpsc::sync_channel(0);
+        session
+            .start_worker(options.clone(), run, move |_, run, _| {
+                while !run.closed() {
+                    thread::yield_now();
+                }
+                stopping.send(()).unwrap();
+                release.recv().unwrap();
+                done.send(()).unwrap();
+                Ok(())
+            })
+            .unwrap();
+
+        session.stop();
+        reached_stop.recv_timeout(Duration::from_secs(1)).unwrap();
+        let before = Instant::now();
+        session.shutdown_until(before + Duration::from_millis(10));
+        assert!(before.elapsed() < Duration::from_secs(1));
+        assert!(session.detached && session.worker.is_none());
+        assert!(session.start(options.clone()).is_err());
+        assert!(session
+            .start(Options {
+                inspect: true,
+                ..options
+            })
+            .is_err());
+        resume.send(()).unwrap();
+        released.recv_timeout(Duration::from_secs(1)).unwrap();
+    }
+
+    #[test]
+    fn completed_worker_can_be_reaped() {
+        let mut session = Session::new();
+        let worker = thread::spawn(|| {});
         while !worker.is_finished() {
             thread::yield_now();
         }
         session.worker = Some(worker);
         assert!(!session.poll());
-        assert!(session.status().contains("panicked"));
-        assert_eq!(session.info().phase, "error");
-        assert_eq!(
-            session.info().error.as_deref(),
-            Some("Audio worker panicked")
-        );
     }
 }

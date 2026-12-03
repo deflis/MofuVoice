@@ -423,21 +423,28 @@ fn decode(text: &str) -> Result<SavedSettings, Box<dyn Error>> {
     })
 }
 
-fn default_settings() -> Result<SavedSettings, Box<dyn Error>> {
+pub(crate) fn default_settings() -> Result<SavedSettings, Box<dyn Error>> {
     Ok(SavedSettings {
         options: Options::parse_gui(Vec::new())?,
         ui: UiPreferences::default(),
     })
 }
 
-/// Loads `path`, or defaults when the file is missing. Corrupt files fail.
-pub(crate) fn load(path: &Path) -> Result<SavedSettings, Box<dyn Error>> {
+pub(crate) fn load_existing(path: &Path) -> Result<Option<SavedSettings>, Box<dyn Error>> {
     match fs::read_to_string(path) {
-        Ok(text) => decode(&text).map_err(|error| {
+        Ok(text) => decode(&text).map(Some).map_err(|error| {
             format!("Cannot read GUI settings '{}': {error}", path.display()).into()
         }),
-        Err(error) if error.kind() == ErrorKind::NotFound => default_settings(),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
         Err(error) => Err(format!("Cannot read GUI settings '{}': {error}", path.display()).into()),
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn load(path: &Path) -> Result<SavedSettings, Box<dyn Error>> {
+    match load_existing(path)? {
+        Some(settings) => Ok(settings),
+        None => default_settings(),
     }
 }
 

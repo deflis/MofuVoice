@@ -49,6 +49,16 @@ impl RateConverter {
         }
     }
 
+    pub(crate) fn next_input_output_count(&self) -> usize {
+        if self.input_rate == self.output_rate {
+            return 1;
+        }
+        let limit = (u128::from(self.written) + 1) * u128::from(self.output_rate);
+        limit
+            .saturating_sub(u128::from(self.next))
+            .div_ceil(u128::from(self.input_rate)) as usize
+    }
+
     pub fn push(&mut self, sample: f64, mut emit: impl FnMut(f64)) {
         if self.input_rate == self.output_rate {
             emit(sample);

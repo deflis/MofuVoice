@@ -27,11 +27,11 @@ pub(super) fn render(
             .child(
                 Button::new(SharedString::from(format!("stage-{}", section.id())))
                     .label(format!("↓  {}", t(section.label())))
-                    .disabled(model.shutting_down())
+                    .disabled(model.dsp_locked())
                     .on_click(cx.listener(move |v, _, _, cx| {
                         let mut changed = false;
                         v.model.update(cx, |m, cx| {
-                            if !m.shutting_down() && m.preferences.section != section {
+                            if !m.dsp_locked() && m.preferences.section != section {
                                 m.preferences.section = section;
                                 m.quit_save_failed = false;
                                 changed = true;
@@ -73,7 +73,7 @@ pub(super) fn render(
                 Button::new(SharedString::from(format!("overview:{}", field.id())))
                     .label(t(label))
                     .selected(enabled)
-                    .disabled(model.locked() || view.pending())
+                    .disabled(model.dsp_locked())
                     .on_click(cx.listener(move |v, _, window, cx| {
                         v.set_toggle(field, !enabled, window, cx)
                     })),

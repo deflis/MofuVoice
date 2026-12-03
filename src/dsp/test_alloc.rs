@@ -4,7 +4,8 @@ use std::cell::Cell;
 struct CountingAllocator;
 
 thread_local! {
-    pub(super) static COUNT: Cell<Option<usize>> = const { Cell::new(None) };
+    pub(crate) static COUNT: Cell<Option<usize>> = const { Cell::new(None) };
+    pub(crate) static DEALLOCATIONS: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
 fn record_allocation() {
@@ -23,6 +24,11 @@ unsafe impl GlobalAlloc for CountingAllocator {
     }
 
     unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        let _ = DEALLOCATIONS.try_with(|count| {
+            if let Some(value) = count.get() {
+                count.set(Some(value + 1));
+            }
+        });
         unsafe { System.dealloc(pointer, layout) }
     }
 

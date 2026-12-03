@@ -44,8 +44,9 @@ fn main() -> Result<(), Box<dyn Error>> {
 
 fn run_audio(backend: &dyn backend::AudioBackend, options: &cli::Options) -> backend::Result<()> {
     let routing = backend::ChannelRouting::from(options);
+    let run = mofu_voice::live_dsp::RunControl::new(options)?;
     if options.inspect {
-        let details = backend.inspect(&options.device, options.frames, &routing)?;
+        let details = backend.inspect(&options.device, options.frames, &routing, &run)?;
         println!(
             "Selected: {}\n{details}",
             if options.device.is_empty() {
@@ -66,6 +67,7 @@ fn run_audio(backend: &dyn backend::AudioBackend, options: &cli::Options) -> bac
         &routing,
         DspSettings::from(options),
         mofu_voice::mute::Mute::shared(),
+        run,
     )?;
     if backend::resolve(options.backend) != backend::BackendKind::Cpal {
         mofu_voice::spectrum::set_sample_rate(options.sample_rate);
@@ -195,12 +197,13 @@ fn run_audio(backend: &dyn backend::AudioBackend, options: &cli::Options) -> bac
         Ok(())
     })();
     let stop_result = engine.stop();
+    engine.release_processing();
     engine.report();
-    result?;
-    stop_result?;
-    engine.check_events()?;
-    engine.check_test_result()?;
-    Ok(())
+    let checked = engine
+        .check_events()
+        .and_then(|()| engine.check_test_result());
+    let released = engine.release();
+    result.and(stop_result).and(checked).and(released)
 }
 
 #[cfg(test)]
@@ -219,6 +222,7 @@ mod tests {
             _: &str,
             _: u32,
             _: &backend::ChannelRouting,
+            _: &mofu_voice::live_dsp::RunControl,
         ) -> backend::Result<backend::AudioInspection> {
             Err("preview device unavailable during inspection".into())
         }
@@ -230,6 +234,7 @@ mod tests {
             _: &backend::ChannelRouting,
             _: DspSettings,
             _: std::sync::Arc<mofu_voice::mute::Mute>,
+            _: std::sync::Arc<mofu_voice::live_dsp::RunControl>,
         ) -> backend::Result<Box<dyn backend::AudioStream>> {
             // Stop before playback and prove the CLI reached the primary open.
             Err("primary open reached".into())

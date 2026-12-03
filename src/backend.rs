@@ -4,6 +4,16 @@ use std::{error::Error, sync::Arc};
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
+#[derive(Debug)]
+pub(crate) struct OpeningCancelled;
+
+impl std::fmt::Display for OpeningCancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Audio opening was cancelled")
+    }
+}
+impl Error for OpeningCancelled {}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AudioTelemetry {
     pub blocks: u64,
@@ -98,6 +108,15 @@ pub struct AudioInspection {
 pub trait AudioStream {
     fn start(&mut self) -> Result<()>;
     fn stop(&mut self) -> Result<()>;
+    /// Discard runtime storage after stop has detached all processing callbacks.
+    fn release_processing(&mut self) {}
+    /// Called after processing is detached and the final DSP result is recorded.
+    fn release(&mut self) -> Result<()> {
+        Ok(())
+    }
+    fn latency_stale(&self) -> bool {
+        false
+    }
     fn blocks(&self) -> u64;
     fn has_playback(&self) -> bool {
         self.blocks() > 0
@@ -132,7 +151,11 @@ pub trait AudioBackend {
     fn output_device_names(&self) -> Result<Vec<String>> {
         Ok(Vec::new())
     }
-    fn supported_sample_rates(&self, _name: &str) -> Result<DeviceSampleRates> {
+    fn supported_sample_rates(
+        &self,
+        _name: &str,
+        _run: &crate::live_dsp::RunControl,
+    ) -> Result<DeviceSampleRates> {
         Err("This backend cannot query supported sample rates".into())
     }
     fn inspect_configuration(
@@ -140,9 +163,18 @@ pub trait AudioBackend {
         name: &str,
         frames: u32,
         routing: &ChannelRouting,
+        run: &crate::live_dsp::RunControl,
     ) -> Result<AudioInspection>;
-    fn inspect(&self, name: &str, frames: u32, routing: &ChannelRouting) -> Result<String> {
-        Ok(self.inspect_configuration(name, frames, routing)?.details)
+    fn inspect(
+        &self,
+        name: &str,
+        frames: u32,
+        routing: &ChannelRouting,
+        run: &crate::live_dsp::RunControl,
+    ) -> Result<String> {
+        Ok(self
+            .inspect_configuration(name, frames, routing, run)?
+            .details)
     }
     fn open(
         &self,
@@ -151,6 +183,7 @@ pub trait AudioBackend {
         routing: &ChannelRouting,
         dsp: DspSettings,
         mute: Arc<Mute>,
+        run: Arc<crate::live_dsp::RunControl>,
     ) -> Result<Box<dyn AudioStream>>;
 }
 
@@ -272,26 +305,35 @@ fn load_driver(name: &str) -> Result<asio_sys::Driver> {
 
 #[cfg(all(windows, feature = "asio"))]
 impl AudioBackend for AsioBackend {
-    fn supported_sample_rates(&self, name: &str) -> Result<DeviceSampleRates> {
+    fn supported_sample_rates(
+        &self,
+        name: &str,
+        run: &crate::live_dsp::RunControl,
+    ) -> Result<DeviceSampleRates> {
+        let owner = crate::asio::EngineOwner::try_acquire()?;
         let driver = load_driver(name)?;
-        let rates = crate::asio::supported_sample_rates(&driver)?;
-        let channels = driver.channels()?;
-        if !(1..=512).contains(&channels.ins) || !(1..=512).contains(&channels.outs) {
-            return Err("ASIO requires 1..512 input and output channels".into());
-        }
-        Ok(DeviceSampleRates {
-            channels: rates
-                .iter()
-                .map(|&sample_rate| DeviceChannels {
-                    sample_rate,
-                    input: channels.ins as usize,
-                    output: channels.outs as usize,
-                })
-                .collect(),
-            input: rates.clone(),
-            output: rates.clone(),
-            common: rates,
-        })
+        let discovered = (|| {
+            let rates = crate::asio::supported_sample_rates(&driver)?;
+            let channels = driver.channels()?;
+            if !(1..=512).contains(&channels.ins) || !(1..=512).contains(&channels.outs) {
+                return Err("ASIO requires 1..512 input and output channels".into());
+            }
+            Ok(DeviceSampleRates {
+                channels: rates
+                    .iter()
+                    .map(|&sample_rate| DeviceChannels {
+                        sample_rate,
+                        input: channels.ins as usize,
+                        output: channels.outs as usize,
+                    })
+                    .collect(),
+                input: rates.clone(),
+                output: rates.clone(),
+                common: rates,
+            })
+        })();
+        run.stop();
+        crate::asio::release_unstarted(driver, owner, run).and(discovered)
     }
     fn device_names(&self) -> Result<Vec<String>> {
         Ok(asio_sys::Asio::new().driver_names())
@@ -301,23 +343,31 @@ impl AudioBackend for AsioBackend {
         name: &str,
         frames: u32,
         routing: &ChannelRouting,
+        run: &crate::live_dsp::RunControl,
     ) -> Result<AudioInspection> {
+        let owner = crate::asio::EngineOwner::try_acquire()?;
         let driver = load_driver(name)?;
-        let config = crate::asio::Configuration::query(&driver)?;
-        config.validate_rate(frames, self.sample_rate)?;
-        let mut configuration = config.audio_configuration();
-        routing.validate(configuration.inputs, configuration.outputs)?;
-        configuration.device = name.to_string();
-        configuration.output_device = name.to_string();
-        Ok(AudioInspection {
-            configuration,
-            details: format!(
-                "{}; input {} -> outputs {:?}",
-                config.summary(),
-                routing.input_channel,
-                routing.output_channels
-            ),
-        })
+        let inspected = (|| {
+            let config = crate::asio::Configuration::query(&driver)?;
+            config.validate_rate(frames, self.sample_rate)?;
+            let mut configuration = config.audio_configuration();
+            routing.validate(configuration.inputs, configuration.outputs)?;
+            configuration.device = name.to_string();
+            configuration.output_device = name.to_string();
+            Ok(AudioInspection {
+                configuration,
+                details: format!(
+                    "{}; input {} -> outputs {:?}",
+                    config.summary(),
+                    routing.input_channel,
+                    routing.output_channels
+                ),
+            })
+        })();
+        run.inspection_finished();
+        run.stop();
+        let released = crate::asio::release_unstarted(driver, owner, run);
+        released.and(inspected)
     }
     fn open(
         &self,
@@ -326,17 +376,21 @@ impl AudioBackend for AsioBackend {
         routing: &ChannelRouting,
         dsp: DspSettings,
         mute: Arc<Mute>,
+        run: Arc<crate::live_dsp::RunControl>,
     ) -> Result<Box<dyn AudioStream>> {
+        let owner = crate::asio::EngineOwner::try_acquire()?;
         let driver = load_driver(name)?;
-        let config = crate::asio::Configuration::query(&driver)?;
         let mut engine = crate::asio::Engine::open_with_sample_rate(
             driver,
-            config,
-            frames,
-            routing,
-            dsp,
-            mute,
-            self.sample_rate,
+            owner,
+            crate::asio::OpenConfig {
+                frames,
+                rate: self.sample_rate,
+                routing,
+                dsp,
+                mute,
+            },
+            run,
         )?;
         engine.set_device_name(name);
         Ok(Box::new(engine))
