@@ -40,6 +40,54 @@ impl Render for MainView {
         } else {
             m.error.clone()
         };
+        let palette = crate::gui::theme::palette(cx);
+        let (status_label, status_color) = if m.shutting_down() {
+            (t("終了中"), palette.secondary)
+        } else if m.info.phase == "running" {
+            if m.muted {
+                (t("ミュート中"), palette.warning)
+            } else {
+                (
+                    t(crate::gui::model::phase_label(m.info.phase)),
+                    palette.accent,
+                )
+            }
+        } else if !error_text.is_empty() {
+            (t("エラー"), palette.danger)
+        } else {
+            (
+                t(crate::gui::model::phase_label(m.info.phase)),
+                palette.secondary,
+            )
+        };
+        let status_badge = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .rounded(px(999.))
+            .bg(palette.raised)
+            .border_1()
+            .border_color(status_color)
+            .text_size(px(12.))
+            .text_color(status_color)
+            .child(div().size(px(7.)).rounded(px(999.)).bg(status_color))
+            .child(status_label);
+
+        let transport_button = if m.active {
+            Button::new("stop-audio")
+                .label(t("音声を停止"))
+                .disabled(m.shutting_down())
+                .on_click(cx.listener(|v, _, _, cx| v.model.update(cx, |m, cx| m.stop(cx))))
+        } else {
+            Button::new("start-audio")
+                .primary()
+                .label(t("音声を開始"))
+                .disabled(!can_start)
+                .on_click(cx.listener(|v, _, _, cx| v.model.update(cx, |m, cx| m.start(false, cx))))
+        };
+
         layout::surface(cx)
             .id("main-content")
             .overflow_y_scroll()
@@ -48,87 +96,111 @@ impl Render for MainView {
                     .flex()
                     .justify_between()
                     .items_center()
+                    .gap_2()
                     .child(div().text_xl().child(t("もふボイス")))
                     .child(
-                        Button::new("language")
-                            .label(if m.preferences.language == Language::Ja {
-                                "English"
-                            } else {
-                                "日本語"
-                            })
-                            .disabled(m.dsp_locked())
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                v.model.update(cx, |m, cx| {
-                                    if m.dsp_locked() {
-                                        return;
-                                    }
-                                    m.preferences.language = m.preferences.language.toggle();
-                                    m.quit_save_failed = false;
-                                    cx.notify();
-                                })
-                            })),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Button::new("language")
+                                    .label(if m.preferences.language == Language::Ja {
+                                        "English"
+                                    } else {
+                                        "日本語"
+                                    })
+                                    .disabled(m.dsp_locked())
+                                    .on_click(cx.listener(|v, _, _, cx| {
+                                        v.model.update(cx, |m, cx| {
+                                            if m.dsp_locked() {
+                                                return;
+                                            }
+                                            m.preferences.language =
+                                                m.preferences.language.toggle();
+                                            m.quit_save_failed = false;
+                                            cx.notify();
+                                        })
+                                    })),
+                            )
+                            .child(
+                                Button::new("settings")
+                                    .label(t("設定"))
+                                    .disabled(m.shutting_down())
+                                    .on_click(cx.listener(|v, _, _, cx| {
+                                        v.model.update(cx, |m, cx| m.open_settings(None, cx))
+                                    })),
+                            ),
                     ),
             )
             .child(
                 div()
                     .flex()
+                    .flex_col()
                     .gap_3()
+                    .p_3()
+                    .rounded(px(8.))
+                    .bg(palette.surface)
+                    .border_1()
+                    .border_color(palette.border)
                     .child(
-                        Button::new("start-audio")
-                            .primary()
-                            .label(t("音声を開始"))
-                            .disabled(!can_start)
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                v.model.update(cx, |m, cx| m.start(false, cx))
-                            })),
-                    )
-                    .child(
-                        Button::new("stop-audio")
-                            .label(t("音声を停止"))
-                            .disabled(!m.active || m.shutting_down())
-                            .on_click(
-                                cx.listener(|v, _, _, cx| v.model.update(cx, |m, cx| m.stop(cx))),
+                        div()
+                            .flex()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .child(status_badge)
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(palette.muted)
+                                    .child(format!("{} {MUTE_HOTKEY_LABEL}", t("ミュート"))),
                             ),
                     )
                     .child(
-                        Button::new("mute-audio")
-                            .label(if m.muted {
-                                format!("{} ({MUTE_HOTKEY_LABEL})", t("ミュート解除"))
-                            } else {
-                                format!("{} ({MUTE_HOTKEY_LABEL})", t("ミュート"))
-                            })
-                            .disabled(m.shutting_down())
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                v.model.update(cx, |m, cx| m.toggle_mute(cx))
-                            })),
-                    )
-                    .child(
-                        Button::new("inspect-audio")
-                            .label(t("デバイスを検査"))
-                            .disabled(!can_start)
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                v.model.update(cx, |m, cx| m.start(true, cx))
-                            })),
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(div().flex_1().child(transport_button))
+                            .child(
+                                div().flex_1().child(
+                                    Button::new("mute-audio")
+                                        .label(if m.muted {
+                                            t("ミュート解除")
+                                        } else {
+                                            t("ミュート")
+                                        })
+                                        .disabled(m.shutting_down())
+                                        .on_click(cx.listener(|v, _, _, cx| {
+                                            v.model.update(cx, |m, cx| m.toggle_mute(cx))
+                                        })),
+                                ),
+                            ),
                     ),
             )
-            .when_some(m.hotkey_error.as_ref(), |body, error| {
-                body.child(
-                    div()
-                        .text_color(crate::gui::theme::palette(cx).danger)
-                        .child(error.clone()),
-                )
-            })
             .child(
                 div()
                     .flex()
                     .gap_2()
+                    .items_center()
                     .child(
-                        Button::new("voice-settings")
-                            .label(t("声を調整する"))
+                        div().flex_1().child(
+                            Button::new("voice-settings")
+                                .label(t("声を調整する"))
+                                .disabled(m.shutting_down())
+                                .on_click(cx.listener(|v, _, _, cx| {
+                                    v.model.update(cx, |m, cx| {
+                                        m.open_settings(Some(Section::Voice), cx)
+                                    })
+                                })),
+                        ),
+                    )
+                    .child(
+                        Button::new("spectrum")
+                            .label(t("スペアナ"))
                             .disabled(m.shutting_down())
                             .on_click(cx.listener(|v, _, _, cx| {
-                                v.model
-                                    .update(cx, |m, cx| m.open_settings(Some(Section::Voice), cx))
+                                v.model.update(cx, |m, cx| m.open_spectrum(cx))
                             })),
                     )
                     .child(
@@ -140,22 +212,55 @@ impl Render for MainView {
                             })),
                     )
                     .child(
-                        Button::new("spectrum")
-                            .label(t("スペアナ"))
-                            .disabled(m.shutting_down())
+                        Button::new("inspect-audio")
+                            .label(t("デバイスを検査"))
+                            .disabled(!can_start)
                             .on_click(cx.listener(|v, _, _, cx| {
-                                v.model.update(cx, |m, cx| m.open_spectrum(cx))
-                            })),
-                    )
-                    .child(
-                        Button::new("settings")
-                            .label(t("設定"))
-                            .disabled(m.shutting_down())
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                v.model.update(cx, |m, cx| m.open_settings(None, cx))
+                                v.model.update(cx, |m, cx| m.start(true, cx))
                             })),
                     ),
             )
+            .when_some(start_guidance, |body, message| {
+                body.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .p_2()
+                        .rounded(px(6.))
+                        .bg(palette.surface)
+                        .border_1()
+                        .border_color(palette.warning)
+                        .child(div().text_color(palette.warning).child(t(
+                            if unsaved_draft && m.info.phase == "running" {
+                                "未保存の DSP 設定があります"
+                            } else {
+                                message
+                            },
+                        )))
+                        .child(
+                            Button::new("device-settings")
+                                .label(t(if unsaved_draft {
+                                    "設定を確認する"
+                                } else {
+                                    "入力・出力デバイスを確認する"
+                                }))
+                                .disabled(m.shutting_down())
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    v.model.update(cx, |m, cx| {
+                                        m.open_settings(
+                                            Some(if unsaved_draft {
+                                                m.preferences.section
+                                            } else {
+                                                Section::Devices
+                                            }),
+                                            cx,
+                                        )
+                                    })
+                                })),
+                        ),
+                )
+            })
             .when(m.device_warning.is_some() && !unsaved_draft, |body| {
                 body.child(
                     Button::new("refresh-saved-devices")
@@ -166,17 +271,18 @@ impl Render for MainView {
                         })),
                 )
             })
-            .when_some(
-                m.info
-                    .dsp_ms
-                    .zip(m.info.pitch_algorithm)
-                    .zip(m.info.dsp_revision),
-                |body, ((ms, algorithm), revision)| {
-                    body.child(format!("{algorithm} · DSP {ms:.2} ms · r{revision}"))
-                },
-            )
             .when(!m.apply_notice.is_empty(), |body| {
-                body.child(m.apply_notice.clone())
+                body.child(
+                    div()
+                        .text_color(palette.secondary)
+                        .child(m.apply_notice.clone()),
+                )
+            })
+            .when_some(m.hotkey_error.as_ref(), |body, error| {
+                body.child(div().text_color(palette.danger).child(error.clone()))
+            })
+            .when(!error_text.is_empty(), |body| {
+                body.child(div().text_color(palette.danger).child(error_text))
             })
             .when(
                 m.quit_save_failed || (m.quit_requested && !m.closing && !m.quit_writing),
@@ -190,56 +296,11 @@ impl Render for MainView {
                     )
                 },
             )
-            .when_some(start_guidance, |body, message| {
-                body.child(t(if unsaved_draft && m.info.phase == "running" {
-                    "未保存の DSP 設定があります"
-                } else {
-                    message
-                }))
-                .child(
-                    Button::new("device-settings")
-                        .label(t(if unsaved_draft {
-                            "設定を確認する"
-                        } else {
-                            "入力・出力デバイスを確認する"
-                        }))
-                        .disabled(m.shutting_down())
-                        .on_click(cx.listener(move |v, _, _, cx| {
-                            v.model.update(cx, |m, cx| {
-                                m.open_settings(
-                                    Some(if unsaved_draft {
-                                        m.preferences.section
-                                    } else {
-                                        Section::Devices
-                                    }),
-                                    cx,
-                                )
-                            })
-                        })),
-                )
-            })
-            .child(div().child(format!(
-                "{} · {} Hz · {} frames",
-                t(if m.shutting_down() {
-                    "終了中"
-                } else {
-                    crate::gui::model::phase_label(m.info.phase)
-                }),
-                m.saved.sample_rate,
-                m.saved.frames
-            )))
-            .when(!error_text.is_empty(), |body| {
-                body.child(
-                    div()
-                        .text_color(crate::gui::theme::palette(cx).danger)
-                        .child(error_text),
-                )
-            })
     }
 }
 
 pub fn window_options() -> WindowOptions {
-    layout::window_options("もふボイス / MofuVoice", 560., 310., 420., 240.)
+    layout::window_options("もふボイス / MofuVoice", 480., 280., 420., 240.)
 }
 
 #[cfg(all(test, feature = "desktop-tests"))]
