@@ -47,6 +47,10 @@ depends = ["lint:all-features", "lint:core", "lint:cpal"]
 description = "Run CI-equivalent fmt and Clippy gates"
 depends = ["fmt:check", "lint"]
 
+[tasks."check:push"]
+description = "Fast pre-push gate: fmt plus primary all-features Clippy"
+depends = ["fmt:check", "lint:all-features"]
+
 [tasks."hooks:install"]
 description = "Configure Git to use repository hooks in .githooks"
 run = "git config core.hooksPath .githooks"
