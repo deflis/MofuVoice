@@ -318,7 +318,7 @@ impl SettingsView {
                         cx,
                     ))
                     .child(t(
-                        "声の太さ・明るさです。残響（リバーブ）とは別の調整です。",
+                        "声質の太さ・明るさを変えます（声の高さとは別に声色を整えられます）。",
                     ));
                 body = body.child(self.reset_button(
                     ResetTarget::Voice,
@@ -328,7 +328,7 @@ impl SettingsView {
                 ));
                 body = body.child(self.render_toggle(ToggleField::PreserveFormants, owner, cx));
                 if !self.draft.voice_enabled {
-                    body = body.child(t("バイパス中。変換量は保持されます。"));
+                    body = body.child(t("現在オフです（設定値はそのまま保持されます）。"));
                 }
             }
             Section::InputEq | Section::PreConversionEq | Section::PostConversionEq => {
@@ -345,13 +345,15 @@ impl SettingsView {
                         ));
                     }
                     body = body.child(self.detail_button(section, owner.clone(), cx));
+                } else {
+                    body = body.child(t("現在オフです（設定値はそのまま保持されます）。"));
                 }
                 if section == Section::InputEq {
                     body = body
-                        .child(div().border_t_1().pt_3().child(t("入力EQのハイパス（HPF）")))
+                        .child(div().border_t_1().pt_3().child(t("低域カット（ハイパスフィルター）")))
                         .child(self.render_toggle(ToggleField::RumbleFilter, owner, cx))
                         .child(t(
-                            "80 Hz以下の低域を抑え、マイクの吹かれ・振動ノイズを減らします。EQの帯域調整とは個別に切り替えられます。",
+                            "マイクの吹かれ音や机の振動ノイズを抑えます。入力EQとは個別にオン・オフできます。",
                         ));
                 }
             }
@@ -366,12 +368,17 @@ impl SettingsView {
                             window,
                             cx,
                         ))
+                        .child(t(
+                            "サ行が刺さるときは右へ、声がこもるときは左へ動かします。「さしすせそ」と話してオン・オフを聴き比べてみてください。",
+                        ))
                         .child(self.detail_button(section, owner, cx));
                     if self.deesser_custom() {
                         body = body.child(t(
-                            "詳細設定で調整した設定を使っています。ここでは抑える強さだけを変えます。",
+                            "詳細設定の調整値を使用中です（このスライダーでは最大減衰量だけが変わります）。",
                         ));
                     }
+                } else {
+                    body = body.child(t("現在オフです（設定値はそのまま保持されます）。"));
                 }
             }
             Section::NoiseGate | Section::AutoLevel | Section::PostCompressor => {
@@ -383,6 +390,8 @@ impl SettingsView {
                 body = body.child(self.render_toggle(toggle, owner.clone(), cx));
                 if self.draft.section_enabled(section) {
                     body = body.child(self.detail_button(section, owner, cx));
+                } else {
+                    body = body.child(t("現在オフです（設定値はそのまま保持されます）。"));
                 }
             }
             Section::Devices => {
@@ -416,7 +425,7 @@ impl SettingsView {
                         cx,
                     ));
                 if !self.draft.compressor_enabled {
-                    body = body.child(t("バイパス中。設定値は保持されます。"));
+                    body = body.child(t("現在オフです（設定値はそのまま保持されます）。"));
                 }
             }
             Section::Limiter => {
@@ -435,7 +444,7 @@ impl SettingsView {
                         cx,
                     ));
                 if !self.draft.limiter_enabled {
-                    body = body.child(t("バイパス中。設定値は保持されます。"));
+                    body = body.child(t("現在オフです（設定値はそのまま保持されます）。"));
                 }
             }
             Section::Dereverb => {
@@ -454,7 +463,7 @@ impl SettingsView {
                         cx,
                     ));
                 if !self.draft.dereverb_enabled {
-                    body = body.child(t("バイパス中。設定値は保持されます。"));
+                    body = body.child(t("現在オフです（設定値はそのまま保持されます）。"));
                 }
             }
             Section::Reverb => {
@@ -479,7 +488,7 @@ impl SettingsView {
                         cx,
                     ));
                 if !self.draft.reverb_enabled {
-                    body = body.child(t("バイパス中。設定値は保持されます。"));
+                    body = body.child(t("現在オフです（設定値はそのまま保持されます）。"));
                 }
             }
             Section::Overview => unreachable!("overview is rendered by overview::render"),

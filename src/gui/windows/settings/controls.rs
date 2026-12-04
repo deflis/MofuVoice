@@ -339,12 +339,14 @@ impl SettingsView {
 
     pub fn audio_start_block_reason(&self, saved: &Options) -> Option<&'static str> {
         match self.options() {
-            Ok(options) if options != *saved => Some("設定を保存してから音声を開始してください。"),
+            Ok(options) if options != *saved => {
+                Some("未保存の変更があります。設定を保存してから音声を開始してください。")
+            }
             Ok(_) => None,
             Err(error) if error.field == Some(ErrorField::SampleRate) => {
-                Some("選択したサンプリングレートには対応していません。")
+                Some("選択中のサンプルレートには対応していません。")
             }
-            Err(_) => Some("設定を保存してから音声を開始してください。"),
+            Err(_) => Some("未保存の変更があります。設定を保存してから音声を開始してください。"),
         }
     }
 
@@ -367,7 +369,7 @@ impl SettingsView {
         if resolved == BackendKind::Asio && !rates.common.contains(&options.sample_rate) {
             return Err(DraftError::for_field(
                 ErrorField::SampleRate,
-                "選択したサンプリングレートには対応していません。",
+                "選択中のサンプルレートには対応していません。",
             ));
         }
         Ok(())
@@ -719,7 +721,7 @@ impl SettingsView {
                     .parse::<f64>()
                     .ok()
                     .filter(|n| n.is_finite())
-                    .ok_or_else(|| "ピッチの値を入力してから単位を変更してください。".to_string())
+                    .ok_or_else(|| "声の高さの値を入力してから単位を変更してください。".to_string())
                     .and_then(crate::gui::draft::percent_to_semitones)
             }
         } else {
@@ -728,7 +730,7 @@ impl SettingsView {
                 .parse::<f64>()
                 .ok()
                 .filter(|n| n.is_finite())
-                .ok_or_else(|| "ピッチの値を入力してから単位を変更してください。".to_string())
+                .ok_or_else(|| "声の高さの値を入力してから単位を変更してください。".to_string())
                 .and_then(|n| {
                     crate::pitch::pitch_ratio(n)
                         .map(|_| n)

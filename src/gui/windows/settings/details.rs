@@ -123,29 +123,29 @@ impl SettingsView {
                         cx,
                     ));
                 }
-                if algorithm == PitchAlgorithm::Pvsola {
-                    body = body.child(model.text("PVSOLAのウィンドウ長は固定です。"));
-                } else if algorithm == PitchAlgorithm::AwSbLppsola {
-                    body = body.child(model.text("AW-SB-LPPSOLAのウィンドウ長は固定です。"));
+                if matches!(
+                    algorithm,
+                    PitchAlgorithm::Pvsola | PitchAlgorithm::AwSbLppsola
+                ) {
+                    body = body.child(model.text("この変換方式ではウィンドウ長は固定です。"));
                 } else if algorithm == PitchAlgorithm::StftAsym {
                     body = body
                         .child(self.render_select(SelectField::StftMode, cx))
-                        .child(self.render_number(NumberField::StftFormantStrength, FieldStyle::Number, window, cx))
-                        .child(model.text("48 kHz 専用。合成窓 512 サンプル、ホップ 128 サンプル固定。ライブ反映には検証済みの経路と設定が必要です。"));
+                        .child(self.render_number(
+                            NumberField::StftFormantStrength,
+                            FieldStyle::Number,
+                            window,
+                            cx,
+                        ))
+                        .child(model.text(
+                            "サンプルレート 48000 Hz 専用です（合成窓 512サンプル・ホップ 128サンプル固定）。設定変更の反映には音声の停止が必要です。",
+                        ));
                 }
             }
             Section::Deesser => {
-                if self.deesser_custom() {
-                    body = body.child(model.text(
-                        "詳細設定で調整した設定を使っています。ここでは抑える強さだけを変えます。",
-                    ));
-                }
                 body = body
                     .child(model.text(
-                        "まだ刺さるときは右へ。声がこもるときは左へ。「さしすせそ」と話し、オン・オフで聞き比べてください。",
-                    ))
-                    .child(model.text(
-                        "高域の音量と、音全体に対する高域の割合を検出し、高域だけを動的に減衰します。圧縮比は4:1、先読みはありません。",
+                        "サ行などの鋭い高域を検出し、その帯域だけを動的に抑えます（圧縮比 4:1・追加遅延なし）。",
                     ))
                     .child(self.render_number(
                         NumberField::DeesserFrequencyHz,
@@ -258,7 +258,7 @@ impl SettingsView {
                 let kind = EqKind::from_section(section).expect("EQ section");
                 let eq = self.draft.eq(kind);
                 body = body.child(model.text(
-                    "ピーキングEQです。帯域幅（Q値）が小さいほど広い帯域、大きいほど狭い帯域に効きます。",
+                    "ピーキングEQです。Q値が小さいほど広い帯域に、大きいほど狭い帯域に効きます。",
                 ));
                 for index in 0..eq.bands.len() {
                     for field in EqBandField::ALL {
@@ -284,14 +284,14 @@ impl SettingsView {
                 if let Ok(gains) = gains {
                     let headroom: f64 = gains.iter().map(|v| v.max(0.)).sum();
                     body = body.child(format!(
-                        "{} {:.1} dB",
-                        model.text("クリップ防止の出力調整："),
+                        "{}: {:.1} dB",
+                        model.text("クリップ防止の自動減衰"),
                         -headroom
                     ));
                 }
                 body = body.child(self.reset_button(
                     ResetTarget::Eq(kind),
-                    "EQの補正量を0に戻す",
+                    "ゲインと出力トリムを0に戻す",
                     owner.clone(),
                     cx,
                 ));
@@ -313,7 +313,7 @@ impl SettingsView {
                         )
                         .child(
                             Button::new("remove-band")
-                                .label(model.text("バンドを削除"))
+                                .label(model.text("末尾のバンドを削除"))
                                 .disabled(locked || count <= 1)
                                 .on_click(move |_, w, cx| {
                                     remove_owner

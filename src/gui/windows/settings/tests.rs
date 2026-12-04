@@ -784,7 +784,7 @@ fn normal_save_and_settings_close_persist_and_ack_via_the_session_worker(cx: &mu
             executor.advance_clock(Duration::from_millis(20));
             cx.run_until_parked();
             assert_eq!(run.metadata().unwrap().0, 1);
-            assert!(model.read_with(cx, |m, _| m.apply_notice.contains("transition in progress")));
+            assert!(model.read_with(cx, |m, _| m.apply_notice.contains("Applying changes")));
             assert_frozen(&model, &view, window, main, cx);
             assert!(runtime.begin_callback());
             runtime
@@ -815,10 +815,10 @@ fn normal_save_and_settings_close_persist_and_ack_via_the_session_worker(cx: &mu
         }
         if let Some(marked_file) = marked_file {
             assert_eq!(std::fs::read_to_string(&path).unwrap(), marked_file);
-            assert!(
-                model.read_with(cx, |m, _| m.apply_notice.contains("Saved for next start")
-                    && m.apply_notice.contains("Audio stopped."))
-            );
+            assert!(model.read_with(cx, |m, _| {
+                m.apply_notice.contains("Settings saved for next start.")
+                    && m.apply_notice.contains("Audio stopped.")
+            }));
         } else {
             run.stop();
             stopped.recv_timeout(Duration::from_secs(1)).unwrap();
@@ -2051,7 +2051,7 @@ fn missing_device_message_is_not_overwritten_by_rate_lookup_failure(cx: &mut Tes
     view.read_with(cx, |v, _| {
         assert_eq!(
             v.device_error,
-            "前回使った音声機器が見つかりません。入力・出力デバイスを確認してください。"
+            "設定された音声デバイスが見つかりません。接続とデバイス選択を確認してください。"
         );
     });
     cleanup(model, window, cx);
@@ -2304,7 +2304,7 @@ fn asio_unsupported_sample_rate_rejects_options(cx: &mut TestAppContext) {
     assert_eq!(error.field, Some(ErrorField::SampleRate));
     assert_eq!(
         model.read_with(cx, |m, cx| m.start_blocked_message(cx)),
-        Some("選択したサンプリングレートには対応していません。")
+        Some("選択中のサンプルレートには対応していません。")
     );
     assert!(model.read_with(cx, |m, cx| {
         m.has_unsaved_audio_draft(cx) && !m.can_start(cx)
@@ -2323,7 +2323,7 @@ fn asio_unsupported_sample_rate_rejects_options(cx: &mut TestAppContext) {
     });
     assert_eq!(
         model.read_with(cx, |m, cx| m.start_blocked_message(cx)),
-        Some("選択したサンプリングレートには対応していません。")
+        Some("選択中のサンプルレートには対応していません。")
     );
     view.update(cx, |v, cx| v.save(CloseTarget::Settings, cx));
     cx.run_until_parked();

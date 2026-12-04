@@ -167,18 +167,46 @@ impl Preferences {
         if let Some((prefix, label)) = key.split_once(" · ") {
             return format!("{prefix} · {}", self.text(label));
         }
-        static EN: OnceLock<BTreeMap<String, String>> = OnceLock::new();
         if self.language == Language::Ja {
             return key.into();
         }
-        EN.get_or_init(|| {
-            serde_json::from_str(include_str!("locales/en.json"))
-                .expect("embedded English translations")
-        })
-        .get(key)
-        .cloned()
-        .unwrap_or_else(|| key.into())
+        english_map()
+            .get(key)
+            .cloned()
+            .unwrap_or_else(|| key.into())
     }
+}
+
+pub fn pitch_algorithm_label(
+    algorithm: crate::pitch::PitchAlgorithm,
+    default_tag: bool,
+) -> &'static str {
+    use crate::pitch::PitchAlgorithm;
+    match algorithm {
+        PitchAlgorithm::PhaseLocked if default_tag => "位相ロック（標準）",
+        PitchAlgorithm::PhaseLocked => "位相ロック",
+        PitchAlgorithm::PvsolaSync => "スペクトル位相同期",
+        PitchAlgorithm::Pvsola => "PVSOLA",
+        PitchAlgorithm::TdPsola => "TD-PSOLA＋フェーズボコーダー",
+        PitchAlgorithm::TdPsolaResampled => "TD-PSOLA＋リサンプリング",
+        PitchAlgorithm::FdPsola => "FD-PSOLA",
+        PitchAlgorithm::AwSbLppsola => "AW-SB-LPPSOLA",
+        PitchAlgorithm::StftAsym => "非対称STFT",
+    }
+}
+
+pub fn pitch_algorithm_name_label(name: &str) -> &str {
+    crate::pitch::PitchAlgorithm::parse(name)
+        .map(|algorithm| pitch_algorithm_label(algorithm, false))
+        .unwrap_or(name)
+}
+
+fn english_map() -> &'static BTreeMap<String, String> {
+    static EN: OnceLock<BTreeMap<String, String>> = OnceLock::new();
+    EN.get_or_init(|| {
+        serde_json::from_str(include_str!("locales/en.json"))
+            .expect("embedded English translations")
+    })
 }
 
 #[cfg(test)]
@@ -201,5 +229,118 @@ mod tests {
         });
         assert_eq!(preferences.language, Language::Ja);
         assert_eq!(preferences.section, defaults.section);
+    }
+
+    #[test]
+    fn english_translations_cover_all_typed_ui_labels() {
+        use crate::{
+            backend::BackendKind,
+            gui::{
+                draft::{
+                    DeviceSlot, EqBandField, EqKind, GateThresholdMode, NumberField, PitchUnit,
+                    SelectField, ToggleField,
+                },
+                model::{phase_label, DeviceWarning},
+            },
+            pitch::PitchAlgorithm,
+        };
+
+        let en = Preferences {
+            language: Language::En,
+            section: Section::Voice,
+        };
+        let map = english_map();
+        assert!(!map.is_empty());
+        for (ja, translated) in map {
+            assert!(!ja.is_empty());
+            assert!(!translated.trim().is_empty(), "empty translation for {ja}");
+            assert!(
+                !translated
+                    .chars()
+                    .any(|c| ('\u{3040}'..='\u{30ff}').contains(&c)
+                        || ('\u{4e00}'..='\u{9fff}').contains(&c)),
+                "Japanese characters remained in English translation for {ja}: {translated}"
+            );
+        }
+
+        let mut keys: Vec<String> = Section::ALL.into_iter().map(|s| s.label().into()).collect();
+        for phase in [
+            "ready",
+            "opening",
+            "running",
+            "stopping",
+            "stopped",
+            "inspected",
+            "error",
+        ] {
+            keys.push(phase_label(phase).into());
+        }
+        keys.push(DeviceWarning::Unavailable.message().into());
+        keys.push(DeviceWarning::Missing.message().into());
+        for algorithm in PitchAlgorithm::ALL {
+            for default_tag in [false, true] {
+                keys.push(pitch_algorithm_label(algorithm, default_tag).into());
+            }
+        }
+        for unit in PitchUnit::ALL {
+            keys.push(unit.label().into());
+        }
+        for mode in GateThresholdMode::ALL {
+            keys.push(mode.label().into());
+        }
+        for field in EqBandField::ALL {
+            keys.push(field.label().into());
+        }
+        for slot in DeviceSlot::ALL {
+            for backend in [BackendKind::Cpal, BackendKind::Asio] {
+                keys.push(slot.label(backend).into());
+            }
+        }
+        for toggle in [
+            ToggleField::VoiceEnabled,
+            ToggleField::PreserveFormants,
+            ToggleField::RumbleFilter,
+            ToggleField::PostCompressorEnabled,
+            ToggleField::EqEnabled(EqKind::Input),
+        ] {
+            keys.push(toggle.label().into());
+        }
+        for select in [
+            SelectField::Backend,
+            SelectField::SampleRate,
+            SelectField::PitchUnit,
+            SelectField::MathPrecision,
+            SelectField::PitchAlgorithm,
+            SelectField::StftMode,
+            SelectField::PsolaPitchEstimator,
+            SelectField::AnalysisWindow,
+            SelectField::SynthesisWindow,
+            SelectField::PsolaAnalysisWindow,
+            SelectField::PsolaSynthesisWindow,
+            SelectField::GateThresholdMode,
+        ] {
+            keys.push(select.label(BackendKind::Cpal).into());
+        }
+        for unit in PitchUnit::ALL {
+            for field in NumberField::FIXED {
+                keys.push(field.label(unit));
+                if let Some(help) = field.help() {
+                    keys.push(help.into());
+                }
+                if let Some(simple) = field.simple_slider_label(&en) {
+                    keys.push(simple);
+                }
+            }
+        }
+        for key in keys {
+            let translated = en.text(&key);
+            assert!(
+                !translated
+                    .chars()
+                    .any(|c| ('\u{3040}'..='\u{30ff}').contains(&c)
+                        || ('\u{4e00}'..='\u{9fff}').contains(&c)),
+                "untranslated key: {key} -> {translated}"
+            );
+        }
     }
 }

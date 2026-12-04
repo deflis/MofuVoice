@@ -85,7 +85,7 @@ pub(super) fn sample_rate_choices(current: u32) -> Vec<Choice<u32>> {
         .into_iter()
         .map(|value| Choice {
             value,
-            label: value.to_string().into(),
+            label: format!("{value} Hz").into(),
         })
         .collect()
 }
@@ -119,21 +119,11 @@ pub(super) fn math_precision_choices(prefs: &Preferences) -> Vec<Choice<MathPrec
 pub(super) fn pitch_algorithm_choices(prefs: &Preferences) -> Vec<Choice<PitchAlgorithm>> {
     PitchAlgorithm::ALL
         .into_iter()
-        .map(|value| {
-            let label = match value {
-                PitchAlgorithm::PhaseLocked => prefs.text("位相ロック（標準）"),
-                PitchAlgorithm::PvsolaSync => prefs.text("スペクトル位相同期"),
-                PitchAlgorithm::Pvsola => "PVSOLA".into(),
-                PitchAlgorithm::TdPsola => prefs.text("TD-PSOLA＋フェーズボコーダー"),
-                PitchAlgorithm::TdPsolaResampled => prefs.text("TD-PSOLA＋リサンプリング"),
-                PitchAlgorithm::FdPsola => "FD-PSOLA".into(),
-                PitchAlgorithm::AwSbLppsola => "AW-SB-LPPSOLA".into(),
-                PitchAlgorithm::StftAsym => prefs.text("非対称 STFT"),
-            };
-            Choice {
-                value,
-                label: label.into(),
-            }
+        .map(|value| Choice {
+            value,
+            label: prefs
+                .text(crate::gui::preferences::pitch_algorithm_label(value, true))
+                .into(),
         })
         .collect()
 }
