@@ -11,7 +11,7 @@ pub(super) fn render(
 ) -> Stateful<Div> {
     let t = |s: &str| model.text(s);
     content = content.child(div().text_lg().child(t("フィルタ構成"))).child(t(
-        "上から下が音声の処理順です。各ボタンで個別に切り替えられ、無効中は詳細を表示しません。図と値は個別設定と共通で、実測メーターではありません。",
+        "上から下の順に音声を処理します。各ボタンで個別に切り替えられます（グラフは設定値から描いたイメージで、リアルタイムの実測値ではありません）。",
     ));
     for stage in crate::audio::FILTER_STAGES {
         let section = Section::from_stage(stage);
@@ -61,7 +61,7 @@ pub(super) fn render(
                 vec![(ToggleField::EqEnabled(EqKind::PostConversion), "有効")]
             }
             FilterStage::Level => vec![
-                (ToggleField::LevelEnabled, "音量の自動調整"),
+                (ToggleField::LevelEnabled, "自動音量調整"),
                 (ToggleField::PostCompressorEnabled, "コンプレッサー"),
             ],
             FilterStage::Reverb => vec![(ToggleField::ReverbEnabled, "有効")],
@@ -105,7 +105,7 @@ pub(super) fn render(
             }
             Err(_) => {
                 card = card.child(t(
-                    "設定値が不正または入力途中のため、図を表示できません。個別設定で確認してください。",
+                    "入力途中または範囲外の値があるため、グラフを表示できません。個別ページで確認してください。",
                 ))
             }
         }

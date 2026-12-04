@@ -50,7 +50,6 @@ pub(super) struct SavePlan {
     validate_rate: Option<u32>,
     pub device_operation: Option<DeviceTicket>,
     verified_backend: Option<backend::BackendKind>,
-    next_start: bool,
 }
 pub(super) struct SaveWritten {
     plan: SavePlan,
@@ -117,28 +116,50 @@ fn compare_transport(
 ) -> Result<(), String> {
     let candidate = TransportSnapshot::from(options);
     let mut fields = Vec::new();
-    macro_rules! compare {
-        ($($field:ident),+) => {$(
-            if candidate.$field != current.$field { fields.push(stringify!($field)); }
-        )+}
+    for (changed, label) in [
+        (candidate.backend != current.backend, "音声バックエンド"),
+        (candidate.device != current.device, "入力デバイス"),
+        (
+            candidate.output_device != current.output_device,
+            "出力デバイス",
+        ),
+        (
+            candidate.preview_device != current.preview_device,
+            "モニター出力デバイス",
+        ),
+        (
+            candidate.input_channel != current.input_channel,
+            "入力チャンネル",
+        ),
+        (
+            candidate.output_channels != current.output_channels,
+            "出力チャンネル",
+        ),
+        (
+            candidate.sample_rate != current.sample_rate,
+            "サンプルレート",
+        ),
+        (
+            candidate.frames != current.frames,
+            "バッファサイズ（サンプル）",
+        ),
+    ] {
+        if changed {
+            fields.push(preferences.text(label));
+        }
     }
-    compare!(
-        backend,
-        device,
-        output_device,
-        preview_device,
-        input_channel,
-        output_channels,
-        sample_rate,
-        frames
-    );
     if fields.is_empty() {
         Ok(())
     } else {
+        let sep = if preferences.language == super::preferences::Language::Ja {
+            "、"
+        } else {
+            ", "
+        };
         Err(format!(
             "{} ({})",
-            preferences.text("音声を停止してからデバイス設定を保存してください。"),
-            fields.join(", ")
+            preferences.text("デバイス設定を変更するには、音声を停止してから保存してください。"),
+            fields.join(sep)
         ))
     }
 }
@@ -184,7 +205,7 @@ impl DiscoveredRates {
             && self.resolved == backend::BackendKind::Asio
             && !self.rates.common.contains(&options.sample_rate)
         {
-            return Err(preferences.text("選択したサンプリングレートには対応していません。"));
+            return Err(preferences.text("選択中のサンプルレートには対応していません。"));
         }
         Ok(())
     }
@@ -435,7 +456,7 @@ impl AppModel {
         }
         self.device_warning.map(DeviceWarning::message).or_else(|| {
             self.needs_input_device()
-                .then_some("最初に、入力・出力デバイスを設定してください。")
+                .then_some("まず入出力デバイスを選択してください。")
         })
     }
     pub fn check_saved_devices(&mut self, cx: &mut Context<Self>) {
@@ -791,7 +812,7 @@ impl AppModel {
         rates: Option<&DiscoveredRates>,
     ) -> Result<SavePlan, DraftError> {
         if self.saving || self.shutting_down() || self.busy {
-            return Err(DraftError::plain("保存・反映処理中"));
+            return Err(DraftError::plain("設定を保存しています…"));
         }
         let candidate = DspSettings::from(&options);
         let ((info, handle, run, _), same_dsp) = self
@@ -817,7 +838,7 @@ impl AppModel {
             {
                 return Err(DraftError::plain(format!(
                     "{} ({})",
-                    self.text("音声の操作が終わってから設定を保存してください。"),
+                    self.text("音声の開始・停止が終わってから保存してください。"),
                     self.text(phase_label(info.phase))
                 )));
             }
@@ -851,7 +872,6 @@ impl AppModel {
             validate_rate,
             device_operation,
             verified_backend: None,
-            next_start: validate_transport || validate_rate.is_some(),
         })
     }
 
@@ -868,7 +888,6 @@ impl AppModel {
             options,
             preferences,
             reservation,
-            next_start,
             verified_backend,
             ..
         } = plan;
@@ -889,17 +908,19 @@ impl AppModel {
         self.quit_save_failed = false;
         let (published, message) = match reservation.zip(prepared) {
             Some((reservation, prepared)) => match reservation.publish(prepared) {
-                Ok(published) => (Some(published), self.text("保存済み・反映待ち")),
+                Ok(published) => (
+                    Some(published),
+                    self.text("設定を保存しました。反映しています…"),
+                ),
                 Err(reason) => (
                     None,
                     format!(
                         "{} {}",
-                        self.text("保存済み・次回開始から有効"),
+                        self.text("設定を保存しました（次回の開始時から反映されます）。"),
                         self.text(reason)
                     ),
                 ),
             },
-            None if next_start => (None, self.text("保存済み・次回開始から有効")),
             None => (None, self.text("設定を保存しました。")),
         };
         self.apply_notice = message.clone();
@@ -991,10 +1012,7 @@ impl AppModel {
             .chain(inspection_finished)
             .any(|completed| completed > request.deadline);
         if late || (awaiting_completion && Instant::now() >= request.deadline) {
-            self.quit_failed(
-                self.text("デバイス操作の完了を待機中にタイムアウトしました。"),
-                cx,
-            );
+            self.quit_failed(self.text("デバイスの応答待ちがタイムアウトしました。"), cx);
             return false;
         }
         if device_pending || awaiting_completion {
@@ -1083,7 +1101,6 @@ impl AppModel {
                         validate_rate: None,
                         device_operation: None,
                         verified_backend: None,
-                        next_start: false,
                     };
                     plan.execute(path, write)
                 })
@@ -1187,7 +1204,7 @@ pub fn phase_label(phase: &str) -> &'static str {
         "running" => "動作中",
         "stopping" => "停止中",
         "stopped" => "停止済み",
-        "inspected" => "検査完了",
+        "inspected" => "診断完了",
         "error" => "エラー",
         _ => "準備完了",
     }
@@ -1208,9 +1225,11 @@ pub enum DeviceWarning {
 impl DeviceWarning {
     pub fn message(self) -> &'static str {
         match self {
-            Self::Unavailable => "使える音声機器が見つかりません。接続と設定を確認してください。",
+            Self::Unavailable => {
+                "利用できる音声デバイスが見つかりません。接続と設定を確認してください。"
+            }
             Self::Missing => {
-                "前回使った音声機器が見つかりません。入力・出力デバイスを確認してください。"
+                "設定された音声デバイスが見つかりません。接続とデバイス選択を確認してください。"
             }
         }
     }
@@ -1409,7 +1428,7 @@ mod tests {
             assert!(!m.closing && m.quit_save_failed && !m.quit_requested);
             assert!(m
                 .error
-                .contains(&m.text("選択したサンプリングレートには対応していません。")));
+                .contains(&m.text("選択中のサンプルレートには対応していません。")));
         });
     }
 

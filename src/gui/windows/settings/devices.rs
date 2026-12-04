@@ -65,7 +65,7 @@ impl SettingsView {
                 Ok::<_, String>((choices, rates))
             };
             let result = std::panic::catch_unwind(discover)
-                .unwrap_or_else(|_| Err("デバイスの再検出が中断されました。".into()));
+                .unwrap_or_else(|_| Err("デバイスの検出が中断されました。".into()));
             worker_ticket.complete();
             result
         });
@@ -201,27 +201,27 @@ impl SettingsView {
             if kind == BackendKind::Cpal {
                 body = body
                     .child(format!(
-                        "{} {}",
-                        t("入力の対応レート："),
+                        "{}: {}",
+                        t("入力デバイスの対応レート"),
                         format_rates(&rates.input)
                     ))
                     .child(format!(
-                        "{} {}",
-                        t("出力の対応レート："),
+                        "{}: {}",
+                        t("出力デバイスの対応レート"),
                         format_rates(&rates.output)
                     ));
             }
             body = body.child(format!(
-                "{} {}",
-                t("入出力で変換なしに使えるレート"),
+                "{}: {}",
+                t("変換なしで使える共通レート"),
                 format_rates(&rates.common)
             ));
             let rate = self.draft.sample_rate;
             if !rates.common.contains(&rate) {
                 body = body.child(t(if kind == BackendKind::Cpal {
-                    "CPALでは選択レートに非対応の入出力を自動でリサンプリングします。変換により遅延が追加されます。"
+                    "標準バックエンドでは非対応レートを自動リサンプリングします（わずかに遅延が増えます）。"
                 } else {
-                    "選択したサンプリングレートには対応していません。"
+                    "選択中のサンプルレートには対応していません。"
                 }));
             }
             let input = self.draft.input_channel;
@@ -320,7 +320,7 @@ impl SettingsView {
                     div()
                         .text_color(crate::gui::theme::palette(cx).danger)
                         .child(t(
-                            "このサンプリングレートで利用できる入出力チャンネルがありません。",
+                            "このサンプルレートで利用できる入出力チャンネルがありません。",
                         )),
                 );
             } else if input > inputs || selected.iter().any(|n| *n > outputs) {
@@ -340,27 +340,24 @@ impl SettingsView {
                     .child(t("対応レートを取得できませんでした。")),
             );
         } else if self.discovery_deferred.is_some() {
-            body = body.child(t("音声を停止すると対応レートを確認できます。"));
+            body = body.child(t("音声を停止すると対応レートとチャンネルを確認できます。"));
         } else if self.operation == Some(Operation::Discover) {
             body = body.child(
                 div()
                     .id("device-discovery-pending")
                     .test_support()
-                    .child(t("対応レートを確認中…")),
+                    .child(t("デバイス情報を確認中…")),
             );
         } else if kind == BackendKind::Asio && self.draft.device.is_empty() {
-            body = body.child(
-                div()
-                    .id("device-select-hint")
-                    .test_support()
-                    .child(t("デバイスを選ぶと対応レートを表示します。")),
-            );
+            body = body.child(div().id("device-select-hint").test_support().child(t(
+                "入出力デバイスを選ぶと対応レートとチャンネルを表示します。",
+            )));
         }
         let refresh = owner.clone();
         body = body
             .child(
                 Button::new("refresh-devices")
-                    .label(t("更新"))
+                    .label(t("デバイス一覧を更新"))
                     .disabled(m.transport_locked() || self.pending())
                     .on_click(move |_, _, cx| refresh.update(cx, |v, cx| v.discover(cx))),
             )

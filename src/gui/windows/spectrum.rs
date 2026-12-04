@@ -136,9 +136,9 @@ impl Render for SpectrumView {
             .min_h_0()
             .gap_3()
             .child(spectrogram)
-            .child(meter::render(levels, cx));
+            .child(meter::render(levels, &m.preferences, cx));
         body.child(display)
-            .child("8 kHz ↑ · 20 Hz ↓     −80 … 0 dBFS     ← history · now →")
+            .child(m.text("8 kHz ↑ · 20 Hz ↓     −80 … 0 dBFS     ← 過去 · 現在 →"))
     }
 }
 

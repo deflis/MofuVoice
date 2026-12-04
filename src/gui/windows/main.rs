@@ -35,6 +35,14 @@ impl Render for MainView {
         let can_start = m.can_start(cx);
         let unsaved_draft = m.has_unsaved_audio_draft(cx);
         let start_guidance = m.start_blocked_message(cx);
+        let audio_on = m.active;
+        // Keep Stop clickable during opening so Session::stop can cancel a blocked driver open.
+        // Only disable while stopping (or shut down / not startable).
+        let audio_stopping = m.info.phase == "stopping";
+        // Match React busy (running|stopping). Start was accent; Stop was default control.
+        let audio_busy = audio_on || audio_stopping;
+        let audio_toggle_disabled =
+            m.shutting_down() || audio_stopping || if audio_on { false } else { !can_start };
         let error_text = if m.error.is_empty() {
             m.info.error.clone().unwrap_or_default()
         } else {
@@ -75,18 +83,26 @@ impl Render for MainView {
             .child(div().size(px(7.)).rounded(px(999.)).bg(status_color))
             .child(status_label);
 
-        let transport_button = if m.active {
-            Button::new("stop-audio")
-                .label(t("音声を停止"))
-                .disabled(m.shutting_down())
-                .on_click(cx.listener(|v, _, _, cx| v.model.update(cx, |m, cx| m.stop(cx))))
-        } else {
-            Button::new("start-audio")
-                .primary()
-                .label(t("音声を開始"))
-                .disabled(!can_start)
-                .on_click(cx.listener(|v, _, _, cx| v.model.update(cx, |m, cx| m.start(false, cx))))
-        };
+        let transport_button = Button::new("audio-toggle")
+            .when(!audio_busy, |b| b.primary())
+            .when(audio_busy, |b| b.secondary())
+            .label(t(if audio_stopping {
+                "停止中…"
+            } else if audio_busy {
+                "音声を停止"
+            } else {
+                "音声を開始"
+            }))
+            .disabled(audio_toggle_disabled)
+            .on_click(cx.listener(|v, _, _, cx| {
+                v.model.update(cx, |m, cx| {
+                    if m.active {
+                        m.stop(cx);
+                    } else {
+                        m.start(false, cx);
+                    }
+                })
+            }));
 
         layout::surface(cx)
             .id("main-content")
@@ -213,7 +229,7 @@ impl Render for MainView {
                     )
                     .child(
                         Button::new("inspect-audio")
-                            .label(t("デバイスを検査"))
+                            .label(t("デバイス診断"))
                             .disabled(!can_start)
                             .on_click(cx.listener(|v, _, _, cx| {
                                 v.model.update(cx, |m, cx| m.start(true, cx))
@@ -233,7 +249,7 @@ impl Render for MainView {
                         .border_color(palette.warning)
                         .child(div().text_color(palette.warning).child(t(
                             if unsaved_draft && m.info.phase == "running" {
-                                "未保存の DSP 設定があります"
+                                "未保存の設定変更があります。"
                             } else {
                                 message
                             },
@@ -241,9 +257,9 @@ impl Render for MainView {
                         .child(
                             Button::new("device-settings")
                                 .label(t(if unsaved_draft {
-                                    "設定を確認する"
+                                    "設定を確認"
                                 } else {
-                                    "入力・出力デバイスを確認する"
+                                    "音声デバイスを設定"
                                 }))
                                 .disabled(m.shutting_down())
                                 .on_click(cx.listener(move |v, _, _, cx| {
@@ -264,7 +280,7 @@ impl Render for MainView {
             .when(m.device_warning.is_some() && !unsaved_draft, |body| {
                 body.child(
                     Button::new("refresh-saved-devices")
-                        .label(t("音声デバイスを再検出する"))
+                        .label(t("音声デバイスを再検出"))
                         .disabled(m.transport_locked())
                         .on_click(cx.listener(|v, _, _, cx| {
                             v.model.update(cx, |m, cx| m.check_saved_devices(cx))
@@ -278,8 +294,12 @@ impl Render for MainView {
                         .child(m.apply_notice.clone()),
                 )
             })
-            .when_some(m.hotkey_error.as_ref(), |body, error| {
-                body.child(div().text_color(palette.danger).child(error.clone()))
+            .when_some(m.hotkey_error.as_ref(), |body, _| {
+                body.child(
+                    div()
+                        .text_color(palette.danger)
+                        .child(t("ショートカット Ctrl+Shift+M を登録できませんでした。")),
+                )
             })
             .when(!error_text.is_empty(), |body| {
                 body.child(div().text_color(palette.danger).child(error_text))

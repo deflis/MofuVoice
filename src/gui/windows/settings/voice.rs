@@ -28,20 +28,19 @@ fn latency_text(options: &Options, text: impl Fn(&str) -> String) -> String {
     let configured = options.pitch.latency();
     let active = options.pitch.active_latency(options.voice_enabled);
     let ms = |samples: usize| samples as f64 * 1000. / options.sample_rate as f64;
-    let note = text("入出力バッファ・ハードウェア遅延を含みません");
+    let note = text("バッファ・機器の遅延は別");
     // Neutral pitch/formant bypass the wet path, but still show the selected
     // configuration's conversion delay so window/algorithm choices can be compared.
     if options.voice_enabled && active == 0 && configured > 0 {
         format!(
-            "{}: {:.2} ms（{} {:.2} ms）({})",
+            "{}: {:.2} ms ({} {:.2} ms · {note})",
             text("DSP遅延"),
             ms(active),
             text("変換時"),
             ms(configured),
-            note
         )
     } else {
-        format!("{}: {:.2} ms ({})", text("DSP遅延"), ms(active), note)
+        format!("{}: {:.2} ms ({note})", text("DSP遅延"), ms(active))
     }
 }
 
@@ -74,8 +73,8 @@ mod tests {
         let configured_ms = bypass.pitch.latency() as f64 * 1000. / bypass.sample_rate as f64;
         assert!(configured_ms > 0.);
         let text = latency_text(&bypass, |key| key.into());
-        assert!(text.contains("0.00 ms（変換時"));
-        assert!(text.contains(&format!("{configured_ms:.2} ms）")));
+        assert!(text.contains("0.00 ms (変換時"));
+        assert!(text.contains(&format!("{configured_ms:.2} ms · ")));
 
         let active = options(7., 0., PitchAlgorithm::PhaseLocked);
         let active_text = latency_text(&active, |key| key.into());
