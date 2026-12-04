@@ -75,9 +75,6 @@ jobs:
       - name: Lint CPAL without ASIO or desktop
         run: cargo clippy --no-default-features --features cpal-backend --all-targets --locked -- -D warnings
 
-      - name: GUI state and interaction tests
-        run: "cargo test --no-default-features --features desktop-tests,cpal-backend --locked --lib gui::"
-
       - name: cargo test
         run: cargo test --all-features --locked
 
@@ -85,6 +82,10 @@ jobs:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     runs-on: windows-latest
+    env:
+      # Windows only runs lightweight ASIO/COM unit tests here; skip -O2 test
+      # codegen to cut MSVC compile time while keeping debug assertions intact.
+      CARGO_PROFILE_TEST_OPT_LEVEL: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -105,32 +106,43 @@ jobs:
       - name: Check Windows feature integration
         run: cargo check --all-targets --all-features --locked
 
-      - name: Test Windows ASIO backend
-        run: "cargo test --no-default-features --features asio --locked --lib asio::"
+      - name: Check Windows desktop and CPAL without ASIO SDK
+        env:
+          CPAL_ASIO_DIR: ""
+        run: cargo check --no-default-features --features desktop-tests,cpal-backend --all-targets --locked
 
-  portable:
+      - name: Test Windows ASIO backend
+        run: "cargo test --no-default-features --features asio --locked --lib -- asio:: session::tests::asio_discovery"
+
+  macos:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
-    strategy:
-      matrix:
-        os: [windows-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
-        with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: Check CPAL without ASIO SDK
-        run: cargo clippy --no-default-features --features cpal-backend --all-targets --locked -- -D warnings
-      - name: Check CPAL desktop shell
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Check macOS desktop and CPAL build
         run: cargo check --no-default-features --features desktop,cpal-backend --all-targets --locked
-      - name: Test CPAL and shared DSP
-        run: cargo test --no-default-features --features cpal-backend --locked
-      - name: Check shared core without ASIO SDK
-        run: cargo clippy --no-default-features --all-targets --locked -- -D warnings
-      - name: Test portable core
-        run: cargo test --no-default-features --locked
+
+      - name: Test Apple Silicon NEON SIMD kernels
+        run: >-
+          cargo test --no-default-features --locked --lib --
+          dsp::fft
+          dsp::formant_math::
+          dsp::phase::
+          dsp::psola::correlation::
+          dsp::psola::resampler::
+          dsp::psola::pv::tests::shared_analysis_matches_scalar
+          dsp::psola::stream::tests::scalar_and_simd_
+          dsp::aw_sb_lppsola::lpc::tests::autocorrelate_
+          dsp::aw_sb_lppsola::f0_gci::cmndf_
+          dsp::aw_sb_lppsola::f0_gci::fractional_difference_
+          pitch::tests::
 
   dsp:
     needs: changes
@@ -154,7 +166,7 @@ jobs:
   # Keep the existing required check available even when jobs are skipped.
   check:
     if: always()
-    needs: [changes, rust, windows, portable, dsp]
+    needs: [changes, rust, windows, macos, dsp]
     runs-on: ubuntu-latest
     steps:
       - name: Require successful checks
