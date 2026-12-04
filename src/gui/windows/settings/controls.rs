@@ -572,6 +572,10 @@ impl SettingsView {
             return;
         }
         self.draft.set_toggle(field, value);
+        if !value {
+            self.expanded_details
+                .retain(|&section| self.draft.section_enabled(section));
+        }
         if field == ToggleField::PreserveFormants
             && !value
             && self.draft.pitch_algorithm != PitchAlgorithm::StftAsym

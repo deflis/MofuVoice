@@ -1199,20 +1199,22 @@ impl SettingsDraft {
         Ok(options)
     }
 
-    /// Parses only the fields belonging to `stage` (plus `sample_rate`) onto `base`,
-    /// so an unfinished input on another page does not break previews or latency display.
-    pub fn to_stage_options(
-        &self,
-        stage: FilterStage,
-        base: &Options,
-    ) -> Result<Options, DraftError> {
-        let mut options = base.clone();
-        options.sample_rate = self.sample_rate;
+    /// Projects the selected stage and draft sample rate onto default options,
+    /// so preview validation is independent of other stages.
+    pub fn to_stage_options(&self, stage: FilterStage) -> Result<Options, DraftError> {
+        let mut options = Options {
+            sample_rate: self.sample_rate,
+            ..Options::default()
+        };
         match stage {
             FilterStage::InputEq => {
                 options.rumble_filter = self.rumble_filter;
-                options.input_eq = self.input_eq.parse(EqKind::Input)?;
-                options.input_eq_mode = self.input_eq.mode.as_str().into();
+                if self.input_eq.enabled || !self.rumble_filter {
+                    options.input_eq = self.input_eq.parse(EqKind::Input)?;
+                    options.input_eq_mode = self.input_eq.mode.as_str().into();
+                } else {
+                    options.input_eq.enabled = false;
+                }
             }
             FilterStage::Limiter => {
                 options.limiter = self.parse_limiter()?;
@@ -1399,6 +1401,31 @@ mod tests {
     }
 
     #[test]
+    fn preview_stage_validation_uses_only_its_fields_and_draft_sample_rate() {
+        let mut base = Options::default();
+        base.pitch.algorithm = PitchAlgorithm::StftAsym;
+        let mut draft = SettingsDraft::from_options(&base);
+        draft.sample_rate = 44_100;
+        for stage in crate::audio::FILTER_STAGES {
+            let options = draft.to_stage_options(stage);
+            if stage == FilterStage::Voice {
+                assert!(options.unwrap_err().message.contains("48 kHz"));
+            } else {
+                assert_eq!(options.unwrap().sample_rate, 44_100, "{stage:?}");
+            }
+        }
+
+        draft.pitch_algorithm = PitchAlgorithm::TdPsola;
+        let voice = draft.to_stage_options(FilterStage::Voice).unwrap();
+        assert_eq!(voice.pitch.algorithm, PitchAlgorithm::TdPsola);
+
+        draft.sample_rate = 32_000;
+        for stage in crate::audio::FILTER_STAGES {
+            assert!(draft.to_stage_options(stage).is_err(), "{stage:?}");
+        }
+    }
+
+    #[test]
     fn stft_asym_draft_round_trips_modes_and_validates_strength() {
         for mode in StftMode::ALL {
             let base = Options::default();
@@ -1407,7 +1434,7 @@ mod tests {
             draft.stft_mode = mode;
             draft.set_number_text(NumberField::StftFormantStrength, "0.25".into());
             draft.set_number_text(NumberField::FormantShift, "2.5".into());
-            let applied = draft.to_stage_options(FilterStage::Voice, &base).unwrap();
+            let applied = draft.to_stage_options(FilterStage::Voice).unwrap();
             assert_eq!(applied.pitch.stft_mode, mode);
             assert_eq!(applied.pitch.stft_formant_strength, 0.25);
             assert_eq!(applied.pitch.formant_shift, 2.5);

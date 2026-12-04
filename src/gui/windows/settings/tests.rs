@@ -7,7 +7,6 @@ use crate::{
             DeviceSlot, EqBandField, EqKind, ErrorField, GateThresholdMode, NumberField, PitchUnit,
             ToggleField, UiMode,
         },
-        layout,
         model::{AppModel, DeviceChoices, DeviceWarning},
         preferences::{Language, Preferences, Section},
     },
@@ -53,11 +52,9 @@ fn open_with_options(
     });
     let (handle, view) = cx
         .update(|cx| {
-            gpui_kit::open_window(
-                layout::window_options("Settings test", 1000., 760., 800., 480.),
-                cx,
-                |w, cx| cx.new(|cx| SettingsView::new(model.clone(), options, w, cx)),
-            )
+            gpui_kit::open_window(super::window_options(), cx, |w, cx| {
+                cx.new(|cx| SettingsView::new(model.clone(), options, w, cx))
+            })
         })
         .unwrap();
     model.update(cx, |m, _| m.settings = Some((handle, view.clone())));
@@ -151,6 +148,36 @@ fn drag_slider(
         })
         .unwrap();
     cx.run_until_parked();
+}
+
+fn scroll_in_content(
+    w: &mut gpui_kit::Window,
+    id: impl Into<gpui_kit::ElementId>,
+    cx: &mut gpui_kit::App,
+) {
+    w.render_frame(cx);
+    let viewport = w.find("settings-content").bounds();
+    let target = w.find(id).bounds();
+    if target.top() < viewport.top() || target.bottom() > viewport.bottom() {
+        w.scroll(
+            "settings-content",
+            gpui_kit::ScrollDelta::Pixels(gpui_kit::point(
+                gpui_kit::px(0.),
+                viewport.center().y - target.center().y,
+            )),
+            cx,
+        );
+    }
+}
+
+fn click_in_content(
+    w: &mut gpui_kit::Window,
+    id: impl Into<gpui_kit::ElementId>,
+    cx: &mut gpui_kit::App,
+) {
+    let id = id.into();
+    scroll_in_content(w, id.clone(), cx);
+    w.click(id, cx);
 }
 
 #[gpui_kit::test]
@@ -704,10 +731,9 @@ fn normal_save_and_settings_close_persist_and_ack_via_the_session_worker(cx: &mu
         window
             .update(cx, |_, window, cx| {
                 window.render_frame(cx);
-                assert!(window.find("details:devices").visible());
-                window.click("details:devices", cx);
+                click_in_content(window, "details:devices", cx);
                 view.update(cx, |v, cx| {
-                    v.open_details(Section::Devices, window, cx);
+                    v.toggle_details(Section::Devices, window, cx);
                     assert!(window.try_find("details-content").is_none());
                     v.discover(cx);
                     assert!(v.discovery_deferred.is_some());
@@ -1120,7 +1146,11 @@ fn eq_simple_slider_and_details_share_values_and_reset_preserves_shape(cx: &mut 
         assert!(gain > 3. && gain <= 12., "{gain}");
         window
             .update(cx, |_, w, cx| {
-                w.click(SharedString::from(format!("details:{}", section.id())), cx)
+                click_in_content(
+                    w,
+                    SharedString::from(format!("details:{}", section.id())),
+                    cx,
+                )
             })
             .unwrap();
         cx.run_until_parked();
@@ -1134,7 +1164,7 @@ fn eq_simple_slider_and_details_share_values_and_reset_preserves_shape(cx: &mut 
         window
             .update(cx, |_, w, cx| {
                 w.scroll(
-                    "details-content",
+                    "settings-content",
                     gpui_kit::ScrollDelta::Pixels(gpui_kit::point(
                         gpui_kit::px(0.),
                         gpui_kit::px(-1500.),
@@ -1166,7 +1196,13 @@ fn eq_simple_slider_and_details_share_values_and_reset_preserves_shape(cx: &mut 
             UiMode::Pro
         );
         window
-            .update(cx, |_, w, cx| w.click("close-details", cx))
+            .update(cx, |_, w, cx| {
+                click_in_content(
+                    w,
+                    SharedString::from(format!("details:{}", section.id())),
+                    cx,
+                )
+            })
             .unwrap();
         cx.run_until_parked();
     }
@@ -1182,16 +1218,21 @@ fn deesser_simple_amount_preserves_custom_details_and_reset_preserves_mode(
     set_toggle(&view, window, ToggleField::DeesserEnabled, true, cx);
     navigate(&model, window, Section::Deesser, cx);
     window
-        .update(cx, |_, w, cx| w.click("details:deesser", cx))
+        .update(cx, |_, w, cx| click_in_content(w, "details:deesser", cx))
         .unwrap();
     cx.run_until_parked();
     assert_eq!(view.read_with(cx, |v, _| v.draft.deesser_mode), UiMode::Pro);
     set_number(&view, window, NumberField::DeesserFrequencyHz, "7200", cx);
     window
-        .update(cx, |_, w, cx| w.click("close-details", cx))
+        .update(cx, |_, w, cx| click_in_content(w, "details:deesser", cx))
         .unwrap();
     cx.run_until_parked();
     assert!(view.read_with(cx, |v, _| v.deesser_custom()));
+    window
+        .update(cx, |_, w, cx| {
+            scroll_in_content(w, "slider:/deesser/rangeDb", cx)
+        })
+        .unwrap();
     drag_slider(window, NumberField::DeesserRangeDb, 0.8, cx);
     assert_eq!(
         view.read_with(cx, |v, _| v
@@ -1209,13 +1250,13 @@ fn deesser_simple_amount_preserves_custom_details_and_reset_preserves_mode(
             > 6.
     );
     window
-        .update(cx, |_, w, cx| w.click("details:deesser", cx))
+        .update(cx, |_, w, cx| click_in_content(w, "details:deesser", cx))
         .unwrap();
     cx.run_until_parked();
     window
         .update(cx, |_, w, cx| {
             w.scroll(
-                "details-content",
+                "settings-content",
                 gpui_kit::ScrollDelta::Pixels(gpui_kit::point(
                     gpui_kit::px(0.),
                     gpui_kit::px(-1500.),
@@ -1229,7 +1270,7 @@ fn deesser_simple_amount_preserves_custom_details_and_reset_preserves_mode(
     assert!(!view.read_with(cx, |v, _| v.deesser_custom()));
     assert_eq!(view.read_with(cx, |v, _| v.draft.deesser_mode), UiMode::Pro);
     window
-        .update(cx, |_, w, cx| w.click("close-details", cx))
+        .update(cx, |_, w, cx| click_in_content(w, "details:deesser", cx))
         .unwrap();
     cx.run_until_parked();
     cleanup(model, window, cx);
@@ -1313,14 +1354,16 @@ fn stft_asym_settings_remain_editable_while_running(cx: &mut TestAppContext) {
             view.update(cx, |v, cx| {
                 v.set_pitch_algorithm(PitchAlgorithm::StftAsym, w, cx)
             });
-            w.click("details:voice", cx);
+            click_in_content(w, "details:voice", cx);
         })
         .unwrap();
     cx.run_until_parked();
     window
-        .update(cx, |_, w, _cx| {
-            assert!(w.find("field:/voice/stftMode").visible());
-            assert!(w.find("field:/voice/stftFormantStrength").visible());
+        .update(cx, |_, w, cx| {
+            for id in ["field:/voice/stftMode", "field:/voice/stftFormantStrength"] {
+                scroll_in_content(w, id, cx);
+                assert!(w.find(id).visible());
+            }
         })
         .unwrap();
     for mode in StftMode::ALL {
@@ -1368,9 +1411,12 @@ fn voice_dependencies_and_hidden_manual_threshold_match_react(cx: &mut TestAppCo
     set_toggle(&view, window, ToggleField::NoiseGateEnabled, true, cx);
     navigate(&model, window, Section::NoiseGate, cx);
     window
-        .update(cx, |_, w, cx| w.click("details:noiseGate", cx))
+        .update(cx, |_, w, _| {
+            assert!(w.try_find("details:noiseGate").is_none());
+            assert!(w.find("field:/noise/attackMs").visible());
+            assert!(w.find("field:/noise/releaseMs").visible());
+        })
         .unwrap();
-    cx.run_until_parked();
     assert!(!view.read_with(cx, |v, cx| v
         .editable_number(NumberField::GateThresholdDb, cx)));
     window
@@ -1402,7 +1448,7 @@ fn invalid_numeric_draft_disables_simple_slider_and_save_locks_details(cx: &mut 
         "-"
     );
     window
-        .update(cx, |_, w, cx| w.click("details:deesser", cx))
+        .update(cx, |_, w, cx| click_in_content(w, "details:deesser", cx))
         .unwrap();
     cx.run_until_parked();
     model.update(cx, |m, cx| {
@@ -1415,7 +1461,7 @@ fn invalid_numeric_draft_disables_simple_slider_and_save_locks_details(cx: &mut 
     window
         .update(cx, |_, w, cx| {
             w.scroll(
-                "details-content",
+                "settings-content",
                 gpui_kit::ScrollDelta::Pixels(gpui_kit::point(
                     gpui_kit::px(0.),
                     gpui_kit::px(-1500.),
@@ -1433,6 +1479,13 @@ fn invalid_numeric_draft_disables_simple_slider_and_save_locks_details(cx: &mut 
             .to_string()),
         "-"
     );
+    window
+        .update(cx, |_, w, cx| {
+            click_in_content(w, "details:deesser", cx);
+            w.render_frame(cx);
+            assert!(w.try_find("details-content").is_some());
+        })
+        .unwrap();
     model.update(cx, |m, _| m.saving = false);
     cleanup(model, window, cx);
 }
@@ -1512,11 +1565,7 @@ fn level_resets_are_independent_and_window_choices_follow_analysis(cx: &mut Test
     );
     navigate(&model, window, Section::AutoLevel, cx);
     window
-        .update(cx, |_, w, cx| w.click("details:autoLevel", cx))
-        .unwrap();
-    cx.run_until_parked();
-    window
-        .update(cx, |_, w, cx| w.click("reset:autoLevel", cx))
+        .update(cx, |_, w, cx| click_in_content(w, "reset:autoLevel", cx))
         .unwrap();
     cx.run_until_parked();
     assert_eq!(
@@ -1534,17 +1583,11 @@ fn level_resets_are_independent_and_window_choices_follow_analysis(cx: &mut Test
             .to_string()),
         "-22"
     );
-    window
-        .update(cx, |_, w, cx| w.click("close-details", cx))
-        .unwrap();
-    cx.run_until_parked();
     navigate(&model, window, Section::PostCompressor, cx);
     window
-        .update(cx, |_, w, cx| w.click("details:postCompressor", cx))
-        .unwrap();
-    cx.run_until_parked();
-    window
-        .update(cx, |_, w, cx| w.click("reset:postCompressor", cx))
+        .update(cx, |_, w, cx| {
+            click_in_content(w, "reset:postCompressor", cx)
+        })
         .unwrap();
     cx.run_until_parked();
     assert_eq!(
@@ -1558,10 +1601,6 @@ fn level_resets_are_independent_and_window_choices_follow_analysis(cx: &mut Test
     assert!(view.read_with(cx, |v, _| v.draft.level_enabled));
     assert!(view.read_with(cx, |v, _| v.draft.post_compressor_enabled));
     window
-        .update(cx, |_, w, cx| w.click("close-details", cx))
-        .unwrap();
-    cx.run_until_parked();
-    window
         .update(cx, |_, w, cx| {
             view.update(cx, |v, cx| {
                 v.set_synthesis_window(2048, w, cx);
@@ -1573,11 +1612,12 @@ fn level_resets_are_independent_and_window_choices_follow_analysis(cx: &mut Test
     assert_eq!(view.read_with(cx, |v, _| v.draft.synthesis_window), 1024);
     navigate(&model, window, Section::Voice, cx);
     window
-        .update(cx, |_, w, cx| w.click("details:voice", cx))
+        .update(cx, |_, w, cx| click_in_content(w, "details:voice", cx))
         .unwrap();
     cx.run_until_parked();
     window
-        .update(cx, |_, w, _cx| {
+        .update(cx, |_, w, cx| {
+            scroll_in_content(w, "field:/voice/analysisWindow", cx);
             assert!(w.find("field:/voice/analysisWindow").visible());
             assert!(w.try_find("field:/voice/psolaAnalysisWindow").is_none());
         })
@@ -1623,11 +1663,11 @@ fn detailed_values_survive_disk_save_and_reopen_in_the_simple_page(cx: &mut Test
     set_number(&view, window, NumberField::DeesserRangeDb, "9.5", cx);
     navigate(&model, window, Section::InputEq, cx);
     window
-        .update(cx, |_, w, cx| w.click("details:inputEq", cx))
+        .update(cx, |_, w, cx| click_in_content(w, "details:inputEq", cx))
         .unwrap();
     cx.run_until_parked();
     window
-        .update(cx, |_, w, cx| w.click("close-details", cx))
+        .update(cx, |_, w, cx| click_in_content(w, "details:inputEq", cx))
         .unwrap();
     cx.run_until_parked();
     view.update(cx, |v, cx| v.save(CloseTarget::Settings, cx));
@@ -1665,7 +1705,7 @@ fn detailed_values_survive_disk_save_and_reopen_in_the_simple_page(cx: &mut Test
 }
 
 #[gpui_kit::test]
-fn changing_theme_preserves_modal_input_and_updates_existing_and_new_windows(
+fn changing_theme_preserves_inline_input_and_updates_existing_and_new_windows(
     cx: &mut TestAppContext,
 ) {
     use gpui_kit::WindowAppearance;
@@ -1675,7 +1715,7 @@ fn changing_theme_preserves_modal_input_and_updates_existing_and_new_windows(
     set_number(&view, window, NumberField::DeesserFrequencyHz, "6500", cx);
     navigate(&model, window, Section::Deesser, cx);
     window
-        .update(cx, |_, w, cx| w.click("details:deesser", cx))
+        .update(cx, |_, w, cx| click_in_content(w, "details:deesser", cx))
         .unwrap();
     cx.run_until_parked();
     for appearance in [
@@ -1695,6 +1735,7 @@ fn changing_theme_preserves_modal_input_and_updates_existing_and_new_windows(
         );
         window
             .update(cx, |_, w, cx| {
+                scroll_in_content(w, "field:/deesser/frequencyHz", cx);
                 assert!(w.find("field:/deesser/frequencyHz").visible());
                 let p = crate::gui::theme::palette(cx);
                 assert_eq!(gpui_kit::component::Theme::global(cx).popover, p.surface);
@@ -1710,7 +1751,7 @@ fn changing_theme_preserves_modal_input_and_updates_existing_and_new_windows(
     })
     .unwrap();
     window
-        .update(cx, |_, w, cx| w.click("close-details", cx))
+        .update(cx, |_, w, cx| click_in_content(w, "details:deesser", cx))
         .unwrap();
     cx.run_until_parked();
     model.update(cx, |m, _| m.log_window = None);
@@ -2349,7 +2390,7 @@ fn opening_details_clears_discard_target_and_notice_when_switching_mode(cx: &mut
         v.notice = "設定を保存しました。".into();
     });
     window
-        .update(cx, |_, w, cx| w.click("details:inputEq", cx))
+        .update(cx, |_, w, cx| click_in_content(w, "details:inputEq", cx))
         .unwrap();
     cx.run_until_parked();
     view.read_with(cx, |v, _| {
@@ -2358,7 +2399,7 @@ fn opening_details_clears_discard_target_and_notice_when_switching_mode(cx: &mut
         assert!(v.notice.is_empty());
     });
     window
-        .update(cx, |_, w, cx| w.click("close-details", cx))
+        .update(cx, |_, w, cx| click_in_content(w, "details:inputEq", cx))
         .unwrap();
     cx.run_until_parked();
     cleanup(model, window, cx);
@@ -2642,5 +2683,339 @@ fn set_device_missing_detection_uses_discovered_across_alias_and_missing_round_t
         );
         assert_eq!(v.device_error, missing_msg);
     });
+    cleanup(model, window, cx);
+}
+
+#[gpui_kit::test]
+fn chain_navigation_follows_processing_order_and_can_toggle_another_section(
+    cx: &mut TestAppContext,
+) {
+    let (model, window, view) = open(cx, &directory());
+    let field = ToggleField::NoiseGateEnabled;
+    let initial = view.read_with(cx, |v, _| v.draft.toggle(field));
+    let toggle = SharedString::from(format!("chain-toggle:{}", field.id()));
+    window
+        .update(cx, |_, w, cx| {
+            w.render_frame(cx);
+            let mut previous = w.find("nav-overview").bounds().top();
+            for section in std::iter::once(Section::Devices).chain(Section::CHAIN) {
+                let button = SharedString::from(format!("nav-{}", section.id()));
+                let next = w.find(button).bounds().top();
+                assert!(next > previous, "{} appears out of order", section.id());
+                previous = next;
+            }
+            w.click(toggle.clone(), cx);
+        })
+        .unwrap();
+    assert_eq!(
+        model.read_with(cx, |m, _| m.preferences.section),
+        Section::Voice
+    );
+    assert_ne!(view.read_with(cx, |v, _| v.draft.toggle(field)), initial);
+    model.update(cx, |m, cx| {
+        m.saving = true;
+        cx.notify();
+    });
+    window
+        .update(cx, |_, w, cx| {
+            w.click(toggle.clone(), cx);
+            w.click("nav-devices", cx);
+        })
+        .unwrap();
+    assert_eq!(
+        model.read_with(cx, |m, _| m.preferences.section),
+        Section::Voice
+    );
+    assert_ne!(view.read_with(cx, |v, _| v.draft.toggle(field)), initial);
+    model.update(cx, |m, cx| {
+        m.saving = false;
+        cx.notify();
+    });
+    window.update(cx, |_, w, cx| w.click(toggle, cx)).unwrap();
+    assert_eq!(view.read_with(cx, |v, _| v.draft.toggle(field)), initial);
+    cleanup(model, window, cx);
+}
+
+#[gpui_kit::test]
+fn every_filter_preview_reacts_to_its_edits_and_isolates_invalid_inputs(cx: &mut TestAppContext) {
+    let (model, window, view) = open(cx, &directory());
+    let cases = [
+        (
+            Section::InputEq,
+            NumberField::EqBand(EqKind::Input, 0, EqBandField::GainDb),
+            "6",
+        ),
+        (Section::Limiter, NumberField::LimiterCeilingDb, "-6"),
+        (Section::NoiseGate, NumberField::GateAttackMs, "45"),
+        (Section::Dereverb, NumberField::DereverbAmount, "0.85"),
+        (Section::Deesser, NumberField::DeesserRangeDb, "9"),
+        (Section::Compressor, NumberField::CompressorRatio, "8"),
+        (
+            Section::PreConversionEq,
+            NumberField::EqBand(EqKind::PreConversion, 0, EqBandField::GainDb),
+            "6",
+        ),
+        (Section::Voice, NumberField::Pitch, "5"),
+        (
+            Section::PostConversionEq,
+            NumberField::EqBand(EqKind::PostConversion, 0, EqBandField::GainDb),
+            "6",
+        ),
+        (Section::AutoLevel, NumberField::LevelTargetDb, "-16"),
+        (
+            Section::PostCompressor,
+            NumberField::PostCompressorThresholdDb,
+            "-18",
+        ),
+        (Section::Reverb, NumberField::ReverbMix, "0.6"),
+    ];
+    for (section, field, valid) in cases {
+        navigate(&model, window, section, cx);
+        let plot = SharedString::from(format!("section-plot:{}:0", section.id()));
+        let invalid = SharedString::from(format!("section-preview-invalid:{}", section.id()));
+        window
+            .update(cx, |_, w, _| assert!(w.find(plot.clone()).visible()))
+            .unwrap();
+        let before = view.read_with(cx, |v, cx| v.section_preview(section, cx).unwrap());
+        set_number(&view, window, field, valid, cx);
+        let after = view.read_with(cx, |v, cx| v.section_preview(section, cx).unwrap());
+        assert_ne!(after.graphs, before.graphs, "{}", section.id());
+
+        set_number(&view, window, field, "-", cx);
+        window
+            .update(cx, |_, w, cx| {
+                w.render_frame(cx);
+                assert!(w.try_find(plot.clone()).is_none());
+                assert!(w.find(invalid.clone()).visible());
+            })
+            .unwrap();
+        let neighbor = if section == Section::AutoLevel {
+            Section::PostCompressor
+        } else {
+            Section::AutoLevel
+        };
+        navigate(&model, window, neighbor, cx);
+        window
+            .update(cx, |_, w, _| {
+                assert!(w
+                    .find(SharedString::from(format!(
+                        "section-plot:{}:0",
+                        neighbor.id()
+                    )))
+                    .visible());
+            })
+            .unwrap();
+        set_number(&view, window, field, valid, cx);
+        navigate(&model, window, section, cx);
+        window
+            .update(cx, |_, w, _| {
+                assert!(w.try_find(invalid).is_none());
+                assert!(w.find(plot).visible());
+            })
+            .unwrap();
+    }
+    cleanup(model, window, cx);
+}
+
+#[gpui_kit::test]
+fn inline_details_scroll_below_the_fixed_preview_and_collapse_when_disabled(
+    cx: &mut TestAppContext,
+) {
+    let (model, window, view) = open(cx, &directory());
+    for (section, detail_field) in [
+        (Section::Voice, "field:/voice/pitchAlgorithm"),
+        (Section::InputEq, "field:/inputEq/bands/0/frequency"),
+        (Section::Deesser, "field:/deesser/frequencyHz"),
+        (Section::Devices, "field:/devices/backend"),
+    ] {
+        if section != Section::Devices {
+            set_toggle(&view, window, super::primary_toggle(section), true, cx);
+        }
+        navigate(&model, window, section, cx);
+        let button = SharedString::from(format!("details:{}", section.id()));
+        let plot = SharedString::from(format!("section-plot:{}:0", section.id()));
+        window
+            .update(cx, |_, w, cx| {
+                assert!(w.try_find("details-content").is_none());
+                let plot_before = section
+                    .filter_stage()
+                    .map(|_| w.find(plot.clone()).bounds());
+                click_in_content(w, button.clone(), cx);
+                scroll_in_content(w, detail_field, cx);
+                assert!(w.find(detail_field).visible());
+                assert!(w.find("details-content").visible());
+                if let Some(bounds) = plot_before {
+                    assert!(w.find(plot.clone()).visible());
+                    assert_eq!(w.find(plot.clone()).bounds(), bounds);
+                }
+                if section == Section::InputEq {
+                    let original = view.read(cx).draft.input_eq.bands.len();
+                    click_in_content(w, "add-band", cx);
+                    assert_eq!(view.read(cx).draft.input_eq.bands.len(), original + 1);
+                    click_in_content(w, "remove-band", cx);
+                    assert_eq!(view.read(cx).draft.input_eq.bands.len(), original);
+                }
+                click_in_content(w, button.clone(), cx);
+                w.render_frame(cx);
+                assert!(w.try_find("details-content").is_none());
+            })
+            .unwrap();
+    }
+    navigate(&model, window, Section::Deesser, cx);
+    window
+        .update(cx, |_, w, cx| {
+            click_in_content(w, "details:deesser", cx);
+            w.click("chain-toggle:/deesser/enabled", cx);
+            w.render_frame(cx);
+            assert!(w.try_find("details-content").is_none());
+            assert!(w.find("section-plot:deesser:0").visible());
+        })
+        .unwrap();
+    assert!(!view.read_with(cx, |v, _| v.expanded_details.contains(&Section::Deesser)));
+    cleanup(model, window, cx);
+}
+
+#[gpui_kit::test]
+fn unsaved_sample_rate_and_pitch_changes_keep_every_section_preview_visible(
+    cx: &mut TestAppContext,
+) {
+    let mut options = Options::default();
+    options.pitch.algorithm = PitchAlgorithm::StftAsym;
+    let (model, window, view) = open_with_options(cx, &directory(), options);
+    window
+        .update(cx, |_, w, cx| {
+            view.update(cx, |v, cx| {
+                v.set_sample_rate(44_100, w, cx);
+                assert!(v.section_preview(Section::Voice, cx).is_err());
+                v.set_pitch_algorithm(PitchAlgorithm::TdPsola, w, cx);
+                assert_eq!(v.base.sample_rate, 48_000);
+                assert_eq!(v.base.pitch.algorithm, PitchAlgorithm::StftAsym);
+                assert_eq!(v.draft.sample_rate, 44_100);
+                assert_eq!(v.draft.pitch_algorithm, PitchAlgorithm::TdPsola);
+            })
+        })
+        .unwrap();
+
+    for section in Section::CHAIN {
+        navigate(&model, window, section, cx);
+        window
+            .update(cx, |_, w, _| {
+                assert!(w
+                    .find(SharedString::from(format!(
+                        "section-plot:{}:0",
+                        section.id()
+                    )))
+                    .visible());
+            })
+            .unwrap();
+    }
+    cleanup(model, window, cx);
+}
+
+#[gpui_kit::test]
+fn minimum_size_keeps_preview_and_english_chain_visible_with_keyboard_editable_eq(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::{px, size, Focusable};
+    let (model, window, view) = open(cx, &directory());
+    cx.simulate_window_resize(window, size(px(820.), px(520.)));
+    set_toggle(
+        &view,
+        window,
+        ToggleField::EqEnabled(EqKind::Input),
+        true,
+        cx,
+    );
+    navigate(&model, window, Section::InputEq, cx);
+
+    let gain = NumberField::EqBand(EqKind::Input, 0, EqBandField::GainDb);
+    let frequency = NumberField::EqBand(EqKind::Input, 0, EqBandField::Frequency);
+    let (slider, number) = view.read_with(cx, |v, cx| {
+        (
+            v.numbers[&gain].slider_focus.clone().unwrap(),
+            v.numbers[&frequency].input.read(cx).focus_handle(cx),
+        )
+    });
+    window
+        .update(cx, |_, w, cx| {
+            assert_eq!(w.viewport_size(), size(px(820.), px(520.)));
+            w.render_frame(cx);
+            assert!(gpui_kit::base::test_support::texts(w)
+                .iter()
+                .any(|text| text.text() == "Signal chain (in ↓ out)" && text.visible()));
+            for (id, expected) in [
+                ("nav-inputEq", "1  Input EQ"),
+                ("nav-postCompressor", "11  Post-conversion compressor"),
+            ] {
+                let button = w.find(id);
+                assert!(button.visible());
+                assert_eq!(button.label(), Some(expected));
+            }
+
+            let original = w.find("section-preview:inputEq").bounds();
+            click_in_content(w, "details:inputEq", cx);
+            scroll_in_content(w, "field:/inputEq/bands/0/frequency", cx);
+            assert!(w.find("field:/inputEq/bands/0/frequency").visible());
+            assert!(w.find("section-preview:inputEq").visible());
+            assert_eq!(w.find("section-preview:inputEq").bounds(), original);
+
+            for (focus, key) in [(&slider, "right"), (&number, "up")] {
+                for _ in 0..64 {
+                    if focus.is_focused(w) {
+                        break;
+                    }
+                    w.press("tab", cx);
+                    w.render_frame(cx);
+                }
+                assert!(focus.is_focused(w), "expected a Tab stop for {key}");
+                w.press(key, cx);
+            }
+        })
+        .unwrap();
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert!(v.draft.number_text(gain).parse::<f64>().unwrap() > 0.);
+        assert!(v.draft.number_text(frequency).parse::<f64>().unwrap() > 250.);
+        assert!(v.expanded_details.contains(&Section::InputEq));
+    });
+    cleanup(model, window, cx);
+}
+
+#[gpui_kit::test]
+fn hpf_preview_ignores_incomplete_inactive_eq_while_save_still_validates_it(
+    cx: &mut TestAppContext,
+) {
+    let (model, window, view) = open(cx, &directory());
+    let field = NumberField::EqBand(EqKind::Input, 0, EqBandField::GainDb);
+    set_toggle(
+        &view,
+        window,
+        ToggleField::EqEnabled(EqKind::Input),
+        false,
+        cx,
+    );
+    set_toggle(&view, window, ToggleField::RumbleFilter, true, cx);
+    set_number(&view, window, field, "-", cx);
+    navigate(&model, window, Section::InputEq, cx);
+
+    view.read_with(cx, |v, cx| {
+        let options = v
+            .draft
+            .to_stage_options(crate::audio::FilterStage::InputEq)
+            .unwrap();
+        assert!(options.rumble_filter);
+        assert!(!options.input_eq.enabled);
+        assert!(!v.section_preview(Section::InputEq, cx).unwrap().graphs[0].dimmed);
+        assert_eq!(
+            v.draft.to_options().unwrap_err().field,
+            Some(ErrorField::Number(field))
+        );
+    });
+    window
+        .update(cx, |_, w, _| {
+            assert!(w.find("section-plot:inputEq:0").visible());
+            assert!(w.try_find("section-preview-invalid:inputEq").is_none());
+        })
+        .unwrap();
     cleanup(model, window, cx);
 }

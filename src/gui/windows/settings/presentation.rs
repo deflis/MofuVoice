@@ -1,5 +1,6 @@
 use super::*;
 use gpui_kit::base::TestSupportExt as _;
+use overview::preview::{self, Preview};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum FieldStyle {
@@ -12,6 +13,7 @@ impl SettingsView {
     pub(super) fn render_toggle(
         &self,
         field: ToggleField,
+        show_label: bool,
         owner: Entity<Self>,
         cx: &App,
     ) -> AnyElement {
@@ -24,7 +26,7 @@ impl SettingsView {
             .flex()
             .flex_col()
             .gap_2()
-            .child(t(field.label()))
+            .when(show_label, |row| row.child(t(field.label())))
             .child(
                 Button::new(SharedString::from(format!("toggle:{}", field.id())))
                     .label(t(if value { "有効" } else { "無効" }))
@@ -131,13 +133,21 @@ impl SettingsView {
         } else {
             field.label(self.draft.pitch_unit)
         };
+        let visible_label = match (style, field) {
+            (FieldStyle::Number, NumberField::EqBand(_, _, band_field)) => t(band_field.label()),
+            _ => t(&label),
+        };
         let field_id = field.id();
         let mut row = div()
-            .id(SharedString::from(format!("field:{field_id}")))
+            .id(SharedString::from(if style == FieldStyle::SimpleSlider {
+                format!("simple-field:{field_id}")
+            } else {
+                format!("field:{field_id}")
+            }))
             .flex()
             .flex_col()
             .gap_2()
-            .child(t(&label));
+            .child(visible_label);
         if style != FieldStyle::Number {
             let spec = numbers::slider(field, self.draft.pitch_unit).expect("slider field");
             let valid = spec.valid(value);
@@ -259,24 +269,192 @@ impl SettingsView {
         row.test_support().into_any_element()
     }
 
-    pub(super) fn detail_button(
+    pub(super) fn details_disclosure(
         &self,
         section: Section,
         owner: Entity<Self>,
+        window: &Window,
         cx: &App,
     ) -> AnyElement {
-        let enabled = self.draft.section_enabled(section);
         let model = self.model.read(cx);
+        let expanded = self.expanded_details.contains(&section);
         let locked = if section == Section::Devices {
             model.transport_locked()
         } else {
             model.dsp_locked()
         };
-        Button::new(SharedString::from(format!("details:{}", section.id())))
-            .label(self.model.read(cx).text("詳細設定"))
-            .disabled(locked || !enabled)
-            .on_click(move |_, w, cx| owner.update(cx, |v, cx| v.open_details(section, w, cx)))
+        let label = format!(
+            "{} {}",
+            if expanded { "▾" } else { "▸" },
+            model.text("詳細設定"),
+        );
+        let panel_owner = owner.clone();
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                Button::new(SharedString::from(format!("details:{}", section.id())))
+                    .label(label)
+                    .disabled(locked || !self.draft.section_enabled(section))
+                    .on_click(move |_, w, cx| {
+                        owner.update(cx, |v, cx| v.toggle_details(section, w, cx));
+                    }),
+            )
+            .when(expanded, |group| {
+                group.child(self.render_details(section, panel_owner, window, cx))
+            })
             .into_any_element()
+    }
+
+    pub(super) fn number_grid(&self, fields: &[NumberField], window: &Window, cx: &App) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .children(fields.chunks(2).map(|row| {
+                div()
+                    .flex()
+                    .gap_3()
+                    .children(row.iter().map(|&field| {
+                        div().flex_1().min_w_0().child(self.render_number(
+                            field,
+                            FieldStyle::Number,
+                            window,
+                            cx,
+                        ))
+                    }))
+                    .when(row.len() == 1, |row| row.child(div().flex_1()))
+            }))
+    }
+
+    pub(super) fn section_preview(
+        &self,
+        section: Section,
+        cx: &App,
+    ) -> Result<Preview, DraftError> {
+        let stage = section.filter_stage().expect("expected a filter section");
+        let preferences = &self.model.read(cx).preferences;
+        // The two level processors share a DSP stage. Validate the selected
+        // controls with defaults for its sibling section.
+        let options = if matches!(section, Section::AutoLevel | Section::PostCompressor) {
+            let mut draft = SettingsDraft::from_options(&Options::default());
+            draft.sample_rate = self.draft.sample_rate;
+            let field = primary_toggle(section);
+            draft.set_toggle(field, self.draft.toggle(field));
+            let fields = if section == Section::AutoLevel {
+                AUTO_LEVEL_FIELDS
+            } else {
+                POST_COMPRESSOR_FIELDS
+            };
+            for field in fields {
+                draft.set_number_text(field, self.draft.number_text(field).into());
+            }
+            draft.to_stage_options(stage)?
+        } else {
+            self.draft.to_stage_options(stage)?
+        };
+        Ok(preview::build_section(section, &options, preferences))
+    }
+
+    pub(super) fn render_section_header(
+        &self,
+        section: Section,
+        owner: Entity<Self>,
+        cx: &App,
+    ) -> Div {
+        let model = self.model.read(cx);
+        let p = crate::gui::theme::palette(cx);
+        let hpf = section == Section::InputEq && self.draft.rumble_filter;
+        let enabled = self.draft.section_enabled(section) || hpf;
+        let status = model.text(if enabled { "有効" } else { "無効" });
+        let card = div()
+            .id(SharedString::from(format!(
+                "section-preview:{}",
+                section.id()
+            )))
+            .border_1()
+            .border_color(p.border)
+            .rounded_md()
+            .bg(p.surface)
+            .p_2()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .test_support();
+        let card = match self.section_preview(section, cx) {
+            Ok(preview) => {
+                card.child(div().flex().gap_2().children(
+                    preview.graphs.into_iter().enumerate().map(|(i, graph)| {
+                        div()
+                            .id(SharedString::from(format!(
+                                "section-plot:{}:{i}",
+                                section.id()
+                            )))
+                            .flex_1()
+                            .min_w_0()
+                            .child(plots::render(graph, cx))
+                            .test_support()
+                    }),
+                ))
+                .children(preview.values.into_iter().map(|value| {
+                    div()
+                        .text_size(px(12.))
+                        .text_color(p.secondary)
+                        .child(value)
+                }))
+            }
+            Err(_) => card.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "section-preview-invalid:{}",
+                        section.id()
+                    )))
+                    .text_size(px(12.))
+                    .text_color(p.secondary)
+                    .child(
+                        model.text("入力途中または範囲外の値があるため、グラフを表示できません。"),
+                    )
+                    .test_support(),
+            ),
+        };
+        div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(div().text_lg().child(model.text(section.label())))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(p.secondary)
+                                    .child(status),
+                            )
+                            .when(hpf, |label| {
+                                label.child(div().text_size(px(12.)).child("HPF"))
+                            }),
+                    )
+                    .child(self.render_toggle(primary_toggle(section), false, owner, cx)),
+            )
+            .child(card.when(!enabled, |card| {
+                card.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(p.secondary)
+                        .child(model.text("現在オフです（設定値はそのまま保持されます）。")),
+                )
+            }))
     }
 
     pub(super) fn render_page(
@@ -288,17 +466,10 @@ impl SettingsView {
     ) -> AnyElement {
         let model = self.model.read(cx);
         let t = |s: &str| model.text(s);
-        let mut body = div()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .child(div().text_lg().child(t(section.label())));
+        let mut body = div().flex().flex_col().flex_shrink_0().gap_3();
         match section {
             Section::Voice => {
-                body = body
-                    .child(self.render_toggle(ToggleField::VoiceEnabled, owner.clone(), cx))
-                    .child(self.detail_button(section, owner.clone(), cx))
-                    .child(self.render_select(SelectField::PitchUnit, cx));
+                body = body.child(self.render_select(SelectField::PitchUnit, cx));
                 if self.draft.pitch_unit == PitchUnit::Percent {
                     body = body.child(t(
                         "100%が元の高さ、50%で1オクターブ下、200%で1オクターブ上です。",
@@ -326,15 +497,16 @@ impl SettingsView {
                     owner.clone(),
                     cx,
                 ));
-                body = body.child(self.render_toggle(ToggleField::PreserveFormants, owner, cx));
-                if !self.draft.voice_enabled {
-                    body = body.child(t("現在オフです（設定値はそのまま保持されます）。"));
-                }
+                body = body.child(self.render_toggle(
+                    ToggleField::PreserveFormants,
+                    true,
+                    owner.clone(),
+                    cx,
+                ));
+                body = body.child(self.details_disclosure(section, owner, window, cx));
             }
             Section::InputEq | Section::PreConversionEq | Section::PostConversionEq => {
                 let kind = EqKind::from_section(section).expect("EQ section");
-                body =
-                    body.child(self.render_toggle(ToggleField::EqEnabled(kind), owner.clone(), cx));
                 if self.draft.eq(kind).enabled {
                     for index in 0..self.draft.eq(kind).bands.len() {
                         body = body.child(self.render_number(
@@ -344,22 +516,18 @@ impl SettingsView {
                             cx,
                         ));
                     }
-                    body = body.child(self.detail_button(section, owner.clone(), cx));
-                } else {
-                    body = body.child(t("現在オフです（設定値はそのまま保持されます）。"));
                 }
                 if section == Section::InputEq {
                     body = body
                         .child(div().border_t_1().pt_3().child(t("低域カット（ハイパスフィルター）")))
-                        .child(self.render_toggle(ToggleField::RumbleFilter, owner, cx))
+                        .child(self.render_toggle(ToggleField::RumbleFilter, true, owner.clone(), cx))
                         .child(t(
                             "マイクの吹かれ音や机の振動ノイズを抑えます。入力EQとは個別にオン・オフできます。",
                         ));
                 }
+                body = body.child(self.details_disclosure(section, owner, window, cx));
             }
             Section::Deesser => {
-                body =
-                    body.child(self.render_toggle(ToggleField::DeesserEnabled, owner.clone(), cx));
                 if self.draft.deesser_enabled {
                     body = body
                         .child(self.render_number(
@@ -370,129 +538,96 @@ impl SettingsView {
                         ))
                         .child(t(
                             "サ行が刺さるときは右へ、声がこもるときは左へ動かします。「さしすせそ」と話してオン・オフを聴き比べてみてください。",
-                        ))
-                        .child(self.detail_button(section, owner, cx));
+                        ));
                     if self.deesser_custom() {
                         body = body.child(t(
                             "詳細設定の調整値を使用中です（このスライダーでは最大減衰量だけが変わります）。",
                         ));
                     }
-                } else {
-                    body = body.child(t("現在オフです（設定値はそのまま保持されます）。"));
                 }
+                body = body.child(self.details_disclosure(section, owner, window, cx));
             }
-            Section::NoiseGate | Section::AutoLevel | Section::PostCompressor => {
-                let toggle = match section {
-                    Section::NoiseGate => ToggleField::NoiseGateEnabled,
-                    Section::AutoLevel => ToggleField::LevelEnabled,
-                    _ => ToggleField::PostCompressorEnabled,
-                };
-                body = body.child(self.render_toggle(toggle, owner.clone(), cx));
-                if self.draft.section_enabled(section) {
-                    body = body.child(self.detail_button(section, owner, cx));
+            Section::NoiseGate => {
+                body = body.child(self.render_select(SelectField::GateThresholdMode, cx));
+                if self.draft.gate_threshold_mode == GateThresholdMode::Manual {
+                    body = body.child(self.render_number(
+                        NumberField::GateThresholdDb,
+                        FieldStyle::Number,
+                        window,
+                        cx,
+                    ));
                 } else {
-                    body = body.child(t("現在オフです（設定値はそのまま保持されます）。"));
+                    body = body.child(t("背景ノイズに合わせてしきい値を自動調整します。"));
                 }
+                body = body.child(self.number_grid(
+                    &[NumberField::GateAttackMs, NumberField::GateReleaseMs],
+                    window,
+                    cx,
+                ));
             }
-            Section::Devices => {
-                body = body.child(self.render_devices(owner, cx));
+            Section::AutoLevel => {
+                body = body
+                    .child(self.number_grid(&AUTO_LEVEL_FIELDS, window, cx))
+                    .child(self.reset_button(ResetTarget::AutoLevel, "標準に戻す", owner, cx));
+            }
+            Section::PostCompressor => {
+                body = body
+                    .child(self.number_grid(&POST_COMPRESSOR_FIELDS, window, cx))
+                    .child(self.reset_button(ResetTarget::PostCompressor, "標準に戻す", owner, cx));
             }
             Section::Compressor => {
-                body = body
-                    .child(self.render_toggle(ToggleField::CompressorEnabled, owner, cx))
-                    .child(self.render_number(
+                body = body.child(self.number_grid(
+                    &[
                         NumberField::CompressorThresholdDb,
-                        FieldStyle::Number,
-                        window,
-                        cx,
-                    ))
-                    .child(self.render_number(
                         NumberField::CompressorRatio,
-                        FieldStyle::Number,
-                        window,
-                        cx,
-                    ))
-                    .child(self.render_number(
                         NumberField::CompressorAttackMs,
-                        FieldStyle::Number,
-                        window,
-                        cx,
-                    ))
-                    .child(self.render_number(
                         NumberField::CompressorReleaseMs,
-                        FieldStyle::Number,
-                        window,
-                        cx,
-                    ));
-                if !self.draft.compressor_enabled {
-                    body = body.child(t("現在オフです（設定値はそのまま保持されます）。"));
-                }
+                    ],
+                    window,
+                    cx,
+                ));
             }
             Section::Limiter => {
-                body = body
-                    .child(self.render_toggle(ToggleField::LimiterEnabled, owner, cx))
-                    .child(self.render_number(
-                        NumberField::LimiterCeilingDb,
-                        FieldStyle::Number,
-                        window,
-                        cx,
-                    ))
-                    .child(self.render_number(
-                        NumberField::LimiterReleaseMs,
-                        FieldStyle::Number,
-                        window,
-                        cx,
-                    ));
-                if !self.draft.limiter_enabled {
-                    body = body.child(t("現在オフです（設定値はそのまま保持されます）。"));
-                }
+                body = body.child(self.number_grid(
+                    &[NumberField::LimiterCeilingDb, NumberField::LimiterReleaseMs],
+                    window,
+                    cx,
+                ));
             }
             Section::Dereverb => {
-                body = body
-                    .child(self.render_toggle(ToggleField::DereverbEnabled, owner, cx))
-                    .child(self.render_number(
-                        NumberField::DereverbAmount,
-                        FieldStyle::Number,
-                        window,
-                        cx,
-                    ))
-                    .child(self.render_number(
-                        NumberField::DereverbDecayMs,
-                        FieldStyle::Number,
-                        window,
-                        cx,
-                    ));
-                if !self.draft.dereverb_enabled {
-                    body = body.child(t("現在オフです（設定値はそのまま保持されます）。"));
-                }
+                body = body.child(self.number_grid(
+                    &[NumberField::DereverbAmount, NumberField::DereverbDecayMs],
+                    window,
+                    cx,
+                ));
             }
             Section::Reverb => {
-                body = body
-                    .child(self.render_toggle(ToggleField::ReverbEnabled, owner, cx))
-                    .child(self.render_number(
+                body = body.child(self.number_grid(
+                    &[
                         NumberField::ReverbMix,
-                        FieldStyle::Number,
-                        window,
-                        cx,
-                    ))
-                    .child(self.render_number(
                         NumberField::ReverbPreDelayMs,
-                        FieldStyle::Number,
-                        window,
-                        cx,
-                    ))
-                    .child(self.render_number(
                         NumberField::ReverbDecayMs,
-                        FieldStyle::Number,
-                        window,
-                        cx,
-                    ));
-                if !self.draft.reverb_enabled {
-                    body = body.child(t("現在オフです（設定値はそのまま保持されます）。"));
-                }
+                    ],
+                    window,
+                    cx,
+                ));
             }
-            Section::Overview => unreachable!("overview is rendered by overview::render"),
+            Section::Overview | Section::Devices => unreachable!("expected a filter section"),
         }
         body.into_any_element()
     }
 }
+
+const AUTO_LEVEL_FIELDS: [NumberField; 4] = [
+    NumberField::LevelTargetDb,
+    NumberField::LevelMaxGainDb,
+    NumberField::LevelFloorDb,
+    NumberField::LevelResponseMs,
+];
+
+const POST_COMPRESSOR_FIELDS: [NumberField; 4] = [
+    NumberField::PostCompressorThresholdDb,
+    NumberField::PostCompressorRatio,
+    NumberField::PostCompressorAttackMs,
+    NumberField::PostCompressorReleaseMs,
+];

@@ -31,11 +31,10 @@ impl Language {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Section {
     Overview,
     Devices,
-    Voice,
     InputEq,
     Limiter,
     NoiseGate,
@@ -43,6 +42,7 @@ pub enum Section {
     Deesser,
     Compressor,
     PreConversionEq,
+    Voice,
     PostConversionEq,
     AutoLevel,
     PostCompressor,
@@ -50,10 +50,7 @@ pub enum Section {
 }
 
 impl Section {
-    pub const ALL: [Self; 14] = [
-        Self::Overview,
-        Self::Devices,
-        Self::Voice,
+    pub const CHAIN: [Self; 12] = [
         Self::InputEq,
         Self::Limiter,
         Self::NoiseGate,
@@ -61,6 +58,24 @@ impl Section {
         Self::Deesser,
         Self::Compressor,
         Self::PreConversionEq,
+        Self::Voice,
+        Self::PostConversionEq,
+        Self::AutoLevel,
+        Self::PostCompressor,
+        Self::Reverb,
+    ];
+
+    pub const ALL: [Self; 14] = [
+        Self::Overview,
+        Self::Devices,
+        Self::InputEq,
+        Self::Limiter,
+        Self::NoiseGate,
+        Self::Dereverb,
+        Self::Deesser,
+        Self::Compressor,
+        Self::PreConversionEq,
+        Self::Voice,
         Self::PostConversionEq,
         Self::AutoLevel,
         Self::PostCompressor,
@@ -71,7 +86,6 @@ impl Section {
         match self {
             Self::Overview => "overview",
             Self::Devices => "devices",
-            Self::Voice => "voice",
             Self::InputEq => "inputEq",
             Self::Limiter => "limiter",
             Self::NoiseGate => "noiseGate",
@@ -79,6 +93,7 @@ impl Section {
             Self::Deesser => "deesser",
             Self::Compressor => "compressor",
             Self::PreConversionEq => "preConversionEq",
+            Self::Voice => "voice",
             Self::PostConversionEq => "postConversionEq",
             Self::AutoLevel => "autoLevel",
             Self::PostCompressor => "postCompressor",
@@ -90,7 +105,6 @@ impl Section {
         match self {
             Self::Overview => "フィルタ構成",
             Self::Devices => "音声デバイス",
-            Self::Voice => "声の変換",
             Self::InputEq => "入力EQ",
             Self::Limiter => "ピーク保護",
             Self::NoiseGate => "ノイズゲート",
@@ -98,6 +112,7 @@ impl Section {
             Self::Deesser => "ディエッサー",
             Self::Compressor => "コンプレッサー",
             Self::PreConversionEq => "変換前EQ",
+            Self::Voice => "声の変換",
             Self::PostConversionEq => "変換後EQ",
             Self::AutoLevel => "自動音量調整",
             Self::PostCompressor => "変換後コンプレッサー",
@@ -122,6 +137,23 @@ impl Section {
             FilterStage::PostConversionEq => Self::PostConversionEq,
             FilterStage::Level => Self::AutoLevel,
             FilterStage::Reverb => Self::Reverb,
+        }
+    }
+
+    pub fn filter_stage(self) -> Option<FilterStage> {
+        match self {
+            Self::InputEq => Some(FilterStage::InputEq),
+            Self::Limiter => Some(FilterStage::Limiter),
+            Self::NoiseGate => Some(FilterStage::NoiseGate),
+            Self::Dereverb => Some(FilterStage::Dereverb),
+            Self::Deesser => Some(FilterStage::Deesser),
+            Self::Compressor => Some(FilterStage::Compressor),
+            Self::PreConversionEq => Some(FilterStage::PreConversionEq),
+            Self::Voice => Some(FilterStage::Voice),
+            Self::PostConversionEq => Some(FilterStage::PostConversionEq),
+            Self::AutoLevel | Self::PostCompressor => Some(FilterStage::Level),
+            Self::Reverb => Some(FilterStage::Reverb),
+            Self::Overview | Self::Devices => None,
         }
     }
 }
@@ -212,6 +244,31 @@ fn english_map() -> &'static BTreeMap<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chain_matches_filter_stage_order_and_mapping() {
+        assert_eq!(Section::ALL[2..], Section::CHAIN);
+        assert_eq!(
+            Section::CHAIN.map(Section::filter_stage),
+            [
+                Some(FilterStage::InputEq),
+                Some(FilterStage::Limiter),
+                Some(FilterStage::NoiseGate),
+                Some(FilterStage::Dereverb),
+                Some(FilterStage::Deesser),
+                Some(FilterStage::Compressor),
+                Some(FilterStage::PreConversionEq),
+                Some(FilterStage::Voice),
+                Some(FilterStage::PostConversionEq),
+                Some(FilterStage::Level),
+                Some(FilterStage::Level),
+                Some(FilterStage::Reverb),
+            ]
+        );
+        assert_eq!(Section::Overview.filter_stage(), None);
+        assert_eq!(Section::Devices.filter_stage(), None);
+        assert!(Section::CHAIN.is_sorted());
+    }
 
     #[test]
     fn missing_or_invalid_preferences_default_independently() {

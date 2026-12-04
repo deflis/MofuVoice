@@ -1,18 +1,14 @@
 use super::presentation::FieldStyle;
 use super::*;
-use crate::audio::FilterStage;
 use gpui_kit::base::TestSupportExt as _;
 
 impl SettingsView {
-    pub(super) fn open_details(
+    pub(super) fn toggle_details(
         &mut self,
         section: Section,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.draft.section_enabled(section) {
-            return;
-        }
         if section == Section::Devices {
             if self.model.update(cx, |m, _| m.device_operation_locked()) {
                 return;
@@ -20,6 +16,15 @@ impl SettingsView {
         } else if self.model.read(cx).dsp_locked() {
             return;
         }
+        if self.expanded_details.remove(&section) {
+            window.refresh();
+            cx.notify();
+            return;
+        }
+        if !self.draft.section_enabled(section) {
+            return;
+        }
+        self.expanded_details.insert(section);
         let mode_changed = if let Some(kind) = EqKind::from_section(section) {
             let eq = self.draft.eq_mut(kind);
             if eq.mode != UiMode::Pro {
@@ -39,41 +44,25 @@ impl SettingsView {
             self.notice.clear();
             self.notify_host(cx);
         }
-        let weak = cx.weak_entity();
-        window.open_dialog(cx, move |dialog, window, cx| {
-            let owner = weak.upgrade().expect("settings window owns its modal");
-            let view = owner.read(cx);
-            let model = view.model.read(cx);
-            dialog
-                .title(format!(
-                    "{} · {}",
-                    model.text(section.label()),
-                    model.text("詳細設定")
-                ))
-                .width(px(650.))
-                .overlay_closable(false)
-                .child(view.render_details(section, owner.clone(), window, cx))
-                .footer(
-                    Button::new("close-details")
-                        .label(model.text("閉じる"))
-                        .on_click(|_, w, cx| w.close_dialog(cx)),
-                )
-        });
         window.refresh();
         cx.notify();
     }
 
-    fn render_details(
+    pub(super) fn render_details(
         &self,
         section: Section,
         owner: Entity<Self>,
         window: &Window,
         cx: &App,
     ) -> AnyElement {
+        let p = crate::gui::theme::palette(cx);
         let mut body = div()
             .id("details-content")
-            .max_h(px(500.))
-            .overflow_y_scroll()
+            .border_1()
+            .bg(p.surface)
+            .border_color(p.border)
+            .rounded_md()
+            .p_3()
             .flex()
             .flex_col()
             .gap_3();
@@ -86,8 +75,7 @@ impl SettingsView {
             }
             Section::Voice => {
                 let algorithm = self.draft.pitch_algorithm;
-                let formant = self.draft.formant_shift.parse::<f64>().unwrap_or(0.);
-                let vocoder = voice::uses_vocoder(algorithm, formant);
+                let vocoder = voice::uses_vocoder(algorithm, self.draft.formant_shift.parse().ok());
                 let psola = voice::uses_psola(algorithm);
                 if algorithm != PitchAlgorithm::StftAsym {
                     body = body.child(self.render_select(SelectField::MathPrecision, cx));
@@ -103,9 +91,6 @@ impl SettingsView {
                         .child(self.render_select(SelectField::PsolaPitchEstimator, cx))
                         .child(self.render_select(SelectField::PsolaAnalysisWindow, cx))
                         .child(self.render_select(SelectField::PsolaSynthesisWindow, cx));
-                }
-                if let Ok(options) = self.draft.to_stage_options(FilterStage::Voice, &self.base) {
-                    body = body.child(voice::latency(&options, model));
                 }
                 if vocoder {
                     body = body.child(self.reset_button(
@@ -147,22 +132,16 @@ impl SettingsView {
                     .child(model.text(
                         "サ行などの鋭い高域を検出し、その帯域だけを動的に抑えます（圧縮比 4:1・追加遅延なし）。",
                     ))
-                    .child(self.render_number(
-                        NumberField::DeesserFrequencyHz,
-                        FieldStyle::Number, window, cx,
-                    ))
-                    .child(self.render_number(
-                        NumberField::DeesserThresholdDb,
-                        FieldStyle::Number, window, cx,
-                    ))
-                    .child(self.render_number(NumberField::DeesserRangeDb, FieldStyle::Number, window, cx))
-                    .child(self.render_number(
-                        NumberField::DeesserAttackMs,
-                        FieldStyle::Number, window, cx,
-                    ))
-                    .child(self.render_number(
-                        NumberField::DeesserReleaseMs,
-                        FieldStyle::Number, window, cx,
+                    .child(self.number_grid(
+                        &[
+                            NumberField::DeesserFrequencyHz,
+                            NumberField::DeesserThresholdDb,
+                            NumberField::DeesserRangeDb,
+                            NumberField::DeesserAttackMs,
+                            NumberField::DeesserReleaseMs,
+                        ],
+                        window,
+                        cx,
                     ))
                     .child(self.reset_button(
                         ResetTarget::Deesser,
@@ -171,89 +150,6 @@ impl SettingsView {
                         cx,
                     ));
             }
-            Section::NoiseGate => {
-                if self.draft.gate_threshold_mode == GateThresholdMode::Auto {
-                    body = body.child(model.text("背景ノイズに合わせてしきい値を自動調整します。"));
-                }
-                body = body.child(self.render_select(SelectField::GateThresholdMode, cx));
-                if self.draft.gate_threshold_mode == GateThresholdMode::Manual {
-                    body = body.child(self.render_number(
-                        NumberField::GateThresholdDb,
-                        FieldStyle::Number,
-                        window,
-                        cx,
-                    ));
-                }
-                body = body
-                    .child(self.render_number(
-                        NumberField::GateAttackMs,
-                        FieldStyle::Number,
-                        window,
-                        cx,
-                    ))
-                    .child(self.render_number(
-                        NumberField::GateReleaseMs,
-                        FieldStyle::Number,
-                        window,
-                        cx,
-                    ));
-            }
-            Section::AutoLevel => {
-                body = body
-                    .child(self.render_number(
-                        NumberField::LevelTargetDb,
-                        FieldStyle::Number,
-                        window,
-                        cx,
-                    ))
-                    .child(self.render_number(
-                        NumberField::LevelMaxGainDb,
-                        FieldStyle::Number,
-                        window,
-                        cx,
-                    ))
-                    .child(self.render_number(
-                        NumberField::LevelFloorDb,
-                        FieldStyle::Number,
-                        window,
-                        cx,
-                    ))
-                    .child(self.render_number(
-                        NumberField::LevelResponseMs,
-                        FieldStyle::Number,
-                        window,
-                        cx,
-                    ))
-                    .child(self.reset_button(ResetTarget::AutoLevel, "標準に戻す", owner, cx));
-            }
-            Section::PostCompressor => {
-                body = body
-                    .child(self.render_number(
-                        NumberField::PostCompressorThresholdDb,
-                        FieldStyle::Number,
-                        window,
-                        cx,
-                    ))
-                    .child(self.render_number(
-                        NumberField::PostCompressorRatio,
-                        FieldStyle::Number,
-                        window,
-                        cx,
-                    ))
-                    .child(self.render_number(
-                        NumberField::PostCompressorAttackMs,
-                        FieldStyle::Number,
-                        window,
-                        cx,
-                    ))
-                    .child(self.render_number(
-                        NumberField::PostCompressorReleaseMs,
-                        FieldStyle::Number,
-                        window,
-                        cx,
-                    ))
-                    .child(self.reset_button(ResetTarget::PostCompressor, "標準に戻す", owner, cx));
-            }
             Section::InputEq | Section::PreConversionEq | Section::PostConversionEq => {
                 let kind = EqKind::from_section(section).expect("EQ section");
                 let eq = self.draft.eq(kind);
@@ -261,14 +157,26 @@ impl SettingsView {
                     "ピーキングEQです。Q値が小さいほど広い帯域に、大きいほど狭い帯域に効きます。",
                 ));
                 for index in 0..eq.bands.len() {
-                    for field in EqBandField::ALL {
-                        body = body.child(self.render_number(
+                    let fields = div().flex().gap_2().children(EqBandField::ALL.map(|field| {
+                        div().flex_1().min_w_0().child(self.render_number(
                             NumberField::EqBand(kind, index, field),
                             FieldStyle::Number,
                             window,
                             cx,
-                        ));
-                    }
+                        ))
+                    }));
+                    body = body.child(
+                        div()
+                            .border_1()
+                            .border_color(p.border)
+                            .rounded_md()
+                            .p_2()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(format!("{} {}", model.text("バンド"), index + 1))
+                            .child(fields),
+                    );
                 }
                 body = body.child(self.render_number(
                     NumberField::EqOutputDb(kind),
@@ -322,14 +230,7 @@ impl SettingsView {
                         ),
                 );
             }
-            _ => {}
-        }
-        if self.error.is_some() {
-            body = body.child(
-                div()
-                    .text_color(crate::gui::theme::palette(cx).danger)
-                    .child(self.error_text(cx)),
-            );
+            _ => unreachable!("this section has no inline details"),
         }
         body.test_support().into_any_element()
     }
