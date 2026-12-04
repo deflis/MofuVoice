@@ -195,12 +195,6 @@ pub fn pitch_algorithm_label(
     }
 }
 
-pub fn pitch_algorithm_name_label(name: &str) -> &str {
-    crate::pitch::PitchAlgorithm::parse(name)
-        .map(|algorithm| pitch_algorithm_label(algorithm, false))
-        .unwrap_or(name)
-}
-
 fn english_map() -> &'static BTreeMap<String, String> {
     static EN: OnceLock<BTreeMap<String, String>> = OnceLock::new();
     EN.get_or_init(|| {

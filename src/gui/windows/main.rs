@@ -48,6 +48,62 @@ impl Render for MainView {
         } else {
             m.error.clone()
         };
+        let palette = crate::gui::theme::palette(cx);
+        let (status_label, status_color) = if m.shutting_down() {
+            (t("終了中"), palette.secondary)
+        } else if m.info.phase == "running" {
+            if m.muted {
+                (t("ミュート中"), palette.warning)
+            } else {
+                (
+                    t(crate::gui::model::phase_label(m.info.phase)),
+                    palette.accent,
+                )
+            }
+        } else if !error_text.is_empty() {
+            (t("エラー"), palette.danger)
+        } else {
+            (
+                t(crate::gui::model::phase_label(m.info.phase)),
+                palette.secondary,
+            )
+        };
+        let status_badge = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .rounded(px(999.))
+            .bg(palette.raised)
+            .border_1()
+            .border_color(status_color)
+            .text_size(px(12.))
+            .text_color(status_color)
+            .child(div().size(px(7.)).rounded(px(999.)).bg(status_color))
+            .child(status_label);
+
+        let transport_button = Button::new("audio-toggle")
+            .when(!audio_busy, |b| b.primary())
+            .when(audio_busy, |b| b.secondary())
+            .label(t(if audio_stopping {
+                "停止中…"
+            } else if audio_busy {
+                "音声を停止"
+            } else {
+                "音声を開始"
+            }))
+            .disabled(audio_toggle_disabled)
+            .on_click(cx.listener(|v, _, _, cx| {
+                v.model.update(cx, |m, cx| {
+                    if m.active {
+                        m.stop(cx);
+                    } else {
+                        m.start(false, cx);
+                    }
+                })
+            }));
+
         layout::surface(cx)
             .id("main-content")
             .overflow_y_scroll()
@@ -63,19 +119,6 @@ impl Render for MainView {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(
-                                div()
-                                    .px_2()
-                                    .py_1()
-                                    .rounded_xl()
-                                    .bg(crate::gui::theme::palette(cx).raised)
-                                    .text_color(crate::gui::theme::palette(cx).accent)
-                                    .child(t(if m.shutting_down() {
-                                        "終了中"
-                                    } else {
-                                        crate::gui::model::phase_label(m.info.phase)
-                                    })),
-                            )
                             .child(
                                 Button::new("language")
                                     .label(if m.preferences.language == Language::Ja {
@@ -95,6 +138,14 @@ impl Render for MainView {
                                             cx.notify();
                                         })
                                     })),
+                            )
+                            .child(
+                                Button::new("settings")
+                                    .label(t("設定"))
+                                    .disabled(m.shutting_down())
+                                    .on_click(cx.listener(|v, _, _, cx| {
+                                        v.model.update(cx, |m, cx| m.open_settings(None, cx))
+                                    })),
                             ),
                     ),
             )
@@ -102,66 +153,70 @@ impl Render for MainView {
                 div()
                     .flex()
                     .flex_col()
-                    .w_full()
-                    .gap(px(6.))
+                    .gap_3()
+                    .p_3()
+                    .rounded(px(8.))
+                    .bg(palette.surface)
+                    .border_1()
+                    .border_color(palette.border)
                     .child(
-                        Button::new("audio-toggle")
-                            .when(!audio_busy, |b| b.primary())
-                            .when(audio_busy, |b| b.secondary())
-                            .w_full()
-                            .h(px(46.))
-                            .label(t(if audio_stopping {
-                                "停止中…"
-                            } else if audio_busy {
-                                "音声を停止"
-                            } else {
-                                "音声を開始"
-                            }))
-                            .disabled(audio_toggle_disabled)
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                v.model.update(cx, |m, cx| {
-                                    if m.active {
-                                        m.stop(cx);
-                                    } else {
-                                        m.start(false, cx);
-                                    }
-                                })
-                            })),
+                        div()
+                            .flex()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .child(status_badge)
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(palette.muted)
+                                    .child(format!("{} {MUTE_HOTKEY_LABEL}", t("ミュート"))),
+                            ),
                     )
                     .child(
-                        Button::new("mute-audio")
-                            .w_full()
-                            .h(px(38.))
-                            .label(if m.muted {
-                                format!("{} ({MUTE_HOTKEY_LABEL})", t("ミュート解除"))
-                            } else {
-                                format!("{} ({MUTE_HOTKEY_LABEL})", t("ミュート"))
-                            })
-                            .disabled(m.shutting_down())
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                v.model.update(cx, |m, cx| m.toggle_mute(cx))
-                            })),
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(div().flex_1().child(transport_button))
+                            .child(
+                                div().flex_1().child(
+                                    Button::new("mute-audio")
+                                        .label(if m.muted {
+                                            t("ミュート解除")
+                                        } else {
+                                            t("ミュート")
+                                        })
+                                        .disabled(m.shutting_down())
+                                        .on_click(cx.listener(|v, _, _, cx| {
+                                            v.model.update(cx, |m, cx| m.toggle_mute(cx))
+                                        })),
+                                ),
+                            ),
                     ),
             )
-            .when_some(m.hotkey_error.as_ref(), |body, _| {
-                body.child(
-                    div()
-                        .text_color(crate::gui::theme::palette(cx).danger)
-                        .child(t("ショートカット Ctrl+Shift+M を登録できませんでした。")),
-                )
-            })
             .child(
                 div()
                     .flex()
                     .gap_2()
+                    .items_center()
                     .child(
-                        Button::new("voice-settings")
-                            .primary()
-                            .label(t("声を調整する"))
+                        div().flex_1().child(
+                            Button::new("voice-settings")
+                                .label(t("声を調整する"))
+                                .disabled(m.shutting_down())
+                                .on_click(cx.listener(|v, _, _, cx| {
+                                    v.model.update(cx, |m, cx| {
+                                        m.open_settings(Some(Section::Voice), cx)
+                                    })
+                                })),
+                        ),
+                    )
+                    .child(
+                        Button::new("spectrum")
+                            .label(t("スペアナ"))
                             .disabled(m.shutting_down())
                             .on_click(cx.listener(|v, _, _, cx| {
-                                v.model
-                                    .update(cx, |m, cx| m.open_settings(Some(Section::Voice), cx))
+                                v.model.update(cx, |m, cx| m.open_spectrum(cx))
                             })),
                     )
                     .child(
@@ -173,22 +228,6 @@ impl Render for MainView {
                             })),
                     )
                     .child(
-                        Button::new("spectrum")
-                            .label(t("スペアナ"))
-                            .disabled(m.shutting_down())
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                v.model.update(cx, |m, cx| m.open_spectrum(cx))
-                            })),
-                    )
-                    .child(
-                        Button::new("settings")
-                            .label(t("設定"))
-                            .disabled(m.shutting_down())
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                v.model.update(cx, |m, cx| m.open_settings(None, cx))
-                            })),
-                    )
-                    .child(
                         Button::new("inspect-audio")
                             .label(t("デバイス診断"))
                             .disabled(!can_start)
@@ -197,6 +236,47 @@ impl Render for MainView {
                             })),
                     ),
             )
+            .when_some(start_guidance, |body, message| {
+                body.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .p_2()
+                        .rounded(px(6.))
+                        .bg(palette.surface)
+                        .border_1()
+                        .border_color(palette.warning)
+                        .child(div().text_color(palette.warning).child(t(
+                            if unsaved_draft && m.info.phase == "running" {
+                                "未保存の設定変更があります。"
+                            } else {
+                                message
+                            },
+                        )))
+                        .child(
+                            Button::new("device-settings")
+                                .label(t(if unsaved_draft {
+                                    "設定を確認"
+                                } else {
+                                    "音声デバイスを設定"
+                                }))
+                                .disabled(m.shutting_down())
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    v.model.update(cx, |m, cx| {
+                                        m.open_settings(
+                                            Some(if unsaved_draft {
+                                                m.preferences.section
+                                            } else {
+                                                Section::Devices
+                                            }),
+                                            cx,
+                                        )
+                                    })
+                                })),
+                        ),
+                )
+            })
             .when(m.device_warning.is_some() && !unsaved_draft, |body| {
                 body.child(
                     Button::new("refresh-saved-devices")
@@ -207,17 +287,22 @@ impl Render for MainView {
                         })),
                 )
             })
-            .when_some(
-                m.info.dsp_ms.zip(m.info.pitch_algorithm),
-                |body, (ms, algorithm)| {
-                    let algorithm = t(crate::gui::preferences::pitch_algorithm_name_label(
-                        algorithm,
-                    ));
-                    body.child(format!("{algorithm} · {} {ms:.2} ms", t("DSP遅延")))
-                },
-            )
             .when(!m.apply_notice.is_empty(), |body| {
-                body.child(m.apply_notice.clone())
+                body.child(
+                    div()
+                        .text_color(palette.secondary)
+                        .child(m.apply_notice.clone()),
+                )
+            })
+            .when_some(m.hotkey_error.as_ref(), |body, _| {
+                body.child(
+                    div()
+                        .text_color(palette.danger)
+                        .child(t("ショートカット Ctrl+Shift+M を登録できませんでした。")),
+                )
+            })
+            .when(!error_text.is_empty(), |body| {
+                body.child(div().text_color(palette.danger).child(error_text))
             })
             .when(
                 m.quit_save_failed || (m.quit_requested && !m.closing && !m.quit_writing),
@@ -231,47 +316,6 @@ impl Render for MainView {
                     )
                 },
             )
-            .when_some(start_guidance, |body, message| {
-                body.child(t(if unsaved_draft && m.info.phase == "running" {
-                    "未保存の設定変更があります。"
-                } else {
-                    message
-                }))
-                .child(
-                    Button::new("device-settings")
-                        .label(t(if unsaved_draft {
-                            "設定を確認"
-                        } else {
-                            "音声デバイスを設定"
-                        }))
-                        .disabled(m.shutting_down())
-                        .on_click(cx.listener(move |v, _, _, cx| {
-                            v.model.update(cx, |m, cx| {
-                                m.open_settings(
-                                    Some(if unsaved_draft {
-                                        m.preferences.section
-                                    } else {
-                                        Section::Devices
-                                    }),
-                                    cx,
-                                )
-                            })
-                        })),
-                )
-            })
-            .child(div().child(format!(
-                "{} Hz · {}{}",
-                m.saved.sample_rate,
-                m.saved.frames,
-                t("サンプル")
-            )))
-            .when(!error_text.is_empty(), |body| {
-                body.child(
-                    div()
-                        .text_color(crate::gui::theme::palette(cx).danger)
-                        .child(error_text),
-                )
-            })
     }
 }
 
