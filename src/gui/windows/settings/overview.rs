@@ -1,4 +1,4 @@
-mod preview;
+pub(super) mod preview;
 use super::*;
 use crate::audio::FilterStage;
 use gpui_kit::base::TestSupportExt as _;
@@ -29,42 +29,19 @@ pub(super) fn render(
                     .label(format!("↓  {}", t(section.label())))
                     .disabled(model.dsp_locked())
                     .on_click(cx.listener(move |v, _, _, cx| {
-                        let mut changed = false;
-                        v.model.update(cx, |m, cx| {
-                            if !m.dsp_locked() && m.preferences.section != section {
-                                m.preferences.section = section;
-                                m.quit_save_failed = false;
-                                changed = true;
-                                cx.notify();
-                            }
-                        });
-                        if changed {
-                            v.discard_target = CloseTarget::None;
-                        }
+                        v.select_section(section, cx);
                     })),
             );
-        let toggles: Vec<(ToggleField, &str)> = match stage {
+        let toggles = match stage {
             FilterStage::InputEq => vec![
-                (ToggleField::EqEnabled(EqKind::Input), "EQ"),
+                (primary_toggle(section), "EQ"),
                 (ToggleField::RumbleFilter, "HPF"),
             ],
-            FilterStage::Limiter => vec![(ToggleField::LimiterEnabled, "有効")],
-            FilterStage::NoiseGate => vec![(ToggleField::NoiseGateEnabled, "有効")],
-            FilterStage::Dereverb => vec![(ToggleField::DereverbEnabled, "有効")],
-            FilterStage::Deesser => vec![(ToggleField::DeesserEnabled, "有効")],
-            FilterStage::Compressor => vec![(ToggleField::CompressorEnabled, "有効")],
-            FilterStage::PreConversionEq => {
-                vec![(ToggleField::EqEnabled(EqKind::PreConversion), "有効")]
-            }
-            FilterStage::Voice => vec![(ToggleField::VoiceEnabled, "有効")],
-            FilterStage::PostConversionEq => {
-                vec![(ToggleField::EqEnabled(EqKind::PostConversion), "有効")]
-            }
             FilterStage::Level => vec![
-                (ToggleField::LevelEnabled, "自動音量調整"),
+                (primary_toggle(section), "自動音量調整"),
                 (ToggleField::PostCompressorEnabled, "コンプレッサー"),
             ],
-            FilterStage::Reverb => vec![(ToggleField::ReverbEnabled, "有効")],
+            _ => vec![(primary_toggle(section), "有効")],
         };
         let mut switches = div().flex().gap_2();
         for (field, label) in toggles {
@@ -73,7 +50,7 @@ pub(super) fn render(
                 Button::new(SharedString::from(format!("overview:{}", field.id())))
                     .label(t(label))
                     .selected(enabled)
-                    .disabled(model.dsp_locked())
+                    .disabled(!view.editable_toggle(field, cx))
                     .on_click(cx.listener(move |v, _, window, cx| {
                         v.set_toggle(field, !enabled, window, cx)
                     })),
@@ -82,7 +59,7 @@ pub(super) fn render(
         card = card.child(switches);
         // Validate each stage independently so an unfinished field in another
         // page does not hide otherwise valid configured responses.
-        match view.draft.to_stage_options(stage, &view.base) {
+        match view.draft.to_stage_options(stage) {
             Ok(options) => {
                 card = card.child(t(if preview::enabled(stage, &options) {
                     "有効"

@@ -182,13 +182,19 @@ impl SettingsView {
         self.model.read(cx).resolve_backend(self.draft.backend)
     }
 
-    pub(super) fn render_devices(&self, owner: Entity<Self>, cx: &App) -> AnyElement {
+    pub(super) fn render_devices(
+        &self,
+        owner: Entity<Self>,
+        window: &Window,
+        cx: &App,
+    ) -> AnyElement {
         let m = self.model.read(cx);
         let t = |s: &str| m.text(s);
         let kind = self.resolved_backend(cx);
         let mut body = div()
             .flex()
             .flex_col()
+            .flex_shrink_0()
             .gap_3()
             .child(self.render_select(SelectField::Device(DeviceSlot::Input), cx));
         if kind == BackendKind::Cpal {
@@ -361,7 +367,7 @@ impl SettingsView {
                     .disabled(m.transport_locked() || self.pending())
                     .on_click(move |_, _, cx| refresh.update(cx, |v, cx| v.discover(cx))),
             )
-            .child(self.detail_button(Section::Devices, owner, cx));
+            .child(self.details_disclosure(Section::Devices, owner, window, cx));
         body.into_any_element()
     }
 }

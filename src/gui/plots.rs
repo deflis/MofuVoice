@@ -45,14 +45,17 @@ pub fn active_eq_response(settings: &EqSettings, rate: u32, frequency: f64, rumb
     }
 }
 pub fn eq_diagram(settings: &EqSettings, rate: u32, rumble: bool, description: String) -> Diagram {
-    let values: Vec<_> = (0..=120)
-        .map(|i| {
-            let frequency = 20. * 1000f64.powf(i as f64 / 120.);
-            (
-                frequency,
-                active_eq_response(settings, rate, frequency, rumble),
-            )
-        })
+    let mut frequencies: Vec<_> = (0..=120)
+        .map(|i| 20. * 1000f64.powf(i as f64 / 120.))
+        .collect();
+    if settings.enabled {
+        frequencies.extend(settings.bands.iter().map(|band| band.frequency));
+    }
+    frequencies.sort_unstable_by(f64::total_cmp);
+    frequencies.dedup();
+    let values: Vec<_> = frequencies
+        .into_iter()
+        .map(|f| (f, active_eq_response(settings, rate, f, rumble)))
         .collect();
     let min = (values.iter().map(|(_, db)| *db).fold(-12., f64::min) / 6.).floor() * 6.;
     let max = (values.iter().map(|(_, db)| *db).fold(6., f64::max) / 6.).ceil() * 6.;
@@ -107,6 +110,35 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn narrow_coincident_eq_bands_include_the_exact_center_in_the_path() {
+        let eq = EqSettings {
+            enabled: true,
+            output_db: 0.,
+            bands: vec![
+                crate::eq::Band {
+                    frequency: 15_450.,
+                    gain_db: -12.,
+                    q: 8.,
+                };
+                crate::eq::MAX_BANDS
+            ],
+        };
+        eq.validate().unwrap();
+        let graph = super::eq_diagram(&eq, 44_100, false, "EQ".into());
+        let path = &graph.paths[0];
+        assert_eq!(path.len(), 122);
+        assert!(path.windows(2).all(|points| points[0].0 < points[1].0));
+        assert_eq!(graph.markers.len(), crate::eq::MAX_BANDS);
+        for marker in &graph.markers {
+            assert!(path.contains(marker));
+        }
+        for &(_, y) in path.iter().chain(&graph.markers) {
+            assert!((22. ..=86.).contains(&y), "{y}");
+        }
+    }
+
     #[test]
     fn response_includes_trim_and_headroom() {
         let mut settings = EqSettings {

@@ -26,18 +26,19 @@ use crate::{
     pitch::{MathPrecision, PitchAlgorithm, PitchEstimator, StftMode},
 };
 use fields::Choice;
+use gpui_kit::base::{TestSupportExt as _, TestTextExt as _};
 use gpui_kit::{
     component::{
         button::{Button, ButtonVariants},
         input::{InputEvent, InputState, NumberInput, NumberInputEvent, StepAction},
         select::{Select, SelectEvent, SelectState},
         slider::{Slider, SliderEvent, SliderState, SliderValue},
-        Disableable, Selectable, WindowExt,
+        Disableable, Selectable, Sizable,
     },
     prelude::FluentBuilder,
     *,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum CloseTarget {
@@ -102,6 +103,7 @@ pub struct SettingsView {
     model: Entity<AppModel>,
     base: Options,
     draft: SettingsDraft,
+    expanded_details: BTreeSet<Section>,
     selects: SelectControls,
     numbers: BTreeMap<NumberField, NumberControl>,
     _select_subscriptions: Vec<Subscription>,
@@ -230,6 +232,7 @@ impl SettingsView {
             model,
             base: options,
             draft,
+            expanded_details: BTreeSet::new(),
             selects,
             numbers: BTreeMap::new(),
             _select_subscriptions: select_subscriptions,
@@ -530,55 +533,142 @@ impl SettingsView {
     }
 }
 
+fn primary_toggle(section: Section) -> ToggleField {
+    match section {
+        Section::InputEq => ToggleField::EqEnabled(EqKind::Input),
+        Section::NoiseGate => ToggleField::NoiseGateEnabled,
+        Section::Dereverb => ToggleField::DereverbEnabled,
+        Section::Deesser => ToggleField::DeesserEnabled,
+        Section::Compressor => ToggleField::CompressorEnabled,
+        Section::PreConversionEq => ToggleField::EqEnabled(EqKind::PreConversion),
+        Section::Voice => ToggleField::VoiceEnabled,
+        Section::PostConversionEq => ToggleField::EqEnabled(EqKind::PostConversion),
+        Section::AutoLevel => ToggleField::LevelEnabled,
+        Section::PostCompressor => ToggleField::PostCompressorEnabled,
+        Section::Limiter => ToggleField::LimiterEnabled,
+        Section::Reverb => ToggleField::ReverbEnabled,
+        Section::Overview | Section::Devices => unreachable!("expected a filter section"),
+    }
+}
+
+impl SettingsView {
+    fn select_section(&mut self, section: Section, cx: &mut Context<Self>) {
+        let changed = self.model.update(cx, |m, cx| {
+            if m.dsp_locked() || m.preferences.section == section {
+                return false;
+            }
+            m.preferences.section = section;
+            m.quit_save_failed = false;
+            cx.notify();
+            true
+        });
+        if changed {
+            self.discard_target = CloseTarget::None;
+        }
+    }
+}
+
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let model = self.model.read(cx);
         let section = model.preferences.section;
         let locked = model.busy || model.saving || model.shutting_down() || self.pending();
         let t = |s: &str| model.text(s);
+        let p = crate::gui::theme::palette(cx);
+        let nav_button = |item: Section, label: String| {
+            Button::new(SharedString::from(format!("nav-{}", item.id())))
+                .small()
+                .flex_1()
+                .min_w_0()
+                .justify_start()
+                .label(label)
+                .selected(section == item)
+                .disabled(model.dsp_locked())
+                .on_click(cx.listener(move |v, _, _, cx| v.select_section(item, cx)))
+        };
+        let chain_label = t("処理順（入力 ↓ 出力）");
         let mut nav = div()
             .id("settings-navigation")
-            .w(px(185.))
+            .w(px(264.))
             .flex_shrink_0()
+            .min_h_0()
             .flex()
             .flex_col()
-            .gap_2()
-            .overflow_y_scroll();
-        for item in Section::ALL {
-            let selected = section == item;
+            .gap_1()
+            .overflow_y_scroll()
+            .child(nav_button(Section::Overview, t(Section::Overview.label())).flex_none())
+            .child(nav_button(Section::Devices, t(Section::Devices.label())).flex_none())
+            .child(
+                div()
+                    .border_t_1()
+                    .border_color(p.border)
+                    .mt_2()
+                    .pt_2()
+                    .text_size(px(12.))
+                    .text_color(p.secondary)
+                    .child(chain_label.clone())
+                    .test_text(chain_label),
+            );
+        for (index, item) in Section::CHAIN.into_iter().enumerate() {
+            let field = primary_toggle(item);
+            let enabled = self.draft.toggle(field);
+            let hpf = if item == Section::InputEq && self.draft.rumble_filter {
+                " · HPF"
+            } else {
+                ""
+            };
             nav = nav.child(
-                Button::new(SharedString::from(format!("nav-{}", item.id())))
-                    .label(t(item.label()))
-                    .selected(selected)
-                    .disabled(model.dsp_locked())
-                    .on_click(cx.listener(move |v, _, _, cx| {
-                        let mut changed = false;
-                        v.model.update(cx, |m, cx| {
-                            if !m.dsp_locked() && m.preferences.section != item {
-                                m.preferences.section = item;
-                                m.quit_save_failed = false;
-                                changed = true;
-                                cx.notify();
-                            }
-                        });
-                        if changed {
-                            v.discard_target = CloseTarget::None;
-                        }
-                    })),
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .gap_1()
+                    .child(nav_button(
+                        item,
+                        format!("{}  {}{hpf}", index + 1, t(item.label())),
+                    ))
+                    .child(
+                        Button::new(SharedString::from(format!("chain-toggle:{}", field.id())))
+                            .small()
+                            .w(px(48.))
+                            .flex_shrink_0()
+                            .label(if enabled { "ON" } else { "OFF" })
+                            .when(enabled, |button| button.primary())
+                            .selected(enabled)
+                            .disabled(!self.editable_toggle(field, cx))
+                            .on_click(cx.listener(move |v, _, window, cx| {
+                                v.set_toggle(field, !enabled, window, cx)
+                            })),
+                    ),
             );
         }
+
         let mut content = div()
             .id("settings-content")
             .flex_1()
             .min_w_0()
+            .min_h_0()
             .flex()
             .flex_col()
             .gap_3()
             .overflow_y_scroll();
-        if section == Section::Overview {
-            content = overview::render(content, model, self, cx);
-        } else {
-            content = content.child(self.render_page(section, cx.entity(), window, cx));
+        let mut page = div()
+            .id(SharedString::from(section.id()))
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .gap_3();
+        match section {
+            Section::Overview => content = overview::render(content, model, self, cx),
+            Section::Devices => {
+                page = page.child(div().text_lg().flex_shrink_0().child(t(section.label())));
+                content = content.child(self.render_devices(cx.entity(), window, cx));
+            }
+            _ => {
+                page = page.child(self.render_section_header(section, cx.entity(), cx));
+                content = content.child(self.render_page(section, cx.entity(), window, cx));
+            }
         }
 
         let error = self.error_text(cx);
@@ -597,7 +687,7 @@ impl Render for SettingsView {
                     .min_h_0()
                     .gap_4()
                     .child(nav)
-                    .child(content),
+                    .child(page.child(content.test_support())),
             )
             .when(model.active && section == Section::Voice, |body| {
                 body.child(div().text_size(px(12.)).child(t("動作中に設定を切り替えると、一瞬音が途切れたりモニターの遅れが変わったりすることがあります。")))
@@ -647,5 +737,5 @@ impl Render for SettingsView {
 }
 
 pub fn window_options() -> WindowOptions {
-    layout::window_options("設定 / Settings", 1000., 760., 800., 480.)
+    layout::window_options("設定 / Settings", 1080., 780., 820., 520.)
 }
