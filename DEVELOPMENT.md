@@ -4,6 +4,8 @@
 
 もふボイス（MofuVoice）の開発者・上級者向けリファレンスです。ソースコードからのビルド、開発・テストコマンド、CLI ツール（`mofu-voice-cli`）、設定ファイル形式、および DSP アーキテクチャとアルゴリズム仕様をまとめています。
 
+ピッチシフターのオフライン評価は [evaluation/README.md](evaluation/README.md) を参照してください。
+
 ---
 
 ## 1. 技術スタックとリポジトリ構成
@@ -24,6 +26,7 @@
 | :--- | :--- |
 | `MofuVoice`（`src/bin/gui.rs`） | デスクトップ GUI アプリ（`required-features = ["desktop"]`、`default-run`） |
 | `mofu-voice-cli`（`src/bin/cli.rs`） | ヘッドレス実行・デバイス検査・計測用 CLI |
+| `mofu-eval`（`src/bin/mofu_eval.rs`） | オフライン評価用レンダリング・計測 CLI（`evaluation/scripts/evaluate.py` から使用） |
 | `default` | `["cpal-backend", "asio"]` |
 | `cpal-backend` | CPAL 音声バックエンドを有効化 |
 | `asio` | Windows 向け ASIO 音声バックエンドを有効化（`cfg(windows)`） |
@@ -36,7 +39,8 @@
 src/
 ├── bin/
 │   ├── gui.rs                  # GUI エントリポイント（MofuVoice）
-│   └── cli.rs                  # CLI エントリポイント（mofu-voice-cli）
+│   ├── cli.rs                  # CLI エントリポイント（mofu-voice-cli）
+│   └── mofu_eval.rs            # オフライン評価 CLI エントリポイント（mofu-eval）
 ├── audio.rs                    # DspChain / AudioProcessor / 11 段階 FILTER_STAGES 定義
 ├── backend.rs                  # AudioBackend トレイト・バックエンド選択（auto/cpal/asio）
 ├── asio.rs / cpal_backend.rs   # 各音声バックエンドとバッファリング（audio_queue.rs）

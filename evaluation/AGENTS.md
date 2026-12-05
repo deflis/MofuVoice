@@ -1,0 +1,8 @@
+# Offline Evaluation Guidelines
+
+- Prefer trusted, well-established, version-pinned external libraries for offline corpus preparation and library-backed objective scoring (such as SciPy resampling, NumPy FFT, Praat/Parselmouth, pystoi, pesq, and UTMOS). Do not re-implement complex evaluation algorithms when a trusted external implementation exists; simple closed-form metrics (such as SNR, SI-SDR, and LSD) may be computed directly with NumPy provided their exact formulas and analysis conditions are documented in `evaluation/README.md`.
+- Keep direct Python execution (`python evaluation/scripts/*.py`, or the `evaluation/.venv` interpreter) as the canonical entry point for evaluation workflows. Use `evaluation/mise.toml` strictly for tool version pins and environment setup tasks (no evaluation run tasks), and do not add evaluation-specific changes to the root `mise.toml`.
+- Use the latest stable toolchain for offline evaluation, while keeping versions explicitly pinned for reproducibility.
+- Follow the root guidelines for DSP used by the product, including the processing exercised by the offline renderer.
+- Keep ignore rules for evaluation artifacts (downloaded sources, generated corpora, outputs, caches, virtual environments) in `evaluation/.gitignore`; do not add evaluation-specific rules to the root `.gitignore`.
+- When comparing evaluation runs, review both overall and per-corpus tables, read F0 RMSE together with voiced capture rate, read formant shift mean and RMSE together with paired frame counts using the same `--formant-ceiling`, cross-check round-trip results against single-pass results, and compare processing time only across settings with equivalent voice quality and F0 accuracy.

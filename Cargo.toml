@@ -15,6 +15,10 @@ name = "MofuVoice"
 path = "src/bin/gui.rs"
 required-features = ["desktop"]
 
+[[bin]]
+name = "mofu-eval"
+path = "src/bin/mofu_eval.rs"
+
 [features]
 default = ["cpal-backend", "asio"]
 cpal-backend = ["dep:cpal"]
