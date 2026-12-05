@@ -145,8 +145,8 @@ def round_trip(spectrum, reference, result):
     }
 
 
-def render(renderer, source, destination, args, shift):
-    log = command(renderer, source, destination, shift, args.formant_shift, args.algorithm, *args.dsp_args)
+def render(renderer, source, destination, args, shift, formant_shift):
+    log = command(renderer, source, destination, shift, formant_shift, args.algorithm, *args.dsp_args)
     (destination / "render.log").write_text(log, encoding="utf-8")
     match = re.search(r"trimmed by (\d+) samples\. Full-scale samples: (\d+)/(\d+)", log)
     if not match:
@@ -297,7 +297,8 @@ def main():
         raise RuntimeError("Dry analysis control failed")
     checks = {}
     for shift in SHIFTS:
-        path, metadata = render(renderer, control, run / "control" / f"{shift:+d}", args, shift)
+        path, metadata = render(renderer, control, run / "control" / f"{shift:+d}",
+                                args, shift, args.formant_shift)
         generated = t * (160 * 2 ** (shift / 12))
         known = sum(np.sin(2 * np.pi * h * generated) / h for h in range(1, 7)) * 0.2
         expected = ratio_errors(control_ref, known, shift)
@@ -313,13 +314,15 @@ def main():
         reference = pitch_track(original)
         base = {"name": source.name, "corpus": groups[source.name]}
         for shift in SHIFTS:
-            path, metadata = render(renderer, source, run / "single" / f"{shift:+d}" / source.stem, args, shift)
+            path, metadata = render(renderer, source, run / "single" / f"{shift:+d}" / source.stem,
+                                    args, shift, args.formant_shift)
             if metadata["trim_samples"] != probes[shift][0]["declared_samples"]:
                 raise ValueError(f"Probe and renderer latency differ for {path}")
             clips.append({**base, "shift": shift, "audio": path.relative_to(run).as_posix(),
                           **metadata, **ratio_errors(reference, wave_float(path), shift)})
             if shift in ROUND_TRIPS:
-                back, second = render(renderer, path, run / "roundtrip" / f"{shift:+d}" / source.stem, args, -shift)
+                back, second = render(renderer, path, run / "roundtrip" / f"{shift:+d}" / source.stem,
+                                      args, -shift, -args.formant_shift)
                 rounds.append({**base, "k": shift, "audio": back.relative_to(run).as_posix(),
                                "first_trim_samples": metadata["trim_samples"], **second,
                                **round_trip(spectrum, original, wave_float(back))})
