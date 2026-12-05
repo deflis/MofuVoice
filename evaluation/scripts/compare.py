@@ -4,8 +4,8 @@ import json
 import math
 from pathlib import Path
 
-from corpus import CORPUS_HASH_KEYS, read_scored_pcm
-from evaluate import evaluation_parser
+from corpus import corpus_identity, read_scored_pcm
+from evaluate import evaluation_parser, require_current_results
 from formants import FORMANTS, result_formant_config, summarize_formant
 
 
@@ -45,18 +45,15 @@ def compare_f0(left, right, label):
 
 
 def compare(left, right):
+    require_current_results(left, "First run")
+    require_current_results(right, "Second run")
     formant_config = result_formant_config(left)
     equal(formant_config, result_formant_config(right), "formant evaluation settings")
     equal(left["algorithm"], right["algorithm"], "algorithm")
     a, b = left["environment"], right["environment"]
-    for key in ("git", "cargo_lock_sha256", "rustc", "cargo", "python", "packages"):
+    for key in ("git", "source_changes_sha256", "cargo_lock_sha256", "rustc", "cargo", "python", "packages"):
         equal(a[key], b[key], key)
-    for key in CORPUS_HASH_KEYS:
-        equal(a.get(key), b.get(key), key)
-    if "source_changes_sha256" in a or "source_changes_sha256" in b:
-        equal(a.get("source_changes_sha256"), b.get("source_changes_sha256"), "source changes")
-    elif a["tracked_changes"] or b["tracked_changes"]:
-        raise ValueError("Older dirty runs lack a source fingerprint")
+    equal(corpus_identity(a, "First run"), corpus_identity(b, "Second run"), "corpus")
     equal(settings(a["argv"]), settings(b["argv"]), "evaluation options")
     equal(formant_config is not None, evaluation_parser().parse_args(a["argv"]).measure_formants,
           "formant evaluation coverage")
@@ -65,8 +62,8 @@ def compare(left, right):
         ("clips", "shift", ("trim_samples", "full_scale"),
          {}, {"utmos": 0.001, "utmos_input": 0.001}),
         ("round_trips", "k", ("samples", "trim_samples", "first_trim_samples", "active_lsd_frames", "full_scale"),
-         {"lsd_db": 0.001, "lsd_to_8khz_db": 0.001, "sdr_db": 0.001, "si_sdr_db": 0.001},
-         {"stoi": 0.001, "pesq": 0.001}),
+         {"lsd_db": 0.001, "lsd_to_8khz_db": 0.001, "snr_db": 0.001, "si_sdr_db": 0.001, "stoi": 0.001},
+         {"pesq": 0.001}),
     ):
         rows, repeated = left[section], right[section]
         equal(len(rows), len(repeated), section)
@@ -116,14 +113,11 @@ def main():
     results = [json.loads((run / "results.json").read_text(encoding="utf-8")) for run in args.runs]
     compare(*results)
     for run, result in zip(args.runs, results):
-        require_hash = result["environment"].get("scored_pcm_sha256", False)
-        if not require_hash:
-            print(f"Legacy output has no required PCM hashes: {run}")
         for section in ("clips", "round_trips"):
             for row in result[section]:
-                read_scored_pcm(run / row["audio"], row, require_hash)
+                read_scored_pcm(run / row["audio"], row)
         for shift, row in result["harmonic_control"].items():
-            read_scored_pcm(run / "control" / f"{int(shift):+d}" / "processed.wav", row, require_hash)
+            read_scored_pcm(run / "control" / f"{int(shift):+d}" / "processed.wav", row)
     print("Repeatability check passed. Timing is excluded; missing optional scores are listed in each report.")
 
 

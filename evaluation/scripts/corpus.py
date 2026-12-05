@@ -29,7 +29,8 @@ ARCHIVES = {
 }
 RATE = 48000
 MIN_EVALUATION_FRAMES = RATE // 5 + 2048
-CORPUS_HASH_KEYS = ("manifest_sha256", "corpus_sha256")
+CORPUS_HASH_KEYS = ("manifest_entries_sha256", "corpus_sha256")
+RERUN = "Rerun evaluate.py with the current scripts."
 
 
 def parse_entries(text):
@@ -107,14 +108,28 @@ def read_pcm(path):
     return read_pcm_bytes(path.read_bytes(), path)
 
 
-def read_scored_pcm(path, row, require_hash):
+def read_scored_pcm(path, row):
+    if "output_pcm_sha256" not in row:
+        raise ValueError(f"Result row for {path} lacks output_pcm_sha256. {RERUN}")
     pcm = read_pcm(path)
     if len(pcm) != row["samples"] * 2:
         raise ValueError(f"Scored WAV length mismatch: {path}")
-    expected = row.get("output_pcm_sha256")
-    if (require_hash or expected is not None) and hashlib.sha256(pcm).hexdigest() != expected:
-        raise ValueError(f"Scored WAV PCM hash mismatch: {path}")
+    actual = hashlib.sha256(pcm).hexdigest()
+    if actual != row["output_pcm_sha256"]:
+        raise ValueError(f"Scored WAV PCM hash mismatch: {path} has {actual}, results expect {row['output_pcm_sha256']}")
     return pcm
+
+
+def corpus_identity(environment, label):
+    present = [key for key in CORPUS_HASH_KEYS if key in environment]
+    if len(present) != 1:
+        raise ValueError(f"{label} lacks a corpus fingerprint ({' or '.join(CORPUS_HASH_KEYS)}). {RERUN}")
+    return present[0], environment[present[0]]
+
+
+def fingerprint(rows):
+    encoded = json.dumps(rows, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def converted_wav(data):
@@ -179,10 +194,11 @@ class Clip:
 
 def load_corpus(directory):
     if directory is None:
-        manifest = MANIFEST.read_bytes()
+        rows = entries()
         clips = [Clip(CORPUS / name, member.split("/")[0], Path(name).stem, digest)
-                 for name, member, digest in parse_entries(manifest.decode("utf-8"))]
-        return clips, {"manifest_sha256": hashlib.sha256(manifest).hexdigest()}
+                 for name, member, digest in rows]
+        # Only the selected WAVs count; prose and row order in MANIFEST.md do not.
+        return clips, {"manifest_entries_sha256": fingerprint(sorted(rows))}
 
     paths = sorted((path for path in directory.resolve(strict=True).iterdir()
                     if path.is_file() and path.suffix.lower() == ".wav"), key=lambda path: path.name)
@@ -195,9 +211,7 @@ def load_corpus(directory):
         if len(read_pcm_bytes(data, path)) // 2 < MIN_EVALUATION_FRAMES:
             raise ValueError(f"Expected at least {MIN_EVALUATION_FRAMES} frames: {path}")
         clips.append(Clip(path, "カスタム", f"{index:04d}", hashlib.sha256(data).hexdigest()))
-    inventory = [(clip.source.name, clip.sha256) for clip in clips]
-    encoded = json.dumps(inventory, ensure_ascii=True, separators=(",", ":")).encode("ascii")
-    return clips, {"corpus_sha256": hashlib.sha256(encoded).hexdigest()}
+    return clips, {"corpus_sha256": fingerprint([(clip.source.name, clip.sha256) for clip in clips])}
 
 
 def main():

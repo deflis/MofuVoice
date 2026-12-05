@@ -3,23 +3,24 @@ import argparse
 import json
 from pathlib import Path
 import random
+import secrets
 
 import numpy as np
 from scipy.io.wavfile import write
 
-from corpus import CORPUS_HASH_KEYS, RATE, load_corpus, read_scored_pcm
-from evaluate import SHIFTS, evaluation_parser, pcm_float
+from corpus import RATE, corpus_identity, load_corpus, read_scored_pcm
+from evaluate import SHIFTS, evaluation_parser, pcm_float, require_current_results
 
 
 def read_run(directory, paths, shifts, corpus_metadata):
     results = json.loads((directory / "results.json").read_text(encoding="utf-8"))
-    if any(results["environment"].get(key) != corpus_metadata.get(key) for key in CORPUS_HASH_KEYS):
-        raise ValueError(f"Corpus mismatch: {directory}")
+    require_current_results(results, str(directory))
+    expected = corpus_identity(corpus_metadata, "Selected corpus")
+    if corpus_identity(results["environment"], str(directory)) != expected:
+        raise ValueError(f"Corpus mismatch: {directory} was evaluated on a different corpus than the one selected "
+                         "here. Pass the --corpus-dir used for that run, or rerun evaluate.py on this corpus.")
     outputs = {(row["name"], row["shift"]): row for row in results["clips"]}
     settings = results["environment"]["argv"]
-    require_hash = results["environment"].get("scored_pcm_sha256", False)
-    if not require_hash:
-        print(f"Legacy output has no required PCM hashes: {directory}")
     formant = evaluation_parser().parse_args(settings).formant_shift
     sounds = {}
     for path in paths:
@@ -32,7 +33,7 @@ def read_run(directory, paths, shifts, corpus_metadata):
             result = directory / row["audio"]
             if not result.is_file():
                 raise FileNotFoundError(result)
-            sounds[key] = result, row, require_hash
+            sounds[key] = result, row
     return sounds, {"algorithm": results["algorithm"], "formant_shift": formant,
                     "git": results["environment"]["git"], "argv": settings, "run": str(directory)}
 
@@ -60,7 +61,7 @@ def playback_pair(reference, candidates):
             for audio, gain in norm]
 
 
-def main():
+def listening_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reference_run", type=Path)
     parser.add_argument("--candidate", type=Path, help="A second completed run for same-shift A/B")
@@ -68,7 +69,13 @@ def main():
     parser.add_argument("--corpus-dir", type=Path, help="Directory of mono 48 kHz PCM16 WAV files")
     parser.add_argument("--shift", type=int, choices=(0, *SHIFTS), action="append",
                         help="Repeat to select shifts; 0 requires a formant evaluation run")
-    parser.add_argument("--seed", type=int, default=427)
+    parser.add_argument("--seed", type=int, default=secrets.randbits(64),
+                        help="Trial order seed; defaults to a fresh random value. Pass the seed from key.json to replay.")
+    return parser
+
+
+def main():
+    parser = listening_parser()
     args = parser.parse_args()
     shifts = tuple(dict.fromkeys(args.shift or SHIFTS))
     corpus, corpus_metadata = load_corpus(args.corpus_dir)

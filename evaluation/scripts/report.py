@@ -7,7 +7,8 @@ from pathlib import Path
 import shlex
 from statistics import mean
 
-from corpus import EVALUATION, RATE, ROOT
+from corpus import EVALUATION, RATE, ROOT, corpus_identity
+from evaluate import require_current_results
 from formants import FORMANTS, result_formant_config, summarize_formant
 
 
@@ -57,7 +58,7 @@ def speech_tables(clips, rounds):
         clipped = sum(row["full_scale"] for row in rows)
         samples = sum(row["samples"] for row in rows)
         rt.append([group, k, *(aggregate(rows, key) for key in (
-            "lsd_db", "lsd_to_8khz_db", "pesq", "stoi", "sdr_db", "si_sdr_db")), f"{clipped}/{samples}"])
+            "lsd_db", "lsd_to_8khz_db", "pesq", "stoi", "snr_db", "si_sdr_db")), f"{clipped}/{samples}"])
     return [
         "## 単方向 F0", "",
         "RMSE と平均誤差は前後とも有声のフレームを集計。±100 cent 内率の分母は原音の全有声フレーム。", "",
@@ -67,7 +68,7 @@ def speech_tables(clips, rounds):
         "発話ごとのモデル予測の平均と計測本数。差は同じ発話の出力 − 原音を集計。", "",
         *table(["コーパス", "シフト", "原音 UTMOS", "出力 UTMOS", "差"], mos),
         "", "## 往復変換", "", "発話ごとの平均と計測本数。", "",
-        *table(["コーパス", "k", "LSD 全帯域 dB", "LSD 0–8 kHz dB", "PESQ-WB", "STOI", "SDR dB",
+        *table(["コーパス", "k", "LSD 全帯域 dB", "LSD 0–8 kHz dB", "PESQ-WB", "STOI", "SNR dB",
                 "SI-SDR dB", "復路 full scale"], rt),
     ]
 
@@ -125,7 +126,9 @@ def runtime_tables(probes):
 
 
 def markdown(results, run, output):
+    require_current_results(results, str(run))
     env = results["environment"]
+    corpus_key, corpus_hash = corpus_identity(env, str(run))
     args = shlex.join(env["argv"])
     changes = "、".join(f"`{line.strip()}`" for line in env["tracked_changes"].splitlines())
     guide = EVALUATION / "README.md"
@@ -140,8 +143,8 @@ def markdown(results, run, output):
         f"- {env['rustc']}、{env['cargo']}、Python {env['python']}",
         "- " + "、".join(f"{name} {version or 'なし'}" for name, version in env["packages"].items()),
         f"- Git HEAD {env['git']}、追跡ファイルの変更 {changes or 'なし'}",
-        (f"- 入力一覧 SHA-256 {env['corpus_sha256']}" if "corpus_sha256" in env
-         else f"- MANIFEST SHA-256 {env['manifest_sha256']}"),
+        (f"- 入力一覧 SHA-256 {corpus_hash}" if corpus_key == "corpus_sha256"
+         else f"- MANIFEST 選定行 SHA-256 {corpus_hash}"),
         f"- Cargo.lock SHA-256 {env['cargo_lock_sha256']}",
         f"- 指標の計算条件は [評価手順](<{guide_link}>)。",
         "", "```sh",
@@ -161,7 +164,7 @@ def markdown(results, run, output):
                        f"{observed['both_voiced']}/{observed['ref_voiced']}"])
     lines += table(["シフト", "既知の目標倍音列 RMSE cent", "DSP 出力 RMSE cent", "DSP 出力も有声"], checks)
     lines += ["", "## 欠測・生データ", ""]
-    lines += [f"- {item}" for item in results["optional_status"]] or ["- 選択した追加指標に実行エラーなし。"]
+    lines += [f"- {item}" for item in results["optional_status"]] or ["- 欠測した追加指標なし。"]
     run_label = run.relative_to(ROOT).as_posix() if run.is_relative_to(ROOT) else run.as_posix()
     lines.append(f"- WAV、発話別 JSON、DSP 計測ログは `{run_label}/`。")
     weights = run / "utmos-checkpoint-sha256.txt"
