@@ -14,6 +14,17 @@ use gpui_kit::{
 };
 const AUTO_RESIZE_FALLBACK_MAX_HEIGHT: f32 = 720.;
 const AUTO_RESIZE_BOTTOM_MARGIN: f32 = 16.;
+const LOGO_SVG_BYTES: &[u8] = include_bytes!("../../../assets/logo-wordmark.svg");
+const LOGO_DISPLAY_WIDTH: f32 = 126.;
+const LOGO_DISPLAY_HEIGHT: f32 = 46.;
+
+fn logo_image() -> std::sync::Arc<Image> {
+    static LOGO: std::sync::OnceLock<std::sync::Arc<Image>> = std::sync::OnceLock::new();
+    LOGO.get_or_init(|| {
+        std::sync::Arc::new(Image::from_bytes(ImageFormat::Svg, LOGO_SVG_BYTES.to_vec()))
+    })
+    .clone()
+}
 
 pub struct MainView {
     model: Entity<AppModel>,
@@ -206,7 +217,14 @@ impl Render for MainView {
                     .justify_between()
                     .items_center()
                     .gap_2()
-                    .child(div().text_xl().child(t("もふボイス")))
+                    .child(
+                        div().id("app-logo").flex().items_center().child(
+                            img(logo_image())
+                                .w(px(LOGO_DISPLAY_WIDTH))
+                                .h(px(LOGO_DISPLAY_HEIGHT))
+                                .object_fit(ObjectFit::Contain),
+                        ),
+                    )
                     .child(
                         div()
                             .flex()
@@ -522,6 +540,26 @@ mod tests {
         assert_eq!(
             compute_auto_resize_height(px(500.), px(1.), px(720.), false, false),
             None
+        );
+    }
+
+    #[cfg(feature = "desktop-tests")]
+    #[gpui_kit::test]
+    fn logo_svg_renders_with_expected_dimensions_and_non_empty_pixels(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let rendered = cx.update(|cx| {
+            super::logo_image()
+                .to_image_data(cx.svg_renderer())
+                .expect("logo SVG should render via GPUI SvgRenderer")
+        });
+        let size = rendered.size(0);
+        assert!(size.width.0 > 0 && size.height.0 > 0);
+        assert_eq!(size.width.0 * 318, size.height.0 * 874);
+        let bytes = rendered.as_bytes(0).expect("rendered frame bytes");
+        assert!(
+            bytes.as_chunks::<4>().0.iter().any(|px| px[3] > 0),
+            "rendered logo should contain non-transparent pixels"
         );
     }
 

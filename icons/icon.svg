@@ -1,1 +1,39 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256"><rect width="256" height="256" rx="56" fill="#1a1512"/><path d="M48 128h24l16-44 24 88 24-116 24 140 20-68h28" fill="none" stroke="#e8783a" stroke-width="14" stroke-linecap="round" stroke-linejoin="round"/></svg>
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <defs>
+    <!-- ロゴのピンク（「もふ」）からラベンダーパープル（「ボイス」）へのグラデーション -->
+    <linearGradient id="bg-grad" x1="20" y1="16" x2="236" y2="240" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ff80b7"/>
+      <stop offset="50%" stop-color="#d476ea"/>
+      <stop offset="100%" stop-color="#8f50de"/>
+    </linearGradient>
+    <!-- 上部ツヤ用グラデーション -->
+    <linearGradient id="gloss-grad" x1="0" y1="16" x2="0" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.36"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+    <!-- 肉球シルエット（ロゴと統一した3つ指球＋ふっくらメインパッド） -->
+    <g id="paw">
+      <!-- メインパッド -->
+      <path d="M 128,128 C 154,128 178,148 179,173 C 180,192 165,204 147,202 C 139,201 134,196 128,196 C 122,196 117,201 109,202 C 91,204 76,192 77,173 C 78,148 102,128 128,128 Z"/>
+      <!-- 指球（左・中・右） -->
+      <ellipse cx="75" cy="112" rx="20" ry="25" transform="rotate(-22 75 112)"/>
+      <ellipse cx="128" cy="86" rx="22" ry="27"/>
+      <ellipse cx="181" cy="112" rx="20" ry="25" transform="rotate(22 181 112)"/>
+    </g>
+  </defs>
+
+  <!-- 角丸スクエア本体＋濃い紫の縁取り -->
+  <rect x="10" y="10" width="236" height="236" rx="56" fill="url(#bg-grad)" stroke="#6f3ca6" stroke-width="12"/>
+  <!-- 内側の繊細なハイライト枠 -->
+  <rect x="19" y="19" width="218" height="218" rx="48" fill="none" stroke="#ffffff" stroke-opacity="0.28" stroke-width="4"/>
+  <!-- 上部のぷっくり光沢 -->
+  <path d="M 66,22 L 190,22 C 216,22 234,40 234,66 L 234,88 C 196,106 164,114 128,114 C 92,114 60,106 22,88 L 22,66 C 22,40 40,22 66,22 Z" fill="url(#gloss-grad)"/>
+
+  <!-- 肉球の柔らかい影 -->
+  <use href="#paw" transform="translate(0, 7)" fill="#5c2d91" opacity="0.34"/>
+  <!-- 肉球本体 -->
+  <use href="#paw" fill="#ffffff"/>
+
+  <!-- さりげないキラキラ星アクセント（右上） -->
+  <path d="M 205,45 C 207,54 210,57 219,59 C 210,61 207,64 205,73 C 203,64 200,61 191,59 C 200,57 203,54 205,45 Z" fill="#fff4a8"/>
+</svg>
