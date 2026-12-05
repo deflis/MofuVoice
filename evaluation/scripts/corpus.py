@@ -12,7 +12,8 @@ from zipfile import ZipFile
 
 import numpy as np
 from scipy.io import wavfile
-from scipy.signal import resample_poly
+
+from offline_dsp import downsample
 
 EVALUATION = Path(__file__).resolve().parents[1]
 ROOT = EVALUATION.parent
@@ -65,7 +66,7 @@ def converted_wav(data):
     samples = samples.astype(np.float64) / (2 ** 31 if samples.dtype == np.int32 else 1)
     if not np.all(np.isfinite(samples)):
         raise ValueError("Non-finite sample in source WAV")
-    resampled = resample_poly(samples, 1, 2)
+    resampled = downsample(samples, 2)
     scaled = np.rint(resampled * 32768)
     if np.any((scaled < -32768) | (scaled > 32767)):
         raise ValueError("Corpus conversion would clip")

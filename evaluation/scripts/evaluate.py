@@ -15,9 +15,9 @@ from urllib.request import urlopen
 import numpy as np
 import parselmouth
 from scipy.io.wavfile import write as write_wav
-from scipy.signal import resample_poly
 
 from corpus import CORPUS, EVALUATION, MANIFEST, RATE, ROOT, entries, read_pcm, verify
+from offline_dsp import FFT_SIZE, downsample, real_magnitudes
 
 SHIFTS = (4, -4, 12)
 ROUND_TRIPS = (4, 12)
@@ -47,11 +47,14 @@ def build(run):
     renderer = next(item["executable"] for item in artifacts if item["target"]["name"] == "pitch_render")
     rlib = next(Path(file) for item in artifacts if item["target"]["name"] == "mofu_voice"
                 for file in item["filenames"] if file.endswith(".rlib"))
-    probe = run / ("probe.exe" if sys.platform == "win32" else "probe")
+    suffix = ".exe" if sys.platform == "win32" else ""
+    probe = run / f"probe{suffix}"
     command("rustc", "--edition=2021", "-C", "opt-level=3", "-C", "lto=thin",
             "--extern", f"mofu_voice={rlib}", "-L", f"dependency={rlib.parent}",
             SCRIPTS / "probe.rs", "-o", probe)
-    return renderer, probe
+    spectrum = run / f"spectrum{suffix}"
+    command("rustc", "--edition=2021", "-C", "opt-level=3", SCRIPTS / "spectrum.rs", "-o", spectrum)
+    return renderer, probe, spectrum
 
 
 def processing_probe(probe, cli, payload, block, run, shift):
@@ -110,9 +113,9 @@ def ratio_errors(reference, processed, semitones):
     }
 
 
-def round_trip(reference, result):
+def round_trip(spectrum, reference, result):
     ref, out = reference[EDGE:-EDGE], result[EDGE:-EDGE]
-    window = np.hanning(2049)[:-1]  # Periodic Hann.
+    window = 0.5 - 0.5 * np.cos(2 * np.pi * np.arange(FFT_SIZE) / FFT_SIZE)
     frames = np.lib.stride_tricks.sliding_window_view(ref, len(window))[::480]
     out_frames = np.lib.stride_tricks.sliding_window_view(out, len(window))[::480]
     rms = np.sqrt(np.mean(frames ** 2, axis=1))
@@ -120,13 +123,12 @@ def round_trip(reference, result):
         raise ValueError("Silent reference for LSD")
     active = rms >= np.max(rms) * 0.01
 
-    def spectrum_db(audio_frames):
-        magnitude = np.abs(np.fft.rfft(audio_frames[active] * window)) * (2 / window.sum())
-        magnitude[:, [0, -1]] *= 0.5
-        return 20 * np.log10(np.maximum(magnitude, 1e-4))
-
-    delta_sq = (spectrum_db(frames) - spectrum_db(out_frames)) ** 2
-    low_band = np.fft.rfftfreq(len(window), 1 / RATE) <= 8000
+    windowed = np.concatenate((frames[active], out_frames[active])) * window
+    magnitude = real_magnitudes(spectrum, windowed) * (2 / window.sum())
+    magnitude[:, [0, -1]] *= 0.5
+    ref_db, out_db = np.split(20 * np.log10(np.maximum(magnitude, 1e-4)), 2)
+    delta_sq = (ref_db - out_db) ** 2
+    low_band = np.arange(magnitude.shape[1]) * RATE <= 8000 * FFT_SIZE
     r, y = ref - ref.mean(), out - out.mean()
     target = r * (np.sum(r * y) / np.sum(r ** 2))
     tiny = np.finfo(float).tiny
@@ -224,7 +226,7 @@ def optional_metrics(run, clips, rounds, args):
                 errors.append(f"STOI {row['audio']}: {error}")
         if pesq:
             try:
-                row["pesq"] = float(pesq(16000, resample_poly(ref, 1, 3), resample_poly(out, 1, 3), "wb"))
+                row["pesq"] = float(pesq(16000, downsample(ref, 3), downsample(out, 3), "wb"))
             except Exception as error:
                 errors.append(f"PESQ {row['audio']}: {error}")
     return errors
@@ -256,7 +258,7 @@ def main():
     run = args.output.resolve()
     run.mkdir(parents=True, exist_ok=False)
     print(f"Building release renderer and probe in {run}", flush=True)
-    renderer, probe = build(run)
+    renderer, probe, spectrum = build(run)
 
     samples = [read_pcm(path) for path in paths]
     payload = struct.pack("<I", len(samples)) + b"".join(struct.pack("<I", len(pcm) // 2) + pcm for pcm in samples)
@@ -290,7 +292,7 @@ def main():
     control_input = wave_float(control)
     control_ref = pitch_track(control_input)
     dry_control = ratio_errors(control_ref, control_input, 0)
-    dry_lsd = round_trip(control_input, control_input)["lsd_db"]
+    dry_lsd = round_trip(spectrum, control_input, control_input)["lsd_db"]
     if abs(np.median(control_ref[1][control_ref[1] > 0]) - 160) > 1 or dry_control["rmse_cents"] != 0 or dry_lsd != 0:
         raise RuntimeError("Dry analysis control failed")
     checks = {}
@@ -320,7 +322,7 @@ def main():
                 back, second = render(renderer, path, run / "roundtrip" / f"{shift:+d}" / source.stem, args, -shift)
                 rounds.append({**base, "k": shift, "audio": back.relative_to(run).as_posix(),
                                "first_trim_samples": metadata["trim_samples"], **second,
-                               **round_trip(original, wave_float(back))})
+                               **round_trip(spectrum, original, wave_float(back))})
 
     print("Scoring optional metrics", flush=True)
     errors = optional_metrics(run, clips, rounds, args)
