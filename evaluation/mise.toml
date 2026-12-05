@@ -1,5 +1,5 @@
 [tools]
-python = "3.10.19"
+python = "3.13.18"
 uv = "0.13.10"
 
 [env]
@@ -8,7 +8,7 @@ UV_CACHE_DIR = "{{config_root}}/.cache/uv"
 [tasks.setup]
 description = "Create the evaluation environment and sync pinned dependencies"
 run = [
-  "uv venv --python python --allow-existing .venv",
+  "uv venv --python python --clear .venv",
   "uv pip sync --python .venv requirements.txt",
 ]
 
