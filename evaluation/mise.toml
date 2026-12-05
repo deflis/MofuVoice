@@ -1,0 +1,22 @@
+[tools]
+# praat-parselmouth has no Windows x64 wheel for Python 3.15 yet.
+python = "3.14.10"
+uv = "0.13.10"
+
+[env]
+UV_CACHE_DIR = "{{config_root}}/.cache/uv"
+
+[tasks.setup]
+description = "Create the evaluation environment and sync pinned dependencies"
+run = [
+  "uv venv --python python --clear .venv",
+  "uv pip sync --python .venv requirements.txt",
+]
+
+[tasks."setup:utmos"]
+description = "Install pinned UTMOS CPU dependencies (after setup)"
+run = "uv pip install --python .venv --index https://download.pytorch.org/whl/cpu --index-strategy unsafe-best-match -r requirements-utmos.txt"
+
+[tasks."setup:pesq"]
+description = "Install optional PESQ (after setup; requires a C compiler)"
+run = "uv pip install --python .venv pesq==0.0.4"
