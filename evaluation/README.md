@@ -42,7 +42,7 @@ python -X utf8 evaluation/scripts/listening.py evaluation/out/custom --corpus-di
 
 第 1 引数にアルゴリズム名（`--pitch-algorithm` のキー）を指定し、出力ディレクトリとレポート Markdown には新規パスを指定します。追加の DSP フラグは `--dsp-args` の後ろ（コマンド末尾）に渡します（`--pitch`・`--pitch-algorithm`・`--formant-shift` は `--dsp-args` には渡せず、`--formant-shift` は `evaluate.py` 側のオプションで指定します）。
 
-`pitch_render` と計測用 `probe` は既定で `evaluation/out/tools` に共有され、ソース／`Cargo.lock`／`rustc` が変わらない限り再ビルドしません。並列評価も同じ `--tools-dir` を共有してください（アルゴリズムごとに `CARGO_TARGET_DIR` を分ける必要はありません）。先に一度だけ用意する場合は `--prepare-tools`、強制再ビルドは `--rebuild-tools` です。
+評価用バイナリ `mofu-eval`（レンダリングと計測を兼ねる単一バイナリ）は既定で `evaluation/out/tools` に共有され、Git の `HEAD`／ソース差分／`Cargo.lock`／`rustc` が変わらない限り再ビルドしません。並列評価も同じ `--tools-dir` を共有してください（アルゴリズムごとに `CARGO_TARGET_DIR` を分ける必要はありません）。先に一度だけ用意する場合は `--prepare-tools`（最新なら再利用）、強制再ビルドは `--rebuild-tools` です。
 
 ```sh
 # 任意: 共有ツールを先に用意

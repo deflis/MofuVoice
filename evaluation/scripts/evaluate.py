@@ -13,6 +13,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 from urllib.request import urlopen
 import warnings
@@ -29,7 +30,6 @@ SHIFTS = (4, -4, 12)
 ROUND_TRIPS = (4, 12)
 BLOCKS = (128, 512)
 EDGE = RATE // 10
-SCRIPTS = Path(__file__).resolve().parent
 DEFAULT_TOOLS = EVALUATION / "out" / "tools"
 UTMOS_REVISION = "ed25eacbfa42b99156c36ebec67a733b5dbb9b79"
 UTMOS_CHECKPOINT = "utmos22_strong_step7459_v1.pt"
@@ -45,13 +45,14 @@ def command(*args, input_bytes=None):
     return output
 
 
-def tool_binaries(directory):
+def tool_binary(directory):
     suffix = ".exe" if sys.platform == "win32" else ""
-    return directory / f"pitch_render{suffix}", directory / f"probe{suffix}"
+    return directory / f"mofu-eval{suffix}"
 
 
 def tools_stamp():
     return {
+        "git": command("git", "rev-parse", "HEAD").strip(),
         "source_changes_sha256": source_changes_sha256(),
         "cargo_lock_sha256": hashlib.sha256((ROOT / "Cargo.lock").read_bytes()).hexdigest(),
         "rustc": command("rustc", "--version").strip(),
@@ -59,12 +60,12 @@ def tools_stamp():
 
 
 def tools_fresh(directory):
-    renderer, probe = tool_binaries(directory)
+    tool = tool_binary(directory)
     stamp_path = directory / "tools.json"
-    if not (renderer.is_file() and probe.is_file() and stamp_path.is_file()):
+    if not (tool.is_file() and stamp_path.is_file()):
         return False
     stamp = json.loads(stamp_path.read_text(encoding="utf-8"))
-    return all(stamp.get(key) == value for key, value in tools_stamp().items())
+    return stamp == tools_stamp()
 
 
 @contextmanager
@@ -87,36 +88,62 @@ def exclusive_lock(path, timeout=900):
         path.unlink(missing_ok=True)
 
 
+def stage_temp(directory, name):
+    fd, temp = tempfile.mkstemp(prefix=f".{name}.", suffix=".tmp", dir=directory)
+    os.close(fd)
+    return Path(temp)
+
+
 def compile_tools(directory):
     directory.mkdir(parents=True, exist_ok=True)
+    stamp_path = directory / "tools.json"
+    stamp_path.unlink(missing_ok=True)
     log = command("cargo", "build", "--locked", "--release", "--no-default-features",
-                  "--example", "pitch_render", "--message-format=json")
-    (directory / "cargo.jsonl").write_text(log, encoding="utf-8")
+                  "--bin", "mofu-eval", "--message-format=json")
     artifacts = [item for line in log.splitlines() if line.startswith("{")
                  if (item := json.loads(line)).get("reason") == "compiler-artifact"]
-    built = next(item["executable"] for item in artifacts if item["target"]["name"] == "pitch_render")
-    rlib = next(Path(file) for item in artifacts if item["target"]["name"] == "mofu_voice"
-                for file in item["filenames"] if file.endswith(".rlib"))
-    renderer, probe = tool_binaries(directory)
-    if Path(built).resolve() != renderer.resolve():
-        shutil.copy2(built, renderer)
-    command("rustc", "--edition=2021", "-C", "opt-level=3", "-C", "lto=thin",
-            "--extern", f"mofu_voice={rlib}", "-L", f"dependency={rlib.parent}",
-            SCRIPTS / "probe.rs", "-o", probe)
+    built = next(
+        (item["executable"] for item in artifacts
+         if item["target"]["name"] == "mofu-eval"
+         and "bin" in item["target"].get("kind", [])
+         and item.get("executable")),
+        None,
+    )
+    if not built:
+        raise RuntimeError("Cargo build did not produce an executable for bin mofu-eval")
+    tool = tool_binary(directory)
+    cargo_log_path = directory / "cargo.jsonl"
     stamp = tools_stamp()
-    (directory / "tools.json").write_text(json.dumps(stamp, indent=2) + "\n", encoding="utf-8")
-    return str(renderer), str(probe)
+    temps = []
+    try:
+        tool_tmp = None
+        if Path(built).resolve() != tool.resolve():
+            tool_tmp = stage_temp(directory, tool.name)
+            temps.append(tool_tmp)
+            shutil.copy2(built, tool_tmp)
+        cargo_tmp = stage_temp(directory, cargo_log_path.name)
+        temps.append(cargo_tmp)
+        cargo_tmp.write_text(log, encoding="utf-8")
+        stamp_tmp = stage_temp(directory, stamp_path.name)
+        temps.append(stamp_tmp)
+        stamp_tmp.write_text(json.dumps(stamp, indent=2) + "\n", encoding="utf-8")
+        if tool_tmp is not None:
+            os.replace(tool_tmp, tool)
+        os.replace(cargo_tmp, cargo_log_path)
+        os.replace(stamp_tmp, stamp_path)
+    finally:
+        for temp in temps:
+            temp.unlink(missing_ok=True)
+    return str(tool)
 
 
 def record_tools(run, tools_dir, reused):
-    renderer, probe = tool_binaries(tools_dir)
+    tool = tool_binary(tools_dir)
     payload = {
         "reason": "reused-tools" if reused else "compiled-tools",
         "tools_dir": tools_dir.as_posix(),
-        "renderer": renderer.as_posix(),
-        "probe": probe.as_posix(),
-        "renderer_sha256": hashlib.sha256(renderer.read_bytes()).hexdigest(),
-        "probe_sha256": hashlib.sha256(probe.read_bytes()).hexdigest(),
+        "tool": tool.as_posix(),
+        "tool_sha256": hashlib.sha256(tool.read_bytes()).hexdigest(),
     }
     stamp_path = tools_dir / "tools.json"
     if stamp_path.is_file():
@@ -126,7 +153,18 @@ def record_tools(run, tools_dir, reused):
     if cargo_log.is_file():
         lines.append(cargo_log.read_text(encoding="utf-8").rstrip("\n"))
     (run / "cargo.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return str(renderer), str(probe)
+    return str(tool)
+
+
+def prepare_tools(tools_dir, rebuild):
+    tools_dir = (tools_dir or DEFAULT_TOOLS).resolve()
+    with exclusive_lock(tools_dir / ".lock"):
+        reused = tools_fresh(tools_dir) and not rebuild
+        if reused:
+            print(f"Reusing release mofu-eval from {tools_dir}", flush=True)
+            return str(tool_binary(tools_dir))
+        print(f"Building release mofu-eval in {tools_dir}", flush=True)
+        return compile_tools(tools_dir)
 
 
 def resolve_tools(run, tools_dir, rebuild):
@@ -134,15 +172,15 @@ def resolve_tools(run, tools_dir, rebuild):
     with exclusive_lock(tools_dir / ".lock"):
         reused = tools_fresh(tools_dir) and not rebuild
         if reused:
-            print(f"Reusing release renderer and probe from {tools_dir}", flush=True)
+            print(f"Reusing release mofu-eval from {tools_dir}", flush=True)
         else:
-            print(f"Building release renderer and probe in {tools_dir}", flush=True)
+            print(f"Building release mofu-eval in {tools_dir}", flush=True)
             compile_tools(tools_dir)
-    return record_tools(run, tools_dir, reused)
+        return record_tools(run, tools_dir, reused)
 
 
-def processing_probe(probe, cli, payload, block, run, shift):
-    log = command(probe, block, *cli, input_bytes=payload)
+def processing_probe(tool, cli, payload, block, run, shift):
+    log = command(tool, "probe", block, *cli, input_bytes=payload)
     (run / f"probe_{shift:+d}_{block}.csv").write_text(log, encoding="utf-8")
     latency = None
     impulses, durations = [], []
@@ -251,8 +289,8 @@ def round_trip(reference, result):
     }
 
 
-def render(renderer, source, destination, args, shift, formant_shift):
-    log = command(renderer, source, destination, shift, formant_shift, args.algorithm, *args.dsp_args)
+def render(tool, source, destination, args, shift, formant_shift):
+    log = command(tool, "render", source, destination, shift, formant_shift, args.algorithm, *args.dsp_args)
     (destination / "render.log").write_text(log, encoding="utf-8")
     match = re.search(r"trimmed by (\d+) samples\. Full-scale samples: (\d+)/(\d+)", log)
     if not match:
@@ -365,7 +403,7 @@ def source_changes_sha256():
     )
     digest = hashlib.sha256(changes)
     untracked = command("git", "ls-files", "-z", "--others", "--exclude-standard", "--",
-                        "src", "examples", "vendor", ".cargo", "build.rs", "evaluation/scripts")
+                        "src", "vendor", ".cargo", "build.rs", "evaluation/scripts")
     for name in untracked.split("\0"):
         if name:
             digest.update(b"\0" + name.encode("utf-8") + b"\0")
@@ -384,13 +422,13 @@ def evaluation_parser():
                         help=f"Shared Praat formant ceiling in Hz (default: {DEFAULT_CEILING})")
     parser.add_argument("--utmos", action="store_true")
     parser.add_argument("--tools-dir", type=Path, default=DEFAULT_TOOLS,
-                        help="Shared pitch_render/probe directory (default: evaluation/out/tools)")
+                        help="Shared mofu-eval directory (default: evaluation/out/tools)")
     parser.add_argument("--rebuild-tools", action="store_true",
-                        help="Force a fresh cargo/rustc build into --tools-dir")
+                        help="Force a fresh cargo build of mofu-eval into --tools-dir")
     parser.add_argument("--prepare-tools", action="store_true",
-                        help="Build shared tools into --tools-dir and exit")
+                        help="Build or reuse shared mofu-eval in --tools-dir and exit")
     parser.add_argument("--dsp-args", nargs=argparse.REMAINDER, default=[],
-                        help="Extra pitch_render / Options flags. Pass last.")
+                        help="Extra mofu-eval / Options DSP flags. Pass last.")
     return parser
 
 
@@ -398,12 +436,14 @@ def main():
     parser = evaluation_parser()
     args = parser.parse_args()
     if args.prepare_tools:
-        tools_dir = args.tools_dir.resolve()
-        print(f"Building release renderer and probe in {tools_dir}", flush=True)
-        with exclusive_lock(tools_dir / ".lock"):
-            renderer, probe = compile_tools(tools_dir)
-        print(renderer, flush=True)
-        print(probe, flush=True)
+        prepare_parser = argparse.ArgumentParser(add_help=False)
+        prepare_parser.add_argument("--prepare-tools", action="store_true")
+        prepare_parser.add_argument("--tools-dir", type=Path, default=DEFAULT_TOOLS)
+        prepare_parser.add_argument("--rebuild-tools", action="store_true")
+        _, unexpected = prepare_parser.parse_known_args(sys.argv[1:])
+        if unexpected:
+            parser.error(f"--prepare-tools cannot be combined with run-only arguments: {' '.join(unexpected)}")
+        print(prepare_tools(args.tools_dir, args.rebuild_tools), flush=True)
         return
     if not args.algorithm:
         parser.error("algorithm is required unless --prepare-tools is set")
@@ -429,7 +469,7 @@ def main():
     inputs = run / "inputs"
     inputs.mkdir()
     sources = {clip.source.name: clip.snapshot(inputs) for clip in corpus}
-    renderer, probe = resolve_tools(run, args.tools_dir, args.rebuild_tools)
+    tool = resolve_tools(run, args.tools_dir, args.rebuild_tools)
 
     samples = [read_pcm(path) for path in sources.values()]
     payload = struct.pack("<I", len(samples)) + b"".join(struct.pack("<I", len(pcm) // 2) + pcm for pcm in samples)
@@ -451,7 +491,7 @@ def main():
     for shift in shifts:
         cli = ["--pitch-algorithm", args.algorithm, "--pitch", str(shift),
                "--formant-shift", str(args.formant_shift), *args.dsp_args]
-        probes[shift] = [processing_probe(probe, cli, payload, block, run, shift) for block in BLOCKS]
+        probes[shift] = [processing_probe(tool, cli, payload, block, run, shift) for block in BLOCKS]
         if len({row["declared_samples"] for row in probes[shift]}) != 1:
             raise ValueError("Block-size dependent declared latency")
 
@@ -469,7 +509,7 @@ def main():
         raise RuntimeError("Dry analysis control failed")
     checks = {}
     for shift in shifts:
-        path, metadata = render(renderer, control, run / "control" / f"{shift:+d}",
+        path, metadata = render(tool, control, run / "control" / f"{shift:+d}",
                                 args, shift, args.formant_shift)
         generated = t * (160 * 2 ** (shift / 12))
         known = sum(np.sin(2 * np.pi * h * generated) / h for h in range(1, 7)) * 0.2
@@ -490,7 +530,7 @@ def main():
             formants = FormantScorer(original, reference[0][voiced], args.formant_ceiling)
         base = {"name": clip.source.name, "corpus": clip.group}
         for shift in shifts:
-            path, metadata = render(renderer, source, run / "single" / f"{shift:+d}" / source.stem,
+            path, metadata = render(tool, source, run / "single" / f"{shift:+d}" / source.stem,
                                     args, shift, args.formant_shift)
             if metadata["trim_samples"] != probes[shift][0]["declared_samples"]:
                 raise ValueError(f"Probe and renderer latency differ for {path}")
@@ -502,7 +542,7 @@ def main():
                 single["formants"] = formants.score(processed, output_pitch[voiced] > 0, args.formant_shift)
             clips.append(single)
             if shift in round_shifts:
-                back, second = render(renderer, path, run / "roundtrip" / f"{shift:+d}" / source.stem,
+                back, second = render(tool, path, run / "roundtrip" / f"{shift:+d}" / source.stem,
                                       args, -shift, -args.formant_shift)
                 returned = pcm_float(read_scored_pcm(back, second, True))
                 round_score = {**base, "k": shift, "audio": back.relative_to(run).as_posix(),

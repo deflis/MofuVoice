@@ -203,46 +203,146 @@ class EvaluationCliTests(unittest.TestCase):
                 self.assertIn("--formant-ceiling must be between 200 and 24000 Hz", stderr.getvalue())
                 load.assert_not_called()
 
-    def test_prepare_tools_builds_once_without_algorithm(self):
+    def test_evaluation_parser_preserves_formant_defaults(self):
+        parsed = evaluate.evaluation_parser().parse_args(["phase-locked", "--output", "out"])
+        self.assertEqual(parsed.formant_shift, 0)
+        self.assertEqual(parsed.formant_ceiling, DEFAULT_CEILING)
+
+    def test_prepare_tools_builds_reuses_and_rebuilds_single_binary(self):
         with TemporaryDirectory() as directory:
             tools = Path(directory) / "tools"
-            renderer, probe = evaluate.tool_binaries(tools)
-            argv = ["evaluate.py", "--prepare-tools", "--tools-dir", str(tools)]
+            tool = evaluate.tool_binary(tools)
+            stamp = {"git": "111111", "source_changes_sha256": "abc", "cargo_lock_sha256": "def", "rustc": "rustc 1"}
 
             def fake_compile(path):
                 path.mkdir(parents=True, exist_ok=True)
-                renderer.write_bytes(b"renderer")
-                probe.write_bytes(b"probe")
-                (path / "tools.json").write_text("{}", encoding="utf-8")
-                return str(renderer), str(probe)
+                tool.write_bytes(b"mofu-eval")
+                (path / "tools.json").write_text(json.dumps(stamp), encoding="utf-8")
+                return str(tool)
 
+            argv = ["evaluate.py", "--prepare-tools", "--tools-dir", str(tools)]
             with patch.object(evaluate.sys, "argv", argv), \
+                    patch.object(evaluate, "tools_stamp", return_value=stamp), \
                     patch.object(evaluate, "compile_tools", side_effect=fake_compile) as compile_tools, \
                     patch.object(evaluate.sys, "stdout", io.StringIO()) as stdout:
                 evaluate.main()
             compile_tools.assert_called_once_with(tools.resolve())
-            self.assertIn(str(renderer.resolve()), stdout.getvalue())
-            self.assertIn(str(probe.resolve()), stdout.getvalue())
+            self.assertIn(str(tool.resolve()), stdout.getvalue())
 
-    def test_resolve_tools_reuses_fresh_binaries(self):
+            # Fresh binary is reused without recompiling.
+            with patch.object(evaluate.sys, "argv", argv), \
+                    patch.object(evaluate, "tools_stamp", return_value=stamp), \
+                    patch.object(evaluate, "compile_tools", side_effect=fake_compile) as compile_tools, \
+                    patch.object(evaluate.sys, "stdout", io.StringIO()) as stdout:
+                evaluate.main()
+            compile_tools.assert_not_called()
+            self.assertIn(str(tool.resolve()), stdout.getvalue())
+
+            # --rebuild-tools forces a rebuild even when fresh.
+            rebuild_argv = [*argv, "--rebuild-tools"]
+            with patch.object(evaluate.sys, "argv", rebuild_argv), \
+                    patch.object(evaluate, "tools_stamp", return_value=stamp), \
+                    patch.object(evaluate, "compile_tools", side_effect=fake_compile) as compile_tools, \
+                    patch.object(evaluate.sys, "stdout", io.StringIO()):
+                evaluate.main()
+            compile_tools.assert_called_once_with(tools.resolve())
+
+    def test_prepare_tools_rejects_run_only_flags(self):
+        for extra in (
+            ["phase-locked"],
+            ["--output", "out"],
+            ["--corpus-dir", "corpus"],
+            ["--formant-shift", "0"],
+            ["--formant-ceiling", str(DEFAULT_CEILING)],
+            ["--measure-formants"],
+            ["--utmos"],
+            ["--dsp-args"],
+            ["--dsp-args", "--formant", "off"],
+        ):
+            argv = ["evaluate.py", "--prepare-tools", *extra]
+            with self.subTest(extra=extra), patch.object(evaluate.sys, "argv", argv), \
+                    patch.object(evaluate, "compile_tools") as compile_tools, \
+                    redirect_stderr(io.StringIO()) as stderr:
+                with self.assertRaises(SystemExit) as error:
+                    evaluate.main()
+                self.assertEqual(error.exception.code, 2)
+                self.assertIn("--prepare-tools cannot be combined", stderr.getvalue())
+                compile_tools.assert_not_called()
+
+    def test_resolve_tools_reuses_fresh_binary_and_head_change_makes_tools_stale(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
             tools = root / "tools"
             run = root / "run"
             run.mkdir()
-            renderer, probe = evaluate.tool_binaries(tools)
+            tool = evaluate.tool_binary(tools)
             tools.mkdir()
-            renderer.write_bytes(b"renderer")
-            probe.write_bytes(b"probe")
-            stamp = {"source_changes_sha256": "abc", "cargo_lock_sha256": "def", "rustc": "rustc 1"}
+            tool.write_bytes(b"mofu-eval")
+            stamp = {"git": "111111", "source_changes_sha256": "abc", "cargo_lock_sha256": "def", "rustc": "rustc 1"}
             (tools / "tools.json").write_text(json.dumps(stamp), encoding="utf-8")
             with patch.object(evaluate, "tools_stamp", return_value=stamp), \
                     patch.object(evaluate, "compile_tools") as compile_tools:
                 got = evaluate.resolve_tools(run, tools, rebuild=False)
             compile_tools.assert_not_called()
-            self.assertEqual(got, (str(renderer), str(probe)))
+            self.assertEqual(got, str(tool.resolve()))
             record = json.loads((run / "cargo.jsonl").read_text(encoding="utf-8").splitlines()[0])
             self.assertEqual(record["reason"], "reused-tools")
+            self.assertEqual(record["tool"], tool.resolve().as_posix())
+            self.assertEqual(record["tool_sha256"], hashlib.sha256(b"mofu-eval").hexdigest())
+
+            # A HEAD change invalidates the cached binary and triggers a rebuild.
+            new_stamp = {**stamp, "git": "222222"}
+            run_rebuilt = root / "run-rebuilt"
+            run_rebuilt.mkdir()
+
+            def fake_rebuild(path):
+                tool.write_bytes(b"mofu-eval-v2")
+                (path / "tools.json").write_text(json.dumps(new_stamp), encoding="utf-8")
+                return str(tool)
+
+            with patch.object(evaluate, "tools_stamp", return_value=new_stamp):
+                self.assertFalse(evaluate.tools_fresh(tools))
+                with patch.object(evaluate, "compile_tools", side_effect=fake_rebuild) as compile_tools:
+                    got_rebuilt = evaluate.resolve_tools(run_rebuilt, tools, rebuild=False)
+            compile_tools.assert_called_once_with(tools.resolve())
+            self.assertEqual(got_rebuilt, str(tool.resolve()))
+            rebuilt_record = json.loads((run_rebuilt / "cargo.jsonl").read_text(encoding="utf-8").splitlines()[0])
+            self.assertEqual(rebuilt_record["reason"], "compiled-tools")
+            self.assertEqual(rebuilt_record["tool_sha256"], hashlib.sha256(b"mofu-eval-v2").hexdigest())
+
+    def test_compile_tools_stages_atomically_and_cleans_temps_on_failure(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            tools = root / "tools"
+            built = root / "built-mofu-eval"
+            built.write_bytes(b"fresh-binary")
+            stamp = {"git": "abc123", "source_changes_sha256": "src", "cargo_lock_sha256": "lock", "rustc": "rustc 1"}
+            cargo_json = "\n".join([
+                json.dumps({"reason": "compiler-artifact", "target": {"name": "mofu_voice", "kind": ["lib"]}, "executable": None}),
+                json.dumps({"reason": "compiler-artifact", "target": {"name": "mofu-eval", "kind": ["bin"]}, "executable": str(built)}),
+            ])
+
+            tools.mkdir()
+            (tools / "tools.json").write_text(json.dumps({**stamp, "git": "old"}), encoding="utf-8")
+
+            with patch.object(evaluate, "command", return_value=cargo_json), \
+                    patch.object(evaluate, "tools_stamp", return_value=stamp), \
+                    patch.object(evaluate.os, "replace", side_effect=OSError("simulated replace failure")):
+                with self.assertRaises(OSError):
+                    evaluate.compile_tools(tools)
+
+            self.assertFalse((tools / "tools.json").exists())
+            self.assertEqual(list(tools.glob("*.tmp")), [])
+
+            with patch.object(evaluate, "command", return_value=cargo_json), \
+                    patch.object(evaluate, "tools_stamp", return_value=stamp):
+                result = evaluate.compile_tools(tools)
+
+            tool = evaluate.tool_binary(tools)
+            self.assertEqual(result, str(tool))
+            self.assertEqual(tool.read_bytes(), b"fresh-binary")
+            self.assertEqual(json.loads((tools / "tools.json").read_text(encoding="utf-8")), stamp)
+            self.assertEqual(list(tools.glob("*.tmp")), [])
 
     def test_formant_scores_with_different_analysis_ceilings_require_rerun(self):
         old = {"formant_evaluation": {"source_ceiling_hz": 5000, "shifted_ceiling_hz": 6000}}
