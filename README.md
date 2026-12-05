@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.png" alt="もふボイス (MofuVoice)" width="480">
+</p>
+
 # もふボイス (MofuVoice)
 
 配信者・ストリーマーのためのリアルタイム・ボイスチェンジャーです。  
