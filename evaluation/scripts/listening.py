@@ -25,7 +25,10 @@ def read_run(directory, paths, shifts, corpus_metadata):
     for path in paths:
         for shift in shifts:
             key = path.name, shift
-            row = outputs[key]
+            row = outputs.get(key)
+            if row is None:
+                hint = " Run evaluate.py with --measure-formants to include pitch 0." if shift == 0 else ""
+                raise ValueError(f"{directory}: missing pitch {shift:+d} audio for {path.name}.{hint}")
             result = directory / row["audio"]
             if not result.is_file():
                 raise FileNotFoundError(result)
@@ -70,14 +73,17 @@ def main():
     shifts = tuple(dict.fromkeys(args.shift or SHIFTS))
     corpus, corpus_metadata = load_corpus(args.corpus_dir)
     paths = [clip.source for clip in corpus]
-    files, metadata = read_run(args.reference_run.resolve(), paths, shifts, corpus_metadata)
-    runs = [(files, metadata)]
+    directories = [args.reference_run.resolve()]
     if args.candidate:
-        if args.reference_run.resolve() == args.candidate.resolve():
+        directories.append(args.candidate.resolve())
+        if directories[0] == directories[1]:
             parser.error("Provide distinct runs for A/B")
-        runs.append(read_run(args.candidate.resolve(), paths, shifts, corpus_metadata))
-        if metadata["formant_shift"] != runs[1][1]["formant_shift"]:
-            parser.error("A/B requires the same requested formant shift")
+    try:
+        runs = [read_run(directory, paths, shifts, corpus_metadata) for directory in directories]
+    except ValueError as error:
+        parser.error(str(error))
+    if len(runs) == 2 and runs[0][1]["formant_shift"] != runs[1][1]["formant_shift"]:
+        parser.error("A/B requires the same requested formant shift")
 
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)

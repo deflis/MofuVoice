@@ -2,6 +2,7 @@
 from contextlib import redirect_stderr
 import hashlib
 import io
+import json
 from pathlib import Path
 import struct
 from tempfile import TemporaryDirectory
@@ -17,6 +18,7 @@ import corpus
 import evaluate
 from evaluate import aligned_pitch, pitch_track, ratio_errors, round_trip
 from formants import DEFAULT_CEILING, FORMANTS, MAX_CEILING, FormantScorer, formant_errors, summarize_formant, track_formants
+import listening
 from report import aggregate, formant_table
 
 
@@ -207,6 +209,16 @@ class EvaluationCliTests(unittest.TestCase):
             formant_table(old)
         with self.assertRaisesRegex(ValueError, "Rerun evaluate.py"):
             compare(old, old)
+
+    def test_listening_reports_the_run_missing_pitch_zero(self):
+        with TemporaryDirectory() as directory:
+            run = Path(directory)
+            results = {"algorithm": "stft-asym", "clips": [{"name": "clip.wav", "shift": 4}],
+                       "environment": {"argv": ["stft-asym", "--output", str(run)], "scored_pcm_sha256": True}}
+            (run / "results.json").write_text(json.dumps(results), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, r"missing pitch \+0 audio for clip\.wav.*--measure-formants") as err:
+                listening.read_run(run, [Path("clip.wav")], (0,), {})
+            self.assertIn(str(run), str(err.exception))
 
 
 if __name__ == "__main__":
