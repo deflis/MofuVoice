@@ -4,6 +4,8 @@
 - **対象外**: F1–F3、MCD、スイープ、実機の往復遅延、会話しながらのモニタリング（別試験で実施）
 
 リポジトリルートで評価用の仮想環境（`evaluation/.venv`）を有効化して実行します。
+環境の準備は [mise の評価タスク](mise.toml) の `setup`、追加指標は `setup:utmos` と `setup:pesq` で行えます（`mise -C evaluation run <タスク名>`）。
+有効化する代わりに、例の `python` を Windows では `./evaluation/.venv/Scripts/python.exe`、POSIX シェルでは `./evaluation/.venv/bin/python` に置き換えて実行できます。
 
 ## 1. 固定コーパスの準備
 
@@ -13,7 +15,7 @@
 # 配布 ZIP から固定 WAV を生成・検証
 python -X utf8 evaluation/scripts/corpus.py --archives --source evaluation/source/matsukaze_voice_data
 
-# 生成済み WAV（evaluation/corpus/）の検証のみ
+# 生成済み WAV（evaluation/corpus/）の検証のみ。MATSUKAZE_VOICE_DATA は未設定
 python -X utf8 evaluation/scripts/corpus.py
 
 # 展開済み音源から不足分を再作成し、元データとの一致を確認
@@ -21,6 +23,21 @@ python -X utf8 evaluation/scripts/corpus.py --source <展開済み音源のパ�
 ```
 
 ハッシュ不一致が出た場合は、該当 WAV を `evaluation/corpus/` から退避して再作成してください。
+
+### 別のコーパスを使う場合
+
+発話 WAV を 48 kHz・mono PCM16 で用意し、評価時に `--corpus-dir` でディレクトリを指定します。直下の WAV をファイル名順に処理します。各 WAV は 11,648 フレーム以上にしてください。STOI や PESQ を測る場合は、数秒程度の発話を使ってください。
+
+```sh
+# 変換が必要なときは FFmpeg などで WAV を用意
+mkdir -p evaluation/source/my-corpus
+ffmpeg -i utterance.flac -ac 1 -ar 48000 -c:a pcm_s16le evaluation/source/my-corpus/utterance.wav
+python -X utf8 evaluation/scripts/evaluate.py phase-locked --corpus-dir evaluation/source/my-corpus --output evaluation/out/custom
+python -X utf8 evaluation/scripts/report.py evaluation/out/custom --output evaluation/out/custom-report.md
+python -X utf8 evaluation/scripts/listening.py evaluation/out/custom --corpus-dir evaluation/source/my-corpus --shift 4 --output evaluation/out/custom-listening
+```
+
+評価結果にはファイル名と各 WAV の SHA-256 から求めた入力一覧のハッシュを記録します。再現比較と A/B 試聴には同じ名前・同じ内容の WAV を使ってください。
 
 ## 2. 評価実行とレポート生成
 
@@ -33,6 +50,8 @@ python -X utf8 evaluation/scripts/report.py evaluation/out/phase-locked --output
 
 - 実行途中でエラーが出た場合は途中出力を使わず、新規出力パスで再実行してください。
 - オプション指標（PESQ / STOI / UTMOS）の欠測は、レポートの「欠測・生データ」または `results.json` の `optional_status` で確認できます。
+
+F0 は両端 100 ms を除き、原音の 60–650 Hz の有声フレームを採点します。往復は復路でピッチとフォルマントの符号を反転し、各パスで宣言遅延を除去します。LSD は両端 100 ms を除き、周期 Hann 2048 点・ホップ 480 で測ります。PESQ は 16 kHz の WB、STOI は 48 kHz の入力で評価します。
 
 ## 3. 再現確認
 
@@ -62,8 +81,11 @@ python -X utf8 evaluation/scripts/listening.py evaluation/out/phase-locked --can
 
 | パス | 内容 |
 |---|---|
-| `single/+4\|-4\|+12/<WAV stem>/` | 原音コピーと単方向変換後 WAV |
-| `roundtrip/+4\|+12/<WAV stem>/` | 1 パス目出力コピーと往復変換後 WAV |
+| `inputs/<ID>.wav` | 評価に使用した原音 |
+| `single/+4\|-4\|+12/<ID>/` | 原音コピーと単方向変換後 WAV |
+| `roundtrip/+4\|+12/<ID>/` | 1 パス目出力コピーと往復変換後 WAV |
 | `control/` | 160 Hz 倍音列の変換結果 |
 | `probe_*.csv` | ブロックごとの処理時間とインパルス位置 |
 | `results.json` | 発話別集計と実行環境メタデータ |
+
+出力 ID は固定コーパスでは WAV 名の拡張子を除いた部分、別のコーパスではファイル名順の連番です。

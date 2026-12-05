@@ -1,6 +1,5 @@
 """Prepare replayable single-run or blind A/B listening trials from evaluation WAVs."""
 import argparse
-import hashlib
 import json
 from pathlib import Path
 import random
@@ -8,26 +7,29 @@ import random
 import numpy as np
 from scipy.io.wavfile import write
 
-from corpus import MANIFEST, RATE, verify
-from evaluate import SHIFTS, wave_float
+from corpus import CORPUS_HASH_KEYS, RATE, load_corpus, read_scored_pcm
+from evaluate import SHIFTS, evaluation_parser, pcm_float
 
 
-def read_run(directory, paths, shifts):
+def read_run(directory, paths, shifts, corpus_metadata):
     results = json.loads((directory / "results.json").read_text(encoding="utf-8"))
-    expected = hashlib.sha256(MANIFEST.read_bytes()).hexdigest()
-    if results["environment"]["manifest_sha256"] != expected:
-        raise ValueError(f"Manifest mismatch: {directory}")
-    outputs = {(row["name"], row["shift"]): directory / row["audio"] for row in results["clips"]}
+    if any(results["environment"].get(key) != corpus_metadata.get(key) for key in CORPUS_HASH_KEYS):
+        raise ValueError(f"Corpus mismatch: {directory}")
+    outputs = {(row["name"], row["shift"]): row for row in results["clips"]}
     settings = results["environment"]["argv"]
-    formant = float(settings[settings.index("--formant-shift") + 1]) if "--formant-shift" in settings else 0.0
+    require_hash = results["environment"].get("scored_pcm_sha256", False)
+    if not require_hash:
+        print(f"Legacy output has no required PCM hashes: {directory}")
+    formant = evaluation_parser().parse_args(settings).formant_shift
     sounds = {}
     for path in paths:
         for shift in shifts:
             key = path.name, shift
-            result = outputs[key]
+            row = outputs[key]
+            result = directory / row["audio"]
             if not result.is_file():
                 raise FileNotFoundError(result)
-            sounds[key] = result
+            sounds[key] = result, row, require_hash
     return sounds, {"algorithm": results["algorithm"], "formant_shift": formant,
                     "git": results["environment"]["git"], "argv": settings, "run": str(directory)}
 
@@ -60,23 +62,25 @@ def main():
     parser.add_argument("reference_run", type=Path)
     parser.add_argument("--candidate", type=Path, help="A second completed run for same-shift A/B")
     parser.add_argument("--output", type=Path, required=True, help="A new output directory")
+    parser.add_argument("--corpus-dir", type=Path, help="Directory of mono 48 kHz PCM16 WAV files")
     parser.add_argument("--shift", type=int, choices=SHIFTS, action="append", help="Repeat to select shifts")
     parser.add_argument("--seed", type=int, default=427)
     args = parser.parse_args()
     shifts = tuple(dict.fromkeys(args.shift or SHIFTS))
-    paths = verify()
-    files, metadata = read_run(args.reference_run.resolve(), paths, shifts)
+    corpus, corpus_metadata = load_corpus(args.corpus_dir)
+    paths = [clip.source for clip in corpus]
+    files, metadata = read_run(args.reference_run.resolve(), paths, shifts, corpus_metadata)
     runs = [(files, metadata)]
     if args.candidate:
         if args.reference_run.resolve() == args.candidate.resolve():
             parser.error("Provide distinct runs for A/B")
-        runs.append(read_run(args.candidate.resolve(), paths, shifts))
+        runs.append(read_run(args.candidate.resolve(), paths, shifts, corpus_metadata))
         if metadata["formant_shift"] != runs[1][1]["formant_shift"]:
             parser.error("A/B requires the same requested formant shift")
 
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
-    order = [(path, shift) for path in paths for shift in shifts]
+    order = [(clip, shift) for clip in corpus for shift in shifts]
     rng = random.Random(args.seed)
     rng.shuffle(order)
     key = {}
@@ -88,14 +92,15 @@ def main():
         "| 試行 | 音声 | 自然さ A | 自然さ B | 好み | 気づいた箇所／時刻・症状 |",
         "|---|---|---|---|---|---|",
     ]
-    for index, (source, shift) in enumerate(order, 1):
+    for index, (clip, shift) in enumerate(order, 1):
+        source = clip.source
         trial = f"{index:03d}"
         trial_dir = output / trial
         trial_dir.mkdir()
         positions = list(range(len(runs)))
         rng.shuffle(positions)
-        candidates = [wave_float(runs[pos][0][source.name, shift]) for pos in positions]
-        pair = playback_pair(wave_float(source), candidates)
+        candidates = [pcm_float(read_scored_pcm(*runs[pos][0][source.name, shift])) for pos in positions]
+        pair = playback_pair(pcm_float(clip.read()), candidates)
         key[trial] = {"source": source.name, "semitones": shift, "labels": {}}
         labels = []
         for label, (audio, gain), pos in zip("AB", pair, positions):

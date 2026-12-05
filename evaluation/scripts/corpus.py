@@ -1,11 +1,15 @@
 """Prepare or verify the WAVs listed in the local evaluation manifest."""
 import argparse
+from collections import Counter
 from contextlib import ExitStack
+from dataclasses import dataclass
 import hashlib
 import io
+import json
 import os
 from pathlib import Path
 import re
+import struct
 import warnings
 import wave
 from zipfile import ZipFile
@@ -24,23 +28,73 @@ ARCHIVES = {
     "声優統計コーパス": "声優統計コーパス読み上げ音声.zip",
 }
 RATE = 48000
+MIN_EVALUATION_FRAMES = RATE // 5 + 2048
+CORPUS_HASH_KEYS = ("manifest_sha256", "corpus_sha256")
 
 
-def entries():
+def parse_entries(text):
     rows = []
-    for line in MANIFEST.read_text(encoding="utf-8").splitlines():
-        match = re.fullmatch(r"\| ([\w-]+\.wav) \| ([\w/-]+\.wav) \| ([0-9a-f]{64}) \| .+", line)
-        if match:
-            rows.append(match.groups())
-        elif re.match(r"\| [\w-]+\.wav ", line):
+    for line in text.splitlines():
+        cells = [cell.strip() for cell in line.split("|")]
+        if len(cells) < 2 or not cells[1].endswith(".wav"):
+            continue
+        if (len(cells) != 7 or not re.fullmatch(r"[\w-]+\.wav", cells[1])
+                or not re.fullmatch(r"[\w-]+(?:/[\w-]+)+\.wav", cells[2])
+                or not re.fullmatch(r"[0-9a-f]{64}", cells[3])):
             raise ValueError(f"Invalid manifest row: {line}")
-    if not 8 <= len(rows) <= 16 or len({row[0] for row in rows}) != len(rows):
-        raise ValueError("Expected 8–16 unique WAV names in MANIFEST.md")
+        rows.append(tuple(cells[1:4]))
+    groups = Counter(member.split("/")[0] for _, member, _ in rows)
+    if (groups != dict.fromkeys(ARCHIVES, 4)
+            or len({name.casefold() for name, _, _ in rows}) != len(rows)
+            or len({member.casefold() for _, member, _ in rows}) != len(rows)):
+        raise ValueError("Expected four unique WAVs per source group in MANIFEST.md")
     return rows
 
 
-def read_pcm(path):
-    with wave.open(str(path), "rb") as wav:
+def entries():
+    return parse_entries(MANIFEST.read_text(encoding="utf-8"))
+
+
+def check_riff(data, path):
+    if (len(data) < 12 or data[:4] != b"RIFF" or data[8:12] != b"WAVE"
+            or int.from_bytes(data[4:8], "little") + 8 != len(data)):
+        raise ValueError(f"Invalid or truncated RIFF WAV: {path}")
+
+
+def read_pcm_bytes(data, path):
+    check_riff(data, path)
+    offset = 12
+    found = set()
+    while offset + 8 <= len(data):
+        chunk, size = struct.unpack_from("<4sI", data, offset)
+        start = offset + 8
+        stop = start + size
+        if stop > len(data):
+            raise ValueError(f"Truncated WAV chunk: {path}")
+        if chunk in (b"fmt ", b"data"):
+            if chunk in found:
+                raise ValueError(f"Duplicate {chunk.decode('ascii').strip()} WAV chunk: {path}")
+            found.add(chunk)
+        if chunk == b"fmt ":
+            if size < 16:
+                raise ValueError(f"Truncated WAV format: {path}")
+            encoding, channels, rate, byte_rate, alignment, bits = struct.unpack_from("<HHIIHH", data, start)
+            if (channels, rate, byte_rate, alignment, bits) != (1, RATE, RATE * 2, 2, 16):
+                raise ValueError(f"Expected mono {RATE} Hz 16-bit PCM WAV: {path}")
+            if encoding == 0xFFFE:
+                if size < 40:
+                    raise ValueError(f"Truncated extensible PCM format: {path}")
+                extension_size, valid_bits = struct.unpack_from("<HH", data, start + 16)
+                if extension_size != size - 18:
+                    raise ValueError(f"Invalid extensible PCM format size: {path}")
+                if valid_bits != 16:
+                    raise ValueError(f"Expected 16 valid bits in extensible PCM WAV: {path}")
+        if chunk == b"data" and size % 2:
+            raise ValueError(f"Unaligned PCM data chunk: {path}")
+        offset = stop + size % 2
+    if offset != len(data):
+        raise ValueError(f"Invalid WAV chunk boundary: {path}")
+    with wave.open(io.BytesIO(data), "rb") as wav:
         if (wav.getnchannels(), wav.getsampwidth(), wav.getframerate()) != (1, 2, RATE):
             raise ValueError(f"Expected mono {RATE} Hz PCM16: {path}")
         frames = wav.readframes(wav.getnframes())
@@ -49,8 +103,24 @@ def read_pcm(path):
         return frames
 
 
+def read_pcm(path):
+    return read_pcm_bytes(path.read_bytes(), path)
+
+
+def read_scored_pcm(path, row, require_hash):
+    pcm = read_pcm(path)
+    if len(pcm) != row["samples"] * 2:
+        raise ValueError(f"Scored WAV length mismatch: {path}")
+    expected = row.get("output_pcm_sha256")
+    if (require_hash or expected is not None) and hashlib.sha256(pcm).hexdigest() != expected:
+        raise ValueError(f"Scored WAV PCM hash mismatch: {path}")
+    return pcm
+
+
 def converted_wav(data):
+    check_riff(data, "corpus source")
     with warnings.catch_warnings():
+        warnings.filterwarnings("error", category=wavfile.WavFileWarning)
         warnings.filterwarnings("ignore", message="Chunk \\(non-data\\) not understood.*",
                                 category=wavfile.WavFileWarning)
         rate, samples = wavfile.read(io.BytesIO(data))
@@ -83,6 +153,51 @@ def verify():
         read_pcm(path)
         paths.append(path)
     return paths
+
+
+@dataclass(frozen=True)
+class Clip:
+    source: Path
+    group: str
+    output_id: str
+    sha256: str
+
+    def read(self):
+        data = self.source.read_bytes()
+        if hashlib.sha256(data).hexdigest() != self.sha256:
+            raise ValueError(f"SHA-256 mismatch: {self.source}")
+        return read_pcm_bytes(data, self.source)
+
+    def snapshot(self, directory):
+        path = directory / f"{self.output_id}.wav"
+        pcm = self.read()
+        with wave.open(str(path), "wb") as output:
+            output.setparams((1, 2, RATE, 0, "NONE", "not compressed"))
+            output.writeframes(pcm)
+        return path
+
+
+def load_corpus(directory):
+    if directory is None:
+        manifest = MANIFEST.read_bytes()
+        clips = [Clip(CORPUS / name, member.split("/")[0], Path(name).stem, digest)
+                 for name, member, digest in parse_entries(manifest.decode("utf-8"))]
+        return clips, {"manifest_sha256": hashlib.sha256(manifest).hexdigest()}
+
+    paths = sorted((path for path in directory.resolve(strict=True).iterdir()
+                    if path.is_file() and path.suffix.lower() == ".wav"), key=lambda path: path.name)
+    if not paths:
+        raise ValueError(f"No WAV files in corpus directory: {directory}")
+
+    clips = []
+    for index, path in enumerate(paths, 1):
+        data = path.read_bytes()
+        if len(read_pcm_bytes(data, path)) // 2 < MIN_EVALUATION_FRAMES:
+            raise ValueError(f"Expected at least {MIN_EVALUATION_FRAMES} frames: {path}")
+        clips.append(Clip(path, "カスタム", f"{index:04d}", hashlib.sha256(data).hexdigest()))
+    inventory = [(clip.source.name, clip.sha256) for clip in clips]
+    encoded = json.dumps(inventory, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+    return clips, {"corpus_sha256": hashlib.sha256(encoded).hexdigest()}
 
 
 def main():

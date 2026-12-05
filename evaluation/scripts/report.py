@@ -4,6 +4,7 @@ import json
 import math
 import os
 from pathlib import Path
+import shlex
 from statistics import mean
 
 from corpus import EVALUATION, RATE, ROOT
@@ -18,7 +19,7 @@ def percent(num, denom):
 
 
 def aggregate(rows, key):
-    scores = [row[key] for row in rows if key in row]
+    scores = [row[key] for row in rows if row.get(key) is not None]
     return f"{value(mean(scores) if scores else None, 3)} ({len(scores)}/{len(rows)})"
 
 
@@ -52,8 +53,10 @@ def speech_tables(clips, rounds):
         mos.append([group, f"{shift:+d}", aggregate(rows, "utmos_input"), aggregate(rows, "utmos"),
                     aggregate(deltas, "delta")])
     for group, k, rows in by_group(rounds, "k"):
+        clipped = sum(row["full_scale"] for row in rows)
+        samples = sum(row["samples"] for row in rows)
         rt.append([group, k, *(aggregate(rows, key) for key in (
-            "lsd_db", "lsd_to_8khz_db", "pesq", "stoi", "sdr_db", "si_sdr_db"))])
+            "lsd_db", "lsd_to_8khz_db", "pesq", "stoi", "sdr_db", "si_sdr_db")), f"{clipped}/{samples}"])
     return [
         "## 単方向 F0", "",
         "RMSE と平均誤差は前後とも有声のフレームを集計。±100 cent 内率の分母は原音の全有声フレーム。", "",
@@ -63,7 +66,8 @@ def speech_tables(clips, rounds):
         "発話ごとのモデル予測の平均と計測本数。差は同じ発話の出力 − 原音を集計。", "",
         *table(["コーパス", "シフト", "原音 UTMOS", "出力 UTMOS", "差"], mos),
         "", "## 往復変換", "", "発話ごとの平均と計測本数。", "",
-        *table(["コーパス", "k", "LSD 全帯域 dB", "LSD 0–8 kHz dB", "PESQ-WB", "STOI", "SDR dB", "SI-SDR dB"], rt),
+        *table(["コーパス", "k", "LSD 全帯域 dB", "LSD 0–8 kHz dB", "PESQ-WB", "STOI", "SDR dB",
+                "SI-SDR dB", "復路 full scale"], rt),
     ]
 
 
@@ -97,8 +101,13 @@ def runtime_tables(probes):
 
 def markdown(results, run, output):
     env = results["environment"]
-    args = " ".join(f"'{item}'" if " " in item else item for item in env["argv"])
+    args = shlex.join(env["argv"])
     changes = "、".join(f"`{line.strip()}`" for line in env["tracked_changes"].splitlines())
+    guide = EVALUATION / "README.md"
+    try:
+        guide_link = Path(os.path.relpath(guide, output.parent)).as_posix()
+    except ValueError:  # The report may be on another Windows drive.
+        guide_link = guide.as_uri()
     lines = [
         f"# {results['algorithm']} 評価結果", "", "## 実行条件", "",
         f"- {env['timestamp']}、48 kHz、mono PCM16、Release、オフライン",
@@ -106,12 +115,12 @@ def markdown(results, run, output):
         f"- {env['rustc']}、{env['cargo']}、Python {env['python']}",
         "- " + "、".join(f"{name} {version or 'なし'}" for name, version in env["packages"].items()),
         f"- Git HEAD {env['git']}、追跡ファイルの変更 {changes or 'なし'}",
-        f"- MANIFEST SHA-256 {env['manifest_sha256']}",
+        (f"- 入力一覧 SHA-256 {env['corpus_sha256']}" if "corpus_sha256" in env
+         else f"- MANIFEST SHA-256 {env['manifest_sha256']}"),
         f"- Cargo.lock SHA-256 {env['cargo_lock_sha256']}",
-        "- 指標の計算条件は [評価手順]("
-        + Path(os.path.relpath(EVALUATION / "README.md", output.parent)).as_posix() + ")。",
-        "", "```powershell",
-        f"& $evalPy -X utf8 evaluation/scripts/evaluate.py {args}",
+        f"- 指標の計算条件は [評価手順](<{guide_link}>)。",
+        "", "```sh",
+        f"python -X utf8 evaluation/scripts/evaluate.py {args}",
         "```", "",
         *speech_tables(results["clips"], results["round_trips"]), "",
         *runtime_tables(results["probes"]), "",
@@ -142,8 +151,9 @@ def main():
     args = parser.parse_args()
     run = args.run.resolve()
     results = json.loads((run / "results.json").read_text(encoding="utf-8"))
+    contents = markdown(results, run, args.output.resolve())
     with args.output.open("x", encoding="utf-8") as report:
-        report.write(markdown(results, run, args.output.resolve()))
+        report.write(contents)
 
 
 if __name__ == "__main__":

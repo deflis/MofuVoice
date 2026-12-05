@@ -8,7 +8,9 @@
 | MANAコーパス/MANAコーパス読み上げ音声.zip | 2c73c60cb5c7c823c42819569db0b3b7d655c09b3ea3692478ddb2c89f28d686 |
 | 声優統計コーパス/声優統計コーパス読み上げ音声.zip | b6993fdc8386dcd7ca4eab591875447cc79e9402ee90849379a1a6d68775ffde |
 
-表の ZIP を取得できない場合は、上記のハッシュと一致する手元の配布物を用意する。ZIP のハッシュは版の識別用。展開済みの音源で再現する場合も、下表の変換後ハッシュで照合する。変換仕様は [README.md](README.md) にある。
+表の ZIP を取得できない場合は、上記のハッシュと一致する手元の配布物を用意する。ZIP のハッシュは版の識別用。展開済みの音源で再現する場合も、下表の変換後ハッシュで照合する。
+
+ITA は 96 kHz mono float32、MANA は 96 kHz mono PCM32 として読み込む。MANA は `int32 / 2^31` で正規化する。両者は float64 で SciPy の `resample_poly(x, 1, 2)`（Kaiser 窓 β=5、範囲外は 0）を適用し、32768 倍して最近接偶数に丸める。PCM16 の範囲外はエラーとする。声優統計コーパスの 48 kHz mono PCM16 は元のサンプル値を WAV に再格納する。
 
 ITA、MANA、声優統計コーパスの各 4 本。同一の日本語男性話者。選定理由は台本に基づき、音素境界は未計測。[ITA 台本](https://github.com/mmorise/ita-corpus/tree/994844bcac6925c900fd4ab45beab11b0b9ea7bd)・[MANA 台本](https://github.com/shirowanisan/coeiroink-corpus-manager/blob/2cf2f847b2b6c6266677d95272e303723e0afc9f/mana-corpus/mana-corpus.txt)・[声優統計コーパス台本](https://hiroshiba.github.io/voiceactress100_ruby/)
 

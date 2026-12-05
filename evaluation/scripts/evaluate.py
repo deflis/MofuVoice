@@ -11,13 +11,14 @@ import struct
 import subprocess
 import sys
 from urllib.request import urlopen
+import warnings
 
 import numpy as np
 import parselmouth
 from scipy.io.wavfile import write as write_wav
 from scipy.signal import resample_poly
 
-from corpus import CORPUS, EVALUATION, MANIFEST, RATE, ROOT, entries, read_pcm, verify
+from corpus import EVALUATION, RATE, ROOT, load_corpus, read_pcm, read_scored_pcm
 
 SHIFTS = (4, -4, 12)
 ROUND_TRIPS = (4, 12)
@@ -79,13 +80,17 @@ def processing_probe(probe, cli, payload, block, run, shift):
             "over_budget": sum(x > budget_us for x in durations)}
 
 
+def pcm_float(pcm):
+    return np.frombuffer(pcm, dtype="<i2").astype(np.float64) / 32768
+
+
 def wave_float(path):
-    return np.frombuffer(read_pcm(path), dtype="<i2").astype(np.float64) / 32768
+    return pcm_float(read_pcm(path))
 
 
 def pitch_track(samples):
     pitch = parselmouth.Sound(samples, sampling_frequency=RATE).to_pitch_ac(
-        time_step=0.01, pitch_floor=60, pitch_ceiling=650)
+        time_step=0.01, pitch_floor=45, pitch_ceiling=1400)
     times, hz = pitch.xs(), pitch.selected_array["frequency"]
     keep = (times >= EDGE / RATE) & (times < (len(samples) - EDGE) / RATE)
     return times[keep], hz[keep]
@@ -96,6 +101,9 @@ def ratio_errors(reference, processed, semitones):
     t_out, f_out = pitch_track(processed)
     if len(t_ref) != len(t_out) or not np.allclose(t_ref, t_out, rtol=0, atol=1e-9):
         raise ValueError("Praat time grids differ")
+    # Keep the reference band used for scoring and allow its shifted targets.
+    eligible = (f_ref == 0) | ((f_ref >= 60) & (f_ref <= 650))
+    f_ref, f_out = f_ref[eligible], f_out[eligible]
     valid = (f_ref > 0) & (f_out > 0)
     cents = 1200 * np.log2(f_out[valid] / f_ref[valid]) - 100 * semitones
     return {
@@ -128,18 +136,24 @@ def round_trip(reference, result):
     delta_sq = (spectrum_db(frames) - spectrum_db(out_frames)) ** 2
     low_band = np.fft.rfftfreq(len(window), 1 / RATE) <= 8000
     r, y = ref - ref.mean(), out - out.mean()
-    target = r * (np.sum(r * y) / np.sum(r ** 2))
+    ref_energy = np.sum(r ** 2)
     tiny = np.finfo(float).tiny
 
     def energy_db(signal):
         return 10 * np.log10(max(np.sum(signal ** 2), tiny))
+
+    si_sdr = None
+    projection = np.sum(r * y)
+    if ref_energy > 0 and projection != 0:
+        target = r * (projection / ref_energy)
+        si_sdr = float(energy_db(target) - energy_db(y - target))
 
     return {
         "active_lsd_frames": int(active.sum()),
         "lsd_db": float(np.mean(np.sqrt(np.mean(delta_sq, axis=1)))),
         "lsd_to_8khz_db": float(np.mean(np.sqrt(np.mean(delta_sq[:, low_band], axis=1)))),
         "sdr_db": float(energy_db(ref) - energy_db(ref - out)),
-        "si_sdr_db": float(energy_db(target) - energy_db(y - target)),
+        "si_sdr_db": si_sdr,
     }
 
 
@@ -153,12 +167,14 @@ def render(renderer, source, destination, args, shift, formant_shift):
     if read_pcm(source) != read_pcm(destination / "input.wav"):
         raise ValueError(f"Renderer input copy differs from source: {source}")
     output = destination / "processed.wav"
-    if len(read_pcm(output)) != length * 2:
+    pcm = read_pcm(output)
+    if len(pcm) != length * 2:
         raise ValueError(f"Unexpected output duration: {output}")
-    return output, {"trim_samples": trim, "full_scale": clipped, "samples": length}
+    return output, {"trim_samples": trim, "full_scale": clipped, "samples": length,
+                    "output_pcm_sha256": hashlib.sha256(pcm).hexdigest()}
 
 
-def optional_metrics(run, clips, rounds, args):
+def optional_metrics(run, clips, rounds, args, sources):
     errors = []
     if args.utmos:
         try:
@@ -185,8 +201,8 @@ def optional_metrics(run, clips, rounds, args):
             with torch.inference_mode():
                 originals = {}
 
-                def utterance_mos(path):
-                    waveform = torch.from_numpy(wave_float(path).astype(np.float32))[None, :]
+                def utterance_mos(path, samples):
+                    waveform = torch.from_numpy(samples.astype(np.float32))[None, :]
                     score = float(model(waveform, RATE).item())
                     if not np.isfinite(score):
                         raise ValueError(f"Non-finite UTMOS prediction: {path}")
@@ -196,8 +212,9 @@ def optional_metrics(run, clips, rounds, args):
                     key = clip["name"]
                     dest = run / clip["audio"]
                     if key not in originals:
-                        originals[key] = utterance_mos(dest.with_name("input.wav"))
-                    clip["utmos"] = utterance_mos(dest)
+                        source = sources[key]
+                        originals[key] = utterance_mos(source, wave_float(source))
+                    clip["utmos"] = utterance_mos(dest, pcm_float(read_scored_pcm(dest, clip, True)))
                     clip["utmos_input"] = originals[key]
         except Exception as error:
             errors.append(f"UTMOS stopped: {type(error).__name__}: {error}")
@@ -215,16 +232,24 @@ def optional_metrics(run, clips, rounds, args):
         errors.append(f"PESQ unavailable: {error}")
         pesq = None
     for row in rounds:
-        ref = wave_float(CORPUS / row["name"])[EDGE:-EDGE]
-        out = wave_float(run / row["audio"])[EDGE:-EDGE]
+        ref = wave_float(sources[row["name"]])[EDGE:-EDGE]
+        out = pcm_float(read_scored_pcm(run / row["audio"], row, True))[EDGE:-EDGE]
         if stoi:
             try:
-                row["stoi"] = float(stoi(ref, out, RATE))
+                with warnings.catch_warnings():
+                    warnings.simplefilter("error", RuntimeWarning)
+                    score = float(stoi(ref, out, RATE))
+                if not np.isfinite(score):
+                    raise ValueError("Non-finite STOI score")
+                row["stoi"] = score
             except Exception as error:
                 errors.append(f"STOI {row['audio']}: {error}")
         if pesq:
             try:
-                row["pesq"] = float(pesq(16000, resample_poly(ref, 1, 3), resample_poly(out, 1, 3), "wb"))
+                score = float(pesq(16000, resample_poly(ref, 1, 3), resample_poly(out, 1, 3), "wb"))
+                if not np.isfinite(score):
+                    raise ValueError("Non-finite PESQ score")
+                row["pesq"] = score
             except Exception as error:
                 errors.append(f"PESQ {row['audio']}: {error}")
     return errors
@@ -240,31 +265,57 @@ def package_versions():
     return packages
 
 
-def main():
+def source_changes_sha256():
+    changes = subprocess.check_output(
+        ["git", "diff", "--binary", "--no-ext-diff", "--no-textconv", "HEAD", "--"], cwd=ROOT,
+    )
+    digest = hashlib.sha256(changes)
+    untracked = command("git", "ls-files", "-z", "--others", "--exclude-standard", "--",
+                        "src", "examples", "vendor", ".cargo", "build.rs", "evaluation/scripts")
+    for name in untracked.split("\0"):
+        if name:
+            digest.update(b"\0" + name.encode("utf-8") + b"\0")
+            digest.update(hashlib.sha256((ROOT / name).read_bytes()).digest())
+    return digest.hexdigest()
+
+
+def evaluation_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("algorithm", help="Value accepted by --pitch-algorithm")
     parser.add_argument("--output", type=Path, required=True, help="New run directory")
+    parser.add_argument("--corpus-dir", type=Path, help="Directory of mono 48 kHz PCM16 WAV files")
     parser.add_argument("--formant-shift", type=float, default=0)
     parser.add_argument("--utmos", action="store_true")
     parser.add_argument("--dsp-args", nargs=argparse.REMAINDER, default=[],
                         help="Extra pitch_render / Options flags. Pass last.")
+    return parser
+
+
+def main():
+    parser = evaluation_parser()
     args = parser.parse_args()
     reserved = {"--pitch", "--pitch-algorithm", "--formant-shift"}
     if any(value in reserved for value in args.dsp_args):
         parser.error(f"Specify these settings via evaluate.py rather than --dsp-args: {sorted(reserved)}")
-    paths = verify()
+    corpus, corpus_metadata = load_corpus(args.corpus_dir)
     run = args.output.resolve()
+    revision = command("git", "rev-parse", "HEAD").strip()
+    source_hash = source_changes_sha256()
     run.mkdir(parents=True, exist_ok=False)
+    inputs = run / "inputs"
+    inputs.mkdir()
+    sources = {clip.source.name: clip.snapshot(inputs) for clip in corpus}
     print(f"Building release renderer and probe in {run}", flush=True)
     renderer, probe = build(run)
 
-    samples = [read_pcm(path) for path in paths]
+    samples = [read_pcm(path) for path in sources.values()]
     payload = struct.pack("<I", len(samples)) + b"".join(struct.pack("<I", len(pcm) // 2) + pcm for pcm in samples)
-    groups = {name: member.split("/")[0] for name, member, _ in entries()}
     environment = {
-        "git": command("git", "rev-parse", "HEAD").strip(),
+        "git": revision,
         "tracked_changes": command("git", "status", "--short", "--untracked-files=no").strip(),
-        "manifest_sha256": hashlib.sha256(MANIFEST.read_bytes()).hexdigest(),
+        "source_changes_sha256": source_hash,
+        "scored_pcm_sha256": True,
+        **corpus_metadata,
         "cargo_lock_sha256": hashlib.sha256((ROOT / "Cargo.lock").read_bytes()).hexdigest(),
         "timestamp": datetime.now().astimezone().isoformat(), "os": platform.platform(),
         "processor": platform.processor(), "python": platform.python_version(),
@@ -303,30 +354,33 @@ def main():
         if expected["both_voiced"] < 0.95 * expected["ref_voiced"] or expected["rmse_cents"] is None or expected["rmse_cents"] > 5:
             raise RuntimeError(f"F0 estimator failed independent {shift:+d} synthetic control: {expected}")
         checks[shift] = {"known_target": expected,
-                         "rendered": ratio_errors(control_ref, wave_float(path), shift),
+                         "rendered": ratio_errors(control_ref, pcm_float(read_scored_pcm(path, metadata, True)), shift),
                          **metadata}
 
     clips, rounds = [], []
-    for source in paths:
+    for clip in corpus:
+        source = sources[clip.source.name]
         original = wave_float(source)
         reference = pitch_track(original)
-        base = {"name": source.name, "corpus": groups[source.name]}
+        base = {"name": clip.source.name, "corpus": clip.group}
         for shift in SHIFTS:
             path, metadata = render(renderer, source, run / "single" / f"{shift:+d}" / source.stem,
                                     args, shift, args.formant_shift)
             if metadata["trim_samples"] != probes[shift][0]["declared_samples"]:
                 raise ValueError(f"Probe and renderer latency differ for {path}")
             clips.append({**base, "shift": shift, "audio": path.relative_to(run).as_posix(),
-                          **metadata, **ratio_errors(reference, wave_float(path), shift)})
+                          **metadata, **ratio_errors(reference, pcm_float(read_scored_pcm(path, metadata, True)), shift)})
             if shift in ROUND_TRIPS:
                 back, second = render(renderer, path, run / "roundtrip" / f"{shift:+d}" / source.stem,
                                       args, -shift, -args.formant_shift)
                 rounds.append({**base, "k": shift, "audio": back.relative_to(run).as_posix(),
                                "first_trim_samples": metadata["trim_samples"], **second,
-                               **round_trip(original, wave_float(back))})
+                               **round_trip(original, pcm_float(read_scored_pcm(back, second, True)))})
 
     print("Scoring optional metrics", flush=True)
-    errors = optional_metrics(run, clips, rounds, args)
+    errors = optional_metrics(run, clips, rounds, args, sources)
+    if command("git", "rev-parse", "HEAD").strip() != revision or source_changes_sha256() != source_hash:
+        raise RuntimeError("Evaluation source changed during the run")
     results = {"environment": environment, "algorithm": args.algorithm, "probes": probes,
                "clips": clips, "round_trips": rounds, "harmonic_control": checks,
                "dry_control": {"f0": dry_control, "lsd_db": dry_lsd}, "optional_status": errors}
