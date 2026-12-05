@@ -1,7 +1,7 @@
 # ピッチシフターのオフライン評価手順
 
 - **対象**: 単方向変換のピッチ精度（F0）・予測音質（UTMOS）、往復変換の復元度（LSD / PESQ / STOI / SDR）、合成倍音列での F0 検証、処理時間、インパルスによる遅延測定
-- **対象外**: F1–F3、MCD、スイープ、実機の往復遅延、会話しながらのモニタリング（別試験で実施）
+- **対象外**: MCD、スイープ、実機の往復遅延、会話しながらのモニタリング（別試験で実施）
 
 リポジトリルートで評価用の仮想環境（`evaluation/.venv`）を有効化して実行します。
 環境の準備は [mise の評価タスク](mise.toml) の `setup`、追加指標は `setup:utmos` と `setup:pesq` で行えます（`mise -C evaluation run <タスク名>`）。
@@ -52,6 +52,19 @@ python -X utf8 evaluation/scripts/report.py evaluation/out/phase-locked --output
 - オプション指標（PESQ / STOI / UTMOS）の欠測は、レポートの「欠測・生データ」または `results.json` の `optional_status` で確認できます。
 
 F0 は両端 100 ms を除き、原音の 60–650 Hz の有声フレームを採点します。往復は復路でピッチとフォルマントの符号を反転し、各パスで宣言遅延を除去します。LSD は両端 100 ms を除き、周期 Hann 2048 点・ホップ 480 で測ります。PESQ は 16 kHz の WB、STOI は 48 kHz の入力で評価します。
+
+### フォルマントシフトの評価
+
+`--measure-formants` を付けると、F1–F3 を採点し、ピッチ 0 半音の条件を追加します。次の例ではピッチ 0 の行で独立した +3 半音のフォルマントシフトを確認でき、ほかの行ではピッチ変換との併用時の精度を比較できます。フォルマントを維持する精度を測る場合は `--formant-shift 0` を指定してください。
+
+```sh
+python -X utf8 evaluation/scripts/evaluate.py phase-locked --measure-formants --formant-shift 3 --output evaluation/out/formant-plus3 --dsp-args --formant preserve --analysis-window 2048 --synthesis-window 512
+python -X utf8 evaluation/scripts/report.py evaluation/out/formant-plus3 --output evaluation/out/formant-plus3.md
+```
+
+原音と出力の同じ時刻で、両方が有声かつ [Praat Burg](https://praat.org/manual/Sound__To_Formant__burg____.html) で対応する帯域を推定できたフレームを集計します。観測値は `12 × log₂(出力 Hz / 原音 Hz)` 半音です。単方向の目標は指定したシフト量、往復の目標は 0 半音です。レポートでは平均シフト、目標との差の RMSE、計測できたフレーム数を確認できます。推定精度は話者や母音に依存するため、計測数と試聴も合わせて確認してください。ピッチ 0 の音声は試聴票の `--shift 0` で選べます。
+
+原音と往復の推定上限は既定 5000 Hz で、別の話者には `--formant-ceiling` で調整できます。単方向の推定上限は原音の上限に指定シフトの周波数比を掛けた値です。比較する実行では同じ上限を使ってください。
 
 ## 3. 再現確認
 

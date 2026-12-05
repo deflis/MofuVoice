@@ -6,6 +6,7 @@ from pathlib import Path
 
 from corpus import CORPUS_HASH_KEYS, read_scored_pcm
 from evaluate import evaluation_parser
+from formants import FORMANTS, summarize_formant
 
 
 def equal(left, right, label):
@@ -22,7 +23,9 @@ def close(left, right, tolerance, label):
 
 def settings(argv):
     args = evaluation_parser().parse_args(argv)
-    return args.formant_shift, args.utmos, args.dsp_args
+    return args.formant_shift, args.utmos, args.dsp_args, args.measure_formants, (
+        args.formant_ceiling if args.measure_formants else None
+    )
 
 
 F0_COUNTS = ("samples", "frames", "ref_voiced", "both_voiced", "out_voiced", "false_voiced",
@@ -53,6 +56,10 @@ def compare(left, right):
     elif a["tracked_changes"] or b["tracked_changes"]:
         raise ValueError("Older dirty runs lack a source fingerprint")
     equal(settings(a["argv"]), settings(b["argv"]), "evaluation options")
+    formant_config = left.get("formant_evaluation")
+    equal(formant_config, right.get("formant_evaluation"), "formant evaluation settings")
+    equal(formant_config is not None, evaluation_parser().parse_args(a["argv"]).measure_formants,
+          "formant evaluation coverage")
 
     for section, identifier, exact, approximate, optional in (
         ("clips", "shift", ("trim_samples", "full_scale"),
@@ -75,6 +82,13 @@ def compare(left, right):
                     close(first[key], second[key], tolerance, f"{label}/{key}")
             if section == "clips":
                 compare_f0(first, second, label)
+            if formant_config is not None:
+                for band in FORMANTS:
+                    before = summarize_formant([first["formants"][band]])
+                    after = summarize_formant([second["formants"][band]])
+                    equal(before[:2], after[:2], f"{label}/{band} frame counts")
+                    close(before[2], after[2], 0.01, f"{label}/{band} mean shift cents")
+                    close(before[3], after[3], 0.01, f"{label}/{band} RMSE cents")
 
     compare_f0(left["dry_control"]["f0"], right["dry_control"]["f0"], "dry control")
     close(left["dry_control"]["lsd_db"], right["dry_control"]["lsd_db"], 0.001, "dry control LSD")

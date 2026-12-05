@@ -8,6 +8,7 @@ import shlex
 from statistics import mean
 
 from corpus import EVALUATION, RATE, ROOT
+from formants import FORMANTS, summarize_formant
 
 
 def value(number, digits=2):
@@ -71,6 +72,30 @@ def speech_tables(clips, rounds):
     ]
 
 
+def formant_table(results):
+    config = results.get("formant_evaluation")
+    if config is None:
+        return []
+    rows = []
+    for section, mode, condition, target in (
+        ("clips", "単方向", "shift", config["target_semitones"]),
+        ("round_trips", "往復", "k", 0),
+    ):
+        for group, pitch, clips in by_group(results[section], condition):
+            for band in FORMANTS:
+                ref, paired, shift, rmse = summarize_formant([clip["formants"][band] for clip in clips])
+                semitones = None if shift is None else shift / 100
+                rows.append([mode, group, f"{pitch:+d}", band, f"{target:+g}", value(semitones),
+                             value(rmse), f"{paired}/{ref}"])
+    return [
+        "## フォルマントシフト", "",
+        f"Praat Burg の上限は原音・往復 {config['source_ceiling_hz']:g} Hz、"
+        f"単方向出力 {config['shifted_ceiling_hz']:g} Hz。計測数は対応フレーム数／原音での検出数。", "",
+        *table(["経路", "コーパス", "ピッチ半音", "帯域", "目標半音", "観測平均半音",
+                "目標との差 RMSE cent", "計測数"], rows), "",
+    ]
+
+
 def impulse_range(row, key):
     values = [item[key] for item in row["impulses"] if item[key] is not None]
     coverage = f"({len(values)}/{len(row['impulses'])})"
@@ -123,6 +148,7 @@ def markdown(results, run, output):
         f"python -X utf8 evaluation/scripts/evaluate.py {args}",
         "```", "",
         *speech_tables(results["clips"], results["round_trips"]), "",
+        *formant_table(results),
         *runtime_tables(results["probes"]), "",
         "## 計測系の確認", "",
         f"- 合成原音の自己比較 F0 RMSE {results['dry_control']['f0']['rmse_cents']:.3f} cent、LSD {results['dry_control']['lsd_db']:.3f} dB。",

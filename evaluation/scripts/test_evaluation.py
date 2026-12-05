@@ -9,10 +9,12 @@ from unittest.mock import patch
 import wave
 
 import numpy as np
+from scipy.signal import sosfilt
 
 from compare import settings
 import corpus
 from evaluate import pitch_track, ratio_errors, round_trip
+from formants import FORMANTS, formant_errors, summarize_formant, track_formants
 from report import aggregate
 
 
@@ -91,6 +93,42 @@ class CorpusTests(unittest.TestCase):
 
 
 class ScoringTests(unittest.TestCase):
+    def test_formant_shift_at_fixed_pitch(self):
+        resonances = np.array([500, 1500, 2500, 3500, 4500])
+        excitation = np.zeros(corpus.RATE)
+        excitation[::corpus.RATE // 100] = 1
+        radius = np.exp(-np.pi * 80 / corpus.RATE)
+
+        def vowel(ratio):
+            poles = -2 * radius * np.cos(2 * np.pi * resonances * ratio / corpus.RATE)
+            sections = [[1, 0, 0, 1, pole, radius ** 2] for pole in poles]
+            return sosfilt(sections, excitation)
+
+        original = vowel(1)
+        times, pitch = pitch_track(original)
+        times = times[pitch > 0]
+        self.assertGreater(len(times), 50)
+        reference = track_formants(original, times, 5000)
+        np.testing.assert_allclose(np.median(reference, axis=1), resonances[:3], atol=75)
+        for target in (-3, 0, 3, 12):
+            with self.subTest(target=target):
+                ratio = 2 ** (target / 12)
+                shifted = track_formants(vowel(ratio), times, 5000 * ratio)
+                scores = formant_errors(reference, shifted, np.ones(len(times), dtype=bool), target)
+                for band in FORMANTS:
+                    available, paired, achieved, rmse = summarize_formant([scores[band]])
+                    self.assertEqual(available, len(times))
+                    self.assertEqual(paired, available)
+                    self.assertAlmostEqual(achieved, 100 * target, delta=100)
+                    self.assertLess(rmse, 100)
+
+    def test_formant_missing_frames_are_not_counted_as_zero_shift(self):
+        reference = np.array([[500., 500., np.nan]] * 3)
+        output = np.array([[550., 550., 550.]] * 3)
+        scores = formant_errors(reference, output, np.array([False, False, True]), 3)
+        for band in FORMANTS:
+            self.assertEqual(summarize_formant([scores[band]]), (2, 0, None, None))
+
     def test_octave_target_above_reference_band(self):
         time = np.arange(corpus.RATE) / corpus.RATE
 

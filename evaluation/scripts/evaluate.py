@@ -19,6 +19,7 @@ from scipy.io.wavfile import write as write_wav
 from scipy.signal import resample_poly
 
 from corpus import EVALUATION, RATE, ROOT, load_corpus, read_pcm, read_scored_pcm
+from formants import formant_errors, track_formants
 
 SHIFTS = (4, -4, 12)
 ROUND_TRIPS = (4, 12)
@@ -96,18 +97,26 @@ def pitch_track(samples):
     return times[keep], hz[keep]
 
 
-def ratio_errors(reference, processed, semitones):
-    t_ref, f_ref = reference
+def aligned_pitch(reference, processed):
+    t_ref, _ = reference
     t_out, f_out = pitch_track(processed)
     if len(t_ref) != len(t_out) or not np.allclose(t_ref, t_out, rtol=0, atol=1e-9):
         raise ValueError("Praat time grids differ")
+    return f_out
+
+
+def ratio_errors(reference, processed, semitones):
+    return pitch_errors(reference[1], aligned_pitch(reference, processed), len(processed), semitones)
+
+
+def pitch_errors(f_ref, f_out, sample_count, semitones):
     # Keep the reference band used for scoring and allow its shifted targets.
     eligible = (f_ref == 0) | ((f_ref >= 60) & (f_ref <= 650))
     f_ref, f_out = f_ref[eligible], f_out[eligible]
     valid = (f_ref > 0) & (f_out > 0)
     cents = 1200 * np.log2(f_out[valid] / f_ref[valid]) - 100 * semitones
     return {
-        "samples": len(processed), "frames": len(f_ref),
+        "samples": sample_count, "frames": len(f_ref),
         "ref_voiced": int(np.count_nonzero(f_ref)), "out_voiced": int(np.count_nonzero(f_out)),
         "both_voiced": len(cents), "false_voiced": int(np.count_nonzero((f_ref == 0) & (f_out > 0))),
         "over_100_cents": int(np.count_nonzero(np.abs(cents) > 100)),
@@ -285,6 +294,9 @@ def evaluation_parser():
     parser.add_argument("--output", type=Path, required=True, help="New run directory")
     parser.add_argument("--corpus-dir", type=Path, help="Directory of mono 48 kHz PCM16 WAV files")
     parser.add_argument("--formant-shift", type=float, default=0)
+    parser.add_argument("--measure-formants", action="store_true", help="Measure F1–F3 and include pitch 0")
+    parser.add_argument("--formant-ceiling", type=float, default=5000,
+                        help="Praat source formant ceiling in Hz (default: 5000)")
     parser.add_argument("--utmos", action="store_true")
     parser.add_argument("--dsp-args", nargs=argparse.REMAINDER, default=[],
                         help="Extra pitch_render / Options flags. Pass last.")
@@ -297,6 +309,19 @@ def main():
     reserved = {"--pitch", "--pitch-algorithm", "--formant-shift"}
     if any(value in reserved for value in args.dsp_args):
         parser.error(f"Specify these settings via evaluate.py rather than --dsp-args: {sorted(reserved)}")
+    if not -12 <= args.formant_shift <= 12:
+        parser.error("--formant-shift must be between -12 and +12 semitones")
+    shifts = SHIFTS
+    round_shifts = ROUND_TRIPS
+    if args.measure_formants:
+        if any(args.dsp_args[index:index + 2] == ["--formant", "off"]
+               for index in range(len(args.dsp_args))):
+            parser.error("--measure-formants requires --formant preserve")
+        shifted_ceiling = args.formant_ceiling * 2 ** (args.formant_shift / 12)
+        if not all(50 < ceiling < RATE / 2 for ceiling in (args.formant_ceiling, shifted_ceiling)):
+            parser.error("Source and shifted formant ceilings must be between 50 Hz and Nyquist")
+        shifts = (0, *SHIFTS)
+        round_shifts = (0, *ROUND_TRIPS)
     corpus, corpus_metadata = load_corpus(args.corpus_dir)
     run = args.output.resolve()
     revision = command("git", "rev-parse", "HEAD").strip()
@@ -325,7 +350,7 @@ def main():
     }
     print("Benchmarking 128/512-sample blocks and impulses", flush=True)
     probes = {}
-    for shift in SHIFTS:
+    for shift in shifts:
         cli = ["--pitch-algorithm", args.algorithm, "--pitch", str(shift),
                "--formant-shift", str(args.formant_shift), *args.dsp_args]
         probes[shift] = [processing_probe(probe, cli, payload, block, run, shift) for block in BLOCKS]
@@ -345,7 +370,7 @@ def main():
     if abs(np.median(control_ref[1][control_ref[1] > 0]) - 160) > 1 or dry_control["rmse_cents"] != 0 or dry_lsd != 0:
         raise RuntimeError("Dry analysis control failed")
     checks = {}
-    for shift in SHIFTS:
+    for shift in shifts:
         path, metadata = render(renderer, control, run / "control" / f"{shift:+d}",
                                 args, shift, args.formant_shift)
         generated = t * (160 * 2 ** (shift / 12))
@@ -362,20 +387,39 @@ def main():
         source = sources[clip.source.name]
         original = wave_float(source)
         reference = pitch_track(original)
+        if args.measure_formants:
+            voiced = (reference[1] >= 60) & (reference[1] <= 650)
+            times = reference[0][voiced]
+            reference_formants = track_formants(original, times, args.formant_ceiling)
         base = {"name": clip.source.name, "corpus": clip.group}
-        for shift in SHIFTS:
+        for shift in shifts:
             path, metadata = render(renderer, source, run / "single" / f"{shift:+d}" / source.stem,
                                     args, shift, args.formant_shift)
             if metadata["trim_samples"] != probes[shift][0]["declared_samples"]:
                 raise ValueError(f"Probe and renderer latency differ for {path}")
-            clips.append({**base, "shift": shift, "audio": path.relative_to(run).as_posix(),
-                          **metadata, **ratio_errors(reference, pcm_float(read_scored_pcm(path, metadata, True)), shift)})
-            if shift in ROUND_TRIPS:
+            processed = pcm_float(read_scored_pcm(path, metadata, True))
+            output_pitch = aligned_pitch(reference, processed)
+            single = {**base, "shift": shift, "audio": path.relative_to(run).as_posix(),
+                      **metadata, **pitch_errors(reference[1], output_pitch, len(processed), shift)}
+            if args.measure_formants:
+                single["formants"] = formant_errors(
+                    reference_formants, track_formants(processed, times, shifted_ceiling),
+                    output_pitch[voiced] > 0, args.formant_shift,
+                )
+            clips.append(single)
+            if shift in round_shifts:
                 back, second = render(renderer, path, run / "roundtrip" / f"{shift:+d}" / source.stem,
                                       args, -shift, -args.formant_shift)
-                rounds.append({**base, "k": shift, "audio": back.relative_to(run).as_posix(),
+                returned = pcm_float(read_scored_pcm(back, second, True))
+                round_score = {**base, "k": shift, "audio": back.relative_to(run).as_posix(),
                                "first_trim_samples": metadata["trim_samples"], **second,
-                               **round_trip(original, pcm_float(read_scored_pcm(back, second, True)))})
+                               **round_trip(original, returned)}
+                if args.measure_formants:
+                    round_score["formants"] = formant_errors(
+                        reference_formants, track_formants(returned, times, args.formant_ceiling),
+                        aligned_pitch(reference, returned)[voiced] > 0, 0,
+                    )
+                rounds.append(round_score)
 
     print("Scoring optional metrics", flush=True)
     errors = optional_metrics(run, clips, rounds, args, sources)
@@ -384,6 +428,10 @@ def main():
     results = {"environment": environment, "algorithm": args.algorithm, "probes": probes,
                "clips": clips, "round_trips": rounds, "harmonic_control": checks,
                "dry_control": {"f0": dry_control, "lsd_db": dry_lsd}, "optional_status": errors}
+    if args.measure_formants:
+        results["formant_evaluation"] = {"target_semitones": args.formant_shift,
+                                        "source_ceiling_hz": args.formant_ceiling,
+                                        "shifted_ceiling_hz": shifted_ceiling}
     (run / "results.json").write_text(json.dumps(results, ensure_ascii=False, allow_nan=False, indent=2) + "\n",
                                       encoding="utf-8")
     print(f"Wrote {run / 'results.json'}", flush=True)

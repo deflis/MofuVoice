@@ -63,7 +63,8 @@ def main():
     parser.add_argument("--candidate", type=Path, help="A second completed run for same-shift A/B")
     parser.add_argument("--output", type=Path, required=True, help="A new output directory")
     parser.add_argument("--corpus-dir", type=Path, help="Directory of mono 48 kHz PCM16 WAV files")
-    parser.add_argument("--shift", type=int, choices=SHIFTS, action="append", help="Repeat to select shifts")
+    parser.add_argument("--shift", type=int, choices=(0, *SHIFTS), action="append",
+                        help="Repeat to select shifts; 0 requires a formant evaluation run")
     parser.add_argument("--seed", type=int, default=427)
     args = parser.parse_args()
     shifts = tuple(dict.fromkeys(args.shift or SHIFTS))
