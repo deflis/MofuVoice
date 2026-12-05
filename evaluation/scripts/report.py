@@ -8,7 +8,7 @@ import shlex
 from statistics import mean
 
 from corpus import EVALUATION, RATE, ROOT
-from formants import FORMANTS, summarize_formant
+from formants import FORMANTS, result_formant_config, summarize_formant
 
 
 def value(number, digits=2):
@@ -73,7 +73,7 @@ def speech_tables(clips, rounds):
 
 
 def formant_table(results):
-    config = results.get("formant_evaluation")
+    config = result_formant_config(results)
     if config is None:
         return []
     rows = []
@@ -89,8 +89,8 @@ def formant_table(results):
                              value(rmse), f"{paired}/{ref}"])
     return [
         "## フォルマントシフト", "",
-        f"Praat Burg の上限は原音・往復 {config['source_ceiling_hz']:g} Hz、"
-        f"単方向出力 {config['shifted_ceiling_hz']:g} Hz。計測数は対応フレーム数／原音での検出数。", "",
+        f"Praat Burg の上限は原音・単方向・往復で共通の {config['ceiling_hz']:g} Hz。"
+        "計測数は対応フレーム数／原音での検出数。", "",
         *table(["経路", "コーパス", "ピッチ半音", "帯域", "目標半音", "観測平均半音",
                 "目標との差 RMSE cent", "計測数"], rows), "",
     ]

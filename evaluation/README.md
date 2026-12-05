@@ -54,7 +54,7 @@ python -X utf8 evaluation/scripts/report.py evaluation/out/phase-locked --output
 
 ### フォルマントシフトの評価
 
-`--measure-formants` を付けると、F1–F3 を採点し、単方向・往復ともピッチ 0 半音の条件を追加します（`--formant off` は指定不可）。次の例ではピッチ 0 の行で独立した +3 半音のフォルマントシフトを確認でき、ほかの行ではピッチ変換との併用時の精度を比較できます。フォルマントを維持する精度を測る場合は `--formant-shift 0`（既定）で実行し、ピッチ変換ありの行（`+4` / `-4` / `+12`）を確認してください（中立バイパスを持つ方式ではピッチ 0・フォルマント 0 は無変換通過になります）。
+`--measure-formants` を付けると、F1–F3 を採点し、単方向・往復ともピッチ 0 半音の条件を追加します。次の例ではピッチ 0 の行で独立した +3 半音のフォルマントシフトを確認でき、ほかの行ではピッチ変換との併用時の精度を比較できます。フォルマントを維持する精度を測る場合は `--formant-shift 0`（既定）で実行し、ピッチ変換ありの行（`+4` / `-4` / `+12`）を確認してください。無変換の対照には、中立バイパスを持つ方式でのピッチ 0・フォルマント 0 や、`stft-asym` で `--dsp-args --formant off` を指定したときのピッチ 0 を使えます。
 
 ```sh
 python -X utf8 evaluation/scripts/evaluate.py phase-locked --measure-formants --formant-shift 3 --output evaluation/out/formant-plus3 --dsp-args --formant preserve --analysis-window 2048 --synthesis-window 512
@@ -63,7 +63,7 @@ python -X utf8 evaluation/scripts/report.py evaluation/out/formant-plus3 --outpu
 
 両端 100 ms を除いた原音 60–650 Hz の有声フレームのうち、出力も有声かつ [Praat Burg](https://praat.org/manual/Sound__To_Formant__burg____.html) で対応する帯域を推定できた時刻を集計します。観測値は `12 × log₂(出力 Hz / 原音 Hz)` 半音です。単方向の目標は指定したシフト量、往復の目標は 0 半音です。レポートでは観測平均（半音）、目標との差の RMSE（cent）、計測数（対応フレーム数／原音での検出数）を確認できます。推定精度は話者や母音に依存するため、計測数と試聴も合わせて確認してください。ピッチ 0 の音声は試聴票の `--shift 0` で選べます。
 
-原音と往復の推定上限は既定 5000 Hz で、別の話者には `--formant-ceiling` で調整できます。単方向の推定上限は原音の上限に指定シフトの周波数比を掛けた値で、いずれも 50 Hz 超〜24,000 Hz 未満である必要があります。比較する実行では同じ上限を使ってください。
+推定上限は原音・単方向・往復で共通です。既定は 6000 Hz、`--formant-ceiling` で 200〜24,000 Hz の範囲に設定できます。大きな変換で共鳴が上限をまたぐと帯域番号がずれることがあるため、特に ±12 半音では計測値だけで判断しないでください。上限を調整する場合も、比較する実行は同じ上限で取り直してください。
 
 ## 3. 再現確認
 

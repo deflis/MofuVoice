@@ -1,4 +1,5 @@
 """Regression checks for corpus verification and evaluation settings."""
+from contextlib import redirect_stderr
 import hashlib
 import io
 from pathlib import Path
@@ -9,13 +10,14 @@ from unittest.mock import patch
 import wave
 
 import numpy as np
-from scipy.signal import sosfilt
+from scipy.signal import lfilter, sosfilt
 
-from compare import settings
+from compare import compare, settings
 import corpus
-from evaluate import pitch_track, ratio_errors, round_trip
-from formants import FORMANTS, formant_errors, summarize_formant, track_formants
-from report import aggregate
+import evaluate
+from evaluate import aligned_pitch, pitch_track, ratio_errors, round_trip
+from formants import DEFAULT_CEILING, FORMANTS, MAX_CEILING, FormantScorer, formant_errors, summarize_formant, track_formants
+from report import aggregate, formant_table
 
 
 class CorpusTests(unittest.TestCase):
@@ -93,34 +95,61 @@ class CorpusTests(unittest.TestCase):
 
 
 class ScoringTests(unittest.TestCase):
+    def test_formant_identity_at_nonzero_target(self):
+        samples = np.zeros(corpus.RATE)
+        samples[::corpus.RATE // 100] = 0.5
+        reference = pitch_track(samples)
+        voiced = reference[1] > 0
+        self.assertGreater(voiced.sum(), 50)
+        scorer = FormantScorer(samples, reference[0][voiced], DEFAULT_CEILING)
+        output_voiced = aligned_pitch(reference, samples)[voiced] > 0
+        for target in (-12, -3, 3, 12):
+            scores = scorer.score(samples.copy(), output_voiced, target)
+            for band in FORMANTS:
+                available, paired, achieved, rmse = summarize_formant([scores[band]])
+                self.assertEqual(available, voiced.sum())
+                self.assertEqual(paired, available)
+                self.assertEqual(achieved, 0)
+                self.assertEqual(rmse, abs(target) * 100)
+
     def test_formant_shift_at_fixed_pitch(self):
         resonances = np.array([500, 1500, 2500, 3500, 4500])
         excitation = np.zeros(corpus.RATE)
         excitation[::corpus.RATE // 100] = 1
         radius = np.exp(-np.pi * 80 / corpus.RATE)
 
-        def vowel(ratio):
+        def vowel(source, ratio):
             poles = -2 * radius * np.cos(2 * np.pi * resonances * ratio / corpus.RATE)
             sections = [[1, 0, 0, 1, pole, radius ** 2] for pole in poles]
-            return sosfilt(sections, excitation)
+            return sosfilt(sections, source)
 
-        original = vowel(1)
-        times, pitch = pitch_track(original)
-        times = times[pitch > 0]
-        self.assertGreater(len(times), 50)
-        reference = track_formants(original, times, 5000)
-        np.testing.assert_allclose(np.median(reference, axis=1), resonances[:3], atol=75)
-        for target in (-3, 0, 3, 12):
-            with self.subTest(target=target):
-                ratio = 2 ** (target / 12)
-                shifted = track_formants(vowel(ratio), times, 5000 * ratio)
-                scores = formant_errors(reference, shifted, np.ones(len(times), dtype=bool), target)
-                for band in FORMANTS:
-                    available, paired, achieved, rmse = summarize_formant([scores[band]])
-                    self.assertEqual(available, len(times))
-                    self.assertEqual(paired, available)
-                    self.assertAlmostEqual(achieved, 100 * target, delta=100)
-                    self.assertLess(rmse, 100)
+        # Leave room for all five resonances at +12 in the wide-band control.
+        # The same low-pass source tilt (40 Hz corner) is used at every shift.
+        tilted = lfilter([1], [1, -np.exp(-2 * np.pi * 40 / corpus.RATE)], excitation)
+        for source, ceiling, targets, atol_hz in (
+            (excitation, DEFAULT_CEILING, (-3, 0, 3), 100),
+            (tilted, MAX_CEILING, range(-12, 13, 3), 20),
+        ):
+            original = vowel(source, 1)
+            reference = pitch_track(original)
+            voiced = reference[1] > 0
+            times = reference[0][voiced]
+            self.assertGreater(len(times), 50)
+            scorer = FormantScorer(original, times, ceiling)
+            for target in targets:
+                with self.subTest(ceiling=ceiling, target=target):
+                    ratio = 2 ** (target / 12)
+                    shifted = vowel(source, ratio)
+                    output_pitch = aligned_pitch(reference, shifted)[voiced]
+                    np.testing.assert_allclose(output_pitch, 100, atol=1)
+                    tracks = track_formants(shifted, times, ceiling)
+                    np.testing.assert_allclose(np.median(tracks, axis=1), resonances[:3] * ratio, atol=atol_hz)
+                    scores = scorer.score(shifted, output_pitch > 0, target)
+                    for band in FORMANTS:
+                        available, paired, _, rmse = summarize_formant([scores[band]])
+                        self.assertEqual(available, len(times))
+                        self.assertEqual(paired, available)
+                        self.assertLess(rmse, 100)
 
     def test_formant_missing_frames_are_not_counted_as_zero_shift(self):
         reference = np.array([[500., 500., np.nan]] * 3)
@@ -157,6 +186,27 @@ class ScoringTests(unittest.TestCase):
         self.assertEqual(scores["sdr_db"], 0)
         self.assertIsNone(scores["si_sdr_db"])
         self.assertEqual(aggregate([scores], "si_sdr_db"), "— (0/1)")
+
+
+class EvaluationCliTests(unittest.TestCase):
+    def test_bad_formant_ceiling_fails_before_loading_corpus(self):
+        for ceiling in ("80", "nan", "inf", "24001"):
+            argv = ["evaluate.py", "stft-asym", "--output", "unused", "--measure-formants",
+                    "--formant-ceiling", ceiling]
+            with self.subTest(ceiling=ceiling), patch.object(evaluate.sys, "argv", argv), \
+                    patch.object(evaluate, "load_corpus") as load, redirect_stderr(io.StringIO()) as stderr:
+                with self.assertRaises(SystemExit) as error:
+                    evaluate.main()
+                self.assertEqual(error.exception.code, 2)
+                self.assertIn("--formant-ceiling must be between 200 and 24000 Hz", stderr.getvalue())
+                load.assert_not_called()
+
+    def test_formant_scores_with_different_analysis_ceilings_require_rerun(self):
+        old = {"formant_evaluation": {"source_ceiling_hz": 5000, "shifted_ceiling_hz": 6000}}
+        with self.assertRaisesRegex(ValueError, "Rerun evaluate.py"):
+            formant_table(old)
+        with self.assertRaisesRegex(ValueError, "Rerun evaluate.py"):
+            compare(old, old)
 
 
 if __name__ == "__main__":

@@ -7,6 +7,31 @@ import parselmouth
 from corpus import RATE
 
 FORMANTS = ("F1", "F2", "F3")
+# Leave room for moderate upward shifts without changing the estimator per target.
+DEFAULT_CEILING = 6000
+# Burg needs enough samples for a 10th-order LPC fit after resampling to
+# twice the ceiling. At 200 Hz the 50 ms Gaussian window has 20 samples.
+MIN_CEILING = 200
+MAX_CEILING = RATE // 2
+
+
+class FormantScorer:
+    def __init__(self, samples, times, ceiling):
+        self._times = times
+        self._ceiling = ceiling
+        self._reference = track_formants(samples, times, ceiling)
+
+    def score(self, output, output_voiced, target):
+        # The target is used only to score the measured shift, never to fit it.
+        measured = track_formants(output, self._times, self._ceiling)
+        return formant_errors(self._reference, measured, output_voiced, target)
+
+
+def result_formant_config(results):
+    config = results.get("formant_evaluation")
+    if config is not None and "ceiling_hz" not in config:
+        raise ValueError("Formant results lack a shared analysis ceiling. Rerun evaluate.py before using the scores.")
+    return config
 
 
 def track_formants(samples, times, ceiling):

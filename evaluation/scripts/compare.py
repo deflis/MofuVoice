@@ -6,7 +6,7 @@ from pathlib import Path
 
 from corpus import CORPUS_HASH_KEYS, read_scored_pcm
 from evaluate import evaluation_parser
-from formants import FORMANTS, summarize_formant
+from formants import FORMANTS, result_formant_config, summarize_formant
 
 
 def equal(left, right, label):
@@ -45,6 +45,8 @@ def compare_f0(left, right, label):
 
 
 def compare(left, right):
+    formant_config = result_formant_config(left)
+    equal(formant_config, result_formant_config(right), "formant evaluation settings")
     equal(left["algorithm"], right["algorithm"], "algorithm")
     a, b = left["environment"], right["environment"]
     for key in ("git", "cargo_lock_sha256", "rustc", "cargo", "python", "packages"):
@@ -56,8 +58,6 @@ def compare(left, right):
     elif a["tracked_changes"] or b["tracked_changes"]:
         raise ValueError("Older dirty runs lack a source fingerprint")
     equal(settings(a["argv"]), settings(b["argv"]), "evaluation options")
-    formant_config = left.get("formant_evaluation")
-    equal(formant_config, right.get("formant_evaluation"), "formant evaluation settings")
     equal(formant_config is not None, evaluation_parser().parse_args(a["argv"]).measure_formants,
           "formant evaluation coverage")
 
