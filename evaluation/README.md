@@ -21,7 +21,7 @@ $run = 'evaluation/out/phase-locked'
 & $evalPy -X utf8 evaluation/scripts/report.py $run --output evaluation/out/phase-locked-report.md
 ```
 
-`evaluation/mise.toml` が CPython 3.13.18 と uv 0.13.10 を固定する。`setup` は `evaluation/.venv` を作り直し、[requirements.txt](requirements.txt) に同期する。UTMOS は [requirements-utmos.txt](requirements-utmos.txt) の CPU ビルドを使う。NumPy 2.2.6 と PyTorch／TorchAudio 2.6.0 CPU は、従来の固定版に Windows x64 の CPython 3.13 向け wheel がないため採用した。`setup` を再実行した場合は、利用する追加指標のインストールも再実行する。Cargo はルートのツールチェーン指定と同じ 1.99.1 を使い、`Cargo.lock` を固定した Release・`--no-default-features` でビルドする。評価ライブラリの用途はオフライン評価だけ。
+`evaluation/mise.toml` が CPython 3.14.10 と uv 0.13.10 を固定する（Python 3.15 は `praat-parselmouth` の Windows x64 向け wheel が未提供のため 3.14 系を採用）。`setup` は `evaluation/.venv` を作り直し、[requirements.txt](requirements.txt) に同期する。UTMOS は [requirements-utmos.txt](requirements-utmos.txt) の CPU ビルド（PyTorch 2.15.0 / TorchAudio 2.11.1）を使う。`setup` を再実行した場合は、利用する追加指標のインストールも再実行する。Cargo はルートのツールチェーン指定と同じ 1.99.1 を使い、`Cargo.lock` を固定した Release・`--no-default-features` でビルドする。評価ライブラリの用途はオフライン評価だけ。
 
 UTMOS22 Strong の初回は、[SpeechMOS v1.2.0 の固定コミット](https://github.com/tarepan/SpeechMOS/tree/ed25eacbfa42b99156c36ebec67a733b5dbb9b79) と [配布重み](https://github.com/tarepan/SpeechMOS/releases/download/v1.0.0/utmos22_strong_step7459_v1.pt) を GitHub から取得し、`evaluation/.cache/torch/` に保管する。重みの SHA-256 は読み込み前に照合し、レポートにも記録する。
 
