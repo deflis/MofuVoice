@@ -4,3 +4,4 @@ corpus/
 out/
 source/
 __pycache__/
+/mise.local.toml

@@ -18,5 +18,5 @@ description = "Install pinned UTMOS CPU dependencies (after setup)"
 run = "uv pip install --python .venv --index https://download.pytorch.org/whl/cpu --index-strategy unsafe-best-match -r requirements-utmos.txt"
 
 [tasks."setup:pesq"]
-description = "Install optional PESQ (requires a C compiler)"
+description = "Install optional PESQ (after setup; requires a C compiler)"
 run = "uv pip install --python .venv pesq==0.0.4"

@@ -4,7 +4,7 @@
 
 もふボイス（MofuVoice）の開発者・上級者向けリファレンスです。ソースコードからのビルド、開発・テストコマンド、CLI ツール（`mofu-voice-cli`）、設定ファイル形式、および DSP アーキテクチャとアルゴリズム仕様をまとめています。
 
-ピッチシフターの定量評価は [evaluation/README.md](evaluation/README.md) を参照してください。
+ピッチシフターのオフライン評価は [evaluation/README.md](evaluation/README.md) を参照してください。
 
 ---
 

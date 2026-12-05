@@ -1,11 +1,29 @@
 # ピッチシフターのオフライン評価手順
 
-- **対象**: 単方向変換のピッチ精度（F0）・予測音質（UTMOS）、往復変換の復元度（LSD / PESQ / STOI / SDR / SI-SDR）、フォルマントシフト精度（F1–F3、オプション）、合成倍音列での F0 検証、処理時間、インパルスによる遅延測定
+- **対象**: 単方向変換のピッチ精度（F0）・予測音質（UTMOS）、往復変換の復元度（LSD / PESQ / STOI / SNR / SI-SDR）、フォルマントシフト精度（F1–F3、オプション）、合成倍音列での F0 検証、処理時間、インパルスによる遅延測定
 - **対象外**: MCD、スイープ、実機の往復遅延、会話しながらのモニタリング（別試験で実施）
 
-リポジトリルートで評価用の仮想環境（`evaluation/.venv`）を有効化して実行します。
-環境の準備は [mise の評価タスク](mise.toml) の `setup` で行い、追加指標は `setup` 後に `setup:utmos` と `setup:pesq` で導入できます（`mise -C evaluation run <タスク名>`）。
-有効化する代わりに、例の `python` を Windows では `./evaluation/.venv/Scripts/python.exe`、POSIX シェルでは `./evaluation/.venv/bin/python` に置き換えて実行できます。
+## 前提と環境準備
+
+- **前提**: Git、`mise`、および `cargo` / `rustc` が利用可能であること。Rust のバージョンはリポジトリルートの [mise.toml](../mise.toml) の指定に従います（未導入の場合はルートで `mise trust`・`mise install` を実行してください）。
+- **環境準備**: [evaluation/mise.toml](mise.toml) は評価用 Python / `uv` のバージョン固定と仮想環境（`evaluation/.venv`）のセットアップ専用です。評価や集計を実行する mise タスクは置かず、常に `evaluation/scripts/*.py` を直接 Python で実行します。
+
+```sh
+# ルートの Rust ツールチェーンが未導入の場合
+mise trust
+mise install
+
+# 初回セットアップ: 評価用 Python / uv の導入と evaluation/.venv の作成
+mise -C evaluation trust
+mise -C evaluation install
+mise -C evaluation run setup
+
+# 任意: 追加指標の導入（いずれも setup 実行後）
+mise -C evaluation run setup:utmos  # UTMOS 用の CPU 版 PyTorch 群
+mise -C evaluation run setup:pesq   # PESQ（ビルドに C コンパイラが必要）
+```
+
+各スクリプトはリポジトリルートで仮想環境（`evaluation/.venv`）を有効化して実行します。有効化する代わりに、例の `python` を Windows（PowerShell）では `./evaluation/.venv/Scripts/python.exe`（コマンドプロンプトでは `evaluation\.venv\Scripts\python.exe`）、POSIX シェルでは `./evaluation/.venv/bin/python` に置き換えて実行できます。
 
 ## 1. 固定コーパスの準備
 
@@ -42,20 +60,29 @@ python -X utf8 evaluation/scripts/listening.py evaluation/out/custom --corpus-di
 
 第 1 引数にアルゴリズム名（`--pitch-algorithm` のキー）を指定し、出力ディレクトリとレポート Markdown には新規パスを指定します。追加の DSP フラグは `--dsp-args` の後ろ（コマンド末尾）に渡します（`--pitch`・`--pitch-algorithm`・`--formant-shift` は `--dsp-args` には渡せず、`--formant-shift` は `evaluate.py` 側のオプションで指定します）。
 
-評価用バイナリ `mofu-eval`（レンダリングと計測を兼ねる単一バイナリ）は既定で `evaluation/out/tools` に共有され、Git の `HEAD`／ソース差分／`Cargo.lock`／`rustc` が変わらない限り再ビルドしません。並列評価も同じ `--tools-dir` を共有してください（アルゴリズムごとに `CARGO_TARGET_DIR` を分ける必要はありません）。先に一度だけ用意する場合は `--prepare-tools`（最新なら再利用）、強制再ビルドは `--rebuild-tools` です。
+評価用バイナリ `mofu-eval`（レンダリングと計測を兼ねる単一バイナリ）は既定で `evaluation/out/tools` に共有されます。再ビルドの要否は Git の `HEAD`、ソース指紋（`HEAD` に対する全追跡ファイルの差分、および `src`・`vendor`・`.cargo`・`build.rs`・`evaluation/scripts` 配下の未追跡ファイル）、`Cargo.lock`、`rustc` バージョンの 4 項目の一致で判定され、これらが変わらない限り再利用します。ビルド中や評価実行中にこれら 4 項目（`HEAD` の移動・ソース指紋・`Cargo.lock`・`rustc`）のいずれかが変化した場合は、結果の再現性を保つため実行を中断します（変更後に再実行すると自動で再ビルドされます）。並列評価も同じ `--tools-dir` を共有してください（アルゴリズムごとに `CARGO_TARGET_DIR` を分ける必要はありません）。先に一度だけ用意する場合は `--prepare-tools`（最新なら再利用）、強制再ビルドは `--rebuild-tools` です。
 
 ```sh
 # 任意: 共有ツールを先に用意
 python -X utf8 evaluation/scripts/evaluate.py --prepare-tools
 
-python -X utf8 evaluation/scripts/evaluate.py phase-locked --output evaluation/out/phase-locked --utmos --dsp-args --formant preserve --analysis-window 2048 --synthesis-window 512
+python -X utf8 evaluation/scripts/evaluate.py phase-locked --output evaluation/out/phase-locked --dsp-args --formant preserve --analysis-window 2048 --synthesis-window 512
+# UTMOS も計測する場合（要 setup:utmos）は --utmos を追加
+# python -X utf8 evaluation/scripts/evaluate.py phase-locked --output evaluation/out/phase-locked --utmos --dsp-args --formant preserve --analysis-window 2048 --synthesis-window 512
 python -X utf8 evaluation/scripts/report.py evaluation/out/phase-locked --output evaluation/out/phase-locked-report.md
 ```
 
 - 実行途中でエラーが出た場合は途中出力を使わず、新規出力パスで再実行してください。
-- オプション指標（PESQ / STOI / UTMOS）の欠測は、レポートの「欠測・生データ」または `results.json` の `optional_status` で確認できます。UTMOS は `--utmos` 指定時のみ実行され、初回実行時にモデル重みを `evaluation/.cache/torch/hub/` へ取得します。
+- UTMOS は `--utmos` 指定時のみ実行されます（既定ではスキップ）。事前に `mise -C evaluation run setup:utmos` が必要で、初回実行時はネットワーク接続によりモデル重みと `torch.hub` リポジトリを `evaluation/.cache/torch/hub/` へ取得します。
+- レポートの「欠測・生データ」および `results.json` の `optional_status` に記録されるのは、`--utmos` 省略による UTMOS スキップと、`pesq` パッケージ未導入による PESQ スキップのみです。`--utmos` 指定時の未導入・ダウンロード／SHA-256 検証／`torch.hub` 読み込み失敗・非有限スコア、導入済みだが破損した `pesq` のインポート失敗、および発話ごとの PESQ / STOI 採点失敗はいずれも欠測扱いにせず即座にエラー終了します。
 
-既定では単方向を `+4` / `-4` / `+12` 半音、往復を `+4` / `+12` 半音で評価します。F0 は両端 100 ms を除き、原音の 60–650 Hz の有声フレームを採点します。往復は復路でピッチとフォルマントの符号を反転し、各パスで宣言遅延を除去したうえで両端 100 ms を除いて採点します。LSD は周期 Hann 2048 点・ホップ 480 の有音フレーム、PESQ は 16 kHz の WB、STOI は 48 kHz の入力で評価します。
+既定では単方向を `+4` / `-4` / `+12` 半音、往復を `+4` / `+12` 半音で評価します。各指標の計算条件は次のとおりです。
+
+- **単方向 F0**: 両端 100 ms を除き、原音の 60–650 Hz の有声フレームを採点します。
+- **往復変換の共通前処理**: 復路でピッチとフォルマントの符号を反転し、各パスで宣言遅延を除去したうえで両端 100 ms を除いて採点します。
+- **LSD**: 周期 Hann 2048 点（窓 `w`）・ホップ 480 サンプルで分析し、原音フレームの RMS が最大フレーム RMS の 1%（−40 dB）以上となる有音フレームのみを対象にします。各フレームの片側振幅スペクトルを `A = |rfft(frame · w)| × (2 / Σw)`（DC 成分と Nyquist 成分はさらに `0.5` 倍）とし、対数振幅 `L = 20 × log₁₀(max(A, 1e-4))`（上記スケーリング後に −80 dB で下限クリップ）へ変換します。フレームごとに周波数ビン方向の dB 差の二乗平均平方根（`sqrt(mean((L_ref − L_out)²))`）を求め、有音フレーム全体で平均した値を全帯域および 0–8 kHz（`f ≤ 8000 Hz`）で算出します。
+- **SNR / SI-SDR**: 原音 `ref`・往復出力 `out` に対し、`SNR = 10 × log₁₀(Σ ref² / Σ (ref − out)²)` で算出します。`SI-SDR` は平均を差し引いた `r = ref − mean(ref)`・`y = out − mean(out)` から射影 `s_target = ((r · y) / ‖r‖²) r` を求め、`10 × log₁₀(‖s_target‖² / ‖y − s_target‖²)` で算出します（`‖r‖² = 0` または `r · y = 0` のときは欠測）。`SNR`・`SI-SDR` とも、`log₁₀(0)` を防ぐため各エネルギー項に倍精度の最小正正規化数（`np.finfo(float).tiny`）の下限を適用します。
+- **PESQ / STOI**: PESQ は 48 kHz から 16 kHz へダウンサンプリングした WB モード（`setup:pesq` 導入時のみ）、STOI は 48 kHz の入力で評価します。
 
 ### フォルマントシフトの評価
 
@@ -75,7 +102,7 @@ python -X utf8 evaluation/scripts/report.py evaluation/out/formant-plus3 --outpu
 同じ条件で別ディレクトリに再実行し、`compare.py` で結果の一致を確認します（処理時間は比較対象外）。
 
 ```sh
-python -X utf8 evaluation/scripts/evaluate.py phase-locked --output evaluation/out/phase-locked-repeat --utmos --dsp-args --formant preserve --analysis-window 2048 --synthesis-window 512
+python -X utf8 evaluation/scripts/evaluate.py phase-locked --output evaluation/out/phase-locked-repeat --dsp-args --formant preserve --analysis-window 2048 --synthesis-window 512
 python -X utf8 evaluation/scripts/compare.py evaluation/out/phase-locked evaluation/out/phase-locked-repeat
 ```
 
