@@ -126,7 +126,8 @@ cargo build --release --locked --no-default-features --lib
 | `mise run fmt:check` | フォーマット差分チェック（書き込みなし） |
 | `mise run lint` | `--all-features` / `--no-default-features` / `--no-default-features --features cpal-backend` の 3 系統で `clippy --all-targets --locked -- -D warnings` |
 | `mise run check` | `fmt:check` + `lint`（CI の Linux `rust` ジョブと同一の品質ゲート） |
-| `mise run hooks:install` | 初回のみ。`core.hooksPath` を `.githooks` に設定し、`pre-commit` で `mise run fmt:check`、`pre-push` で `mise run check` を自動実行 |
+| `mise run check:push` | `fmt:check` + `lint:all-features`（`pre-push` 用の高速ゲート。core/cpal 行列は CI 側） |
+| `mise run hooks:install` | 初回のみ。`core.hooksPath` を `.githooks` に設定し、`pre-commit` で `mise run fmt:check`、`pre-push` で `mise run check:push`（Rust 関連差分がなければスキップ）を自動実行 |
 
 ### テストコマンド
 

@@ -6,4 +6,36 @@ if ! command -v mise >/dev/null 2>&1; then
     exit 1
 fi
 
-exec mise run check
+# Skip the Clippy gate when the pushed commits do not touch Rust build inputs.
+# CI still runs the full feature matrix for every Rust-affecting change.
+needs_rust_check=0
+zero=0000000000000000000000000000000000000000
+
+while read -r _local_ref local_sha _remote_ref remote_sha
+do
+    if [ "$local_sha" = "$zero" ]; then
+        continue
+    fi
+
+    if [ "$remote_sha" = "$zero" ]; then
+        if git rev-parse --verify origin/master >/dev/null 2>&1; then
+            range="$(git merge-base origin/master "$local_sha")..$local_sha"
+        else
+            range="$local_sha"
+        fi
+    else
+        range="$remote_sha..$local_sha"
+    fi
+
+    if git diff --name-only "$range" | grep -Eq '\.rs$|(^|/)Cargo\.(toml|lock)$|^\.cargo/|rust-toolchain|^mise\.toml$'; then
+        needs_rust_check=1
+        break
+    fi
+done
+
+if [ "$needs_rust_check" -eq 0 ]; then
+    echo "pre-push: no Rust-related changes; skipping check:push"
+    exit 0
+fi
+
+exec mise run check:push

@@ -26,7 +26,9 @@ env:
 
 jobs:
   changes:
-    runs-on: ubuntu-latest
+    # Path filtering only — keep the 1 vCPU slim runner so heavier Ubuntu jobs
+    # do not spend shared capacity on orchestration.
+    runs-on: ubuntu-slim
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
     steps:
@@ -167,7 +169,8 @@ jobs:
   check:
     if: always()
     needs: [changes, rust, windows, macos, dsp]
-    runs-on: ubuntu-latest
+    # Aggregate gate only (jq over needs) — no compile/test work.
+    runs-on: ubuntu-slim
     steps:
       - name: Require successful checks
         env:

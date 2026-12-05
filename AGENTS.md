@@ -21,7 +21,7 @@ The `docs/` directory is for documentation intended for general users, such as s
 
 ## Commit Guidelines
 
-Before committing or pushing Rust changes, run `mise run check` (`cargo fmt --check` and the CI-equivalent Clippy feature matrix) in addition to the relevant tests. Enable repository Git hooks once per clone via `mise run hooks:install` so `pre-commit` checks formatting and `pre-push` runs `mise run check`.
+Before committing or pushing Rust changes, run `mise run check` (`cargo fmt --check` and the CI-equivalent Clippy feature matrix) in addition to the relevant tests. Enable repository Git hooks once per clone via `mise run hooks:install` so `pre-commit` checks formatting and `pre-push` runs `mise run check:push` (fmt plus `--all-features` Clippy, skipped when the push has no Rust-related paths). The full three-way Clippy matrix remains on CI and in `mise run check`.
 
 After each algorithm improvement, run the relevant validation and commit the changes.
 
