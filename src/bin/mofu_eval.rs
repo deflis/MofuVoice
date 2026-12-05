@@ -32,19 +32,51 @@ const LIVE_ONLY_FLAGS: &[&str] = &[
     "--seconds",
 ];
 
-fn parse_offline_options(raw_args: &[String]) -> Result<Options, Box<dyn Error>> {
-    let options = Options::parse(raw_args.iter().cloned())?;
-    for token in raw_args {
-        if LIVE_ONLY_FLAGS.contains(&token.as_str()) {
-            return Err(format!("Flag {token} is not supported by mofu-eval").into());
-        }
+// Runs before Options::parse so its errors never advertise live-only flags.
+fn reject_live_only_flags(args: &[String]) -> Result<(), Box<dyn Error>> {
+    match args
+        .iter()
+        .find(|token| LIVE_ONLY_FLAGS.contains(&token.as_str()))
+    {
+        Some(flag) => Err(format!(
+            "Flag {flag} is not supported by mofu-eval: it selects live audio I/O or a CLI mode, while offline evaluation always processes {RATE} Hz WAV or stdin PCM"
+        )
+        .into()),
+        None => Ok(()),
     }
-    Ok(options)
+}
+
+fn parse_dsp_options(option_args: &[String]) -> Result<Options, Box<dyn Error>> {
+    Options::parse(option_args.iter().cloned())
+        .map_err(|error| format!("Invalid DSP options {option_args:?}: {error}").into())
+}
+
+fn require_finite(samples: &[f64], context: impl FnOnce() -> String) -> Result<(), Box<dyn Error>> {
+    match samples.iter().position(|sample| !sample.is_finite()) {
+        Some(index) => Err(format!(
+            "{} produced non-finite output {} at sample {index}",
+            context(),
+            samples[index]
+        )
+        .into()),
+        None => Ok(()),
+    }
+}
+
+fn describe(options: &Options) -> String {
+    format!(
+        "{} (pitch {} st, formant {} st)",
+        options.pitch.algorithm.name(),
+        options.pitch.semitones,
+        options.pitch.formant_shift
+    )
 }
 
 fn read_wav(path: &Path) -> Result<Vec<f64>, Box<dyn Error>> {
-    let bytes = fs::read(path)?;
+    let bytes = fs::read(path)
+        .map_err(|error| format!("Cannot read input WAV {}: {error}", path.display()))?;
     parse_wav(&bytes)
+        .map_err(|error| format!("Invalid input WAV {}: {error}", path.display()).into())
 }
 
 fn parse_wav(bytes: &[u8]) -> Result<Vec<f64>, Box<dyn Error>> {
@@ -131,12 +163,14 @@ fn write_wav(path: &Path, samples: &[f64]) -> Result<(), Box<dyn Error>> {
     fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(path)?
-        .write_all(&bytes)?;
+        .open(path)
+        .and_then(|mut file| file.write_all(&bytes))
+        .map_err(|error| format!("Cannot write {}: {error}", path.display()))?;
     Ok(())
 }
 
 fn run_render(args: &[String], stdout: &mut impl Write) -> Result<(), Box<dyn Error>> {
+    reject_live_only_flags(args)?;
     if args.len() < 5 {
         return Err(
             "Usage: mofu-eval render INPUT.wav OUTPUT_DIRECTORY PITCH_SEMITONES FORMANT_SEMITONES phase-locked|pvsola|pvsola-sync|td-psola|td-psola-resampled|fd-psola|aw-sb-lppsola|stft-asym [DSP options...]"
@@ -152,7 +186,7 @@ fn run_render(args: &[String], stdout: &mut impl Write) -> Result<(), Box<dyn Er
         args[3].clone(),
     ];
     option_args.extend(args.iter().skip(5).cloned());
-    let options = parse_offline_options(&option_args)?;
+    let options = parse_dsp_options(&option_args)?;
     let mut input = read_wav(Path::new(&args[0]))?;
     let count = input.len();
     if count == 0 {
@@ -174,10 +208,16 @@ fn run_render(args: &[String], stdout: &mut impl Write) -> Result<(), Box<dyn Er
     for (a, b) in input.chunks(512).zip(output.chunks_mut(512)) {
         dsp.process_block(a, b)?;
     }
+    require_finite(&output, || describe(&options))?;
     let delay = latency;
     let output = &output[delay..delay + count];
     let clipped = output.iter().filter(|&&x| x.abs() >= 1.0).count();
-    fs::create_dir_all(directory)?;
+    fs::create_dir_all(directory).map_err(|error| {
+        format!(
+            "Cannot create output directory {}: {error}",
+            directory.display()
+        )
+    })?;
     write_wav(&directory.join("input.wav"), &input[..count])?;
     write_wav(&directory.join("processed.wav"), output)?;
     writeln!(
@@ -206,6 +246,12 @@ fn impulse(
     for (source, dest) in input.chunks(block).zip(output.chunks_mut(block)) {
         dsp.process_block(source, dest)?;
     }
+    require_finite(&output, || {
+        format!(
+            "{} impulse at offset {offset} with block {block}",
+            describe(options)
+        )
+    })?;
     let (peak_position, peak) = output
         .iter()
         .map(|x| x.abs())
@@ -243,6 +289,12 @@ fn benchmark(
             let result = dsp.process_block(black_box(samples), black_box(&mut output));
             let duration = start.elapsed();
             black_box(result?);
+            require_finite(&output, || {
+                format!(
+                    "{} on probe clip {input_index}, block {block_index} of size {block}",
+                    describe(options)
+                )
+            })?;
             if block_index * block >= WARMUP_SAMPLES {
                 elapsed.push(duration.as_nanos());
             }
@@ -254,27 +306,46 @@ fn benchmark(
     Ok(())
 }
 
+const PROBE_PROTOCOL: &str =
+    "probe stdin is a u32 LE clip count, then per clip a u32 LE sample count and that many PCM16 LE samples";
+
+fn read_u32(stdin: &mut impl Read, field: &str) -> Result<u32, Box<dyn Error>> {
+    let mut bytes = [0; 4];
+    stdin
+        .read_exact(&mut bytes)
+        .map_err(|error| format!("stdin ended before {field} ({error}); {PROBE_PROTOCOL}"))?;
+    Ok(u32::from_le_bytes(bytes))
+}
+
 fn read_probe_inputs(stdin: &mut impl Read) -> Result<Vec<Vec<u8>>, Box<dyn Error>> {
-    let mut input_count = [0; 4];
-    stdin.read_exact(&mut input_count)?;
-    let total = u32::from_le_bytes(input_count) as usize;
+    let total = read_u32(stdin, "the clip count")? as usize;
     let mut inputs = Vec::new();
-    for _ in 0..total {
-        let mut count = [0; 4];
-        stdin.read_exact(&mut count)?;
-        let byte_len = (u32::from_le_bytes(count) as usize)
+    for clip in 1..=total {
+        let samples = read_u32(stdin, &format!("the sample count of clip {clip}/{total}"))?;
+        let byte_len = (samples as usize)
             .checked_mul(2)
             .ok_or("PCM byte length overflow")?;
         let mut pcm = Vec::new();
-        stdin.by_ref().take(byte_len as u64).read_to_end(&mut pcm)?;
+        stdin
+            .by_ref()
+            .take(byte_len as u64)
+            .read_to_end(&mut pcm)
+            .map_err(|error| format!("Cannot read PCM of clip {clip}/{total}: {error}"))?;
         if pcm.len() != byte_len {
-            return Err("Truncated PCM payload on stdin".into());
+            return Err(format!(
+                "Truncated PCM payload for clip {clip}/{total}: expected {samples} samples ({byte_len} bytes), got {} bytes; {PROBE_PROTOCOL}",
+                pcm.len()
+            )
+            .into());
         }
         inputs.push(pcm);
     }
     let mut trailing = [0; 1];
     if stdin.read(&mut trailing)? != 0 {
-        return Err("Unexpected trailing data on stdin".into());
+        return Err(format!(
+            "Unexpected trailing data on stdin after {total} clips; {PROBE_PROTOCOL}"
+        )
+        .into());
     }
     Ok(inputs)
 }
@@ -284,14 +355,15 @@ fn run_probe(
     stdin: &mut impl Read,
     stdout: &mut impl Write,
 ) -> Result<(), Box<dyn Error>> {
+    reject_live_only_flags(args)?;
     let Some((block_arg, option_args)) = args.split_first() else {
-        return Err("Missing block size".into());
+        return Err("Usage: mofu-eval probe 128|512 [DSP options...] < probe payload".into());
     };
-    let block: usize = block_arg.parse()?;
-    if block != 128 && block != 512 {
-        return Err("Expected block size 128 or 512".into());
-    }
-    let options = parse_offline_options(option_args)?;
+    let block = match block_arg.parse::<usize>() {
+        Ok(block @ (128 | 512)) => block,
+        _ => return Err(format!("Invalid block size {block_arg:?}; expected 128 or 512").into()),
+    };
+    let options = parse_dsp_options(option_args)?;
     let inputs = read_probe_inputs(stdin)?;
     let latency = options.pitch.active_latency(options.voice_enabled);
     writeln!(stdout, "declared,{latency}")?;
@@ -394,33 +466,94 @@ mod tests {
         assert!(run_cli(&["--help"], &[]).is_err());
     }
 
+    fn cli_error(args: &[&str], stdin: &[u8]) -> String {
+        run_cli(args, stdin)
+            .expect_err(&format!("expected {args:?} to fail"))
+            .to_string()
+    }
+
+    // Values Options::parse would reject with its own live-CLI message are included.
+    const LIVE_ARGS: &[&[&str]] = &[
+        &["--help"],
+        &["--list-devices"],
+        &["--inspect"],
+        &["--sample-rate", "48000"],
+        &["--sample-rate", "44100"],
+        &["--frames", "512"],
+        &["--frames", "0"],
+        &["--seconds", "1"],
+        &["--seconds", "0"],
+        &["--backend", "auto"],
+        &["--backend", "unknown"],
+        &["--device", "Mic"],
+        &["--output-device", "Speakers"],
+        &["--preview-device", "Headphones"],
+        &["--input-channel", "1"],
+        &["--input-channel", "0"],
+        &["--output-channels", "1"],
+    ];
+
     #[test]
     fn render_rejects_bad_args_and_live_only_flags() {
-        assert!(run_cli(&["render"], &[]).is_err());
-        assert!(run_cli(&["render", "in.wav", "out", "4", "0"], &[]).is_err());
-        assert!(run_cli(&["render", "in.wav", "out", "4", "0", "unknown-algo"], &[]).is_err());
+        assert!(cli_error(&["render"], &[]).contains("Usage: mofu-eval render"));
+        assert!(cli_error(&["render", "in.wav", "out", "4", "0"], &[])
+            .contains("Usage: mofu-eval render"));
+        assert!(
+            cli_error(&["render", "in.wav", "out", "4", "0", "unknown-algo"], &[])
+                .contains("Invalid DSP options")
+        );
+        assert!(cli_error(
+            &["render", "missing.wav", "out", "0", "0", "phase-locked"],
+            &[]
+        )
+        .contains("Cannot read input WAV missing.wav"));
 
-        for live_args in [
-            &["--help"][..],
-            &["--list-devices"][..],
-            &["--inspect"][..],
-            &["--sample-rate", "48000"][..],
-            &["--frames", "512"][..],
-            &["--seconds", "1"][..],
-            &["--backend", "auto"][..],
-            &["--device", "Mic"][..],
-            &["--output-device", "Speakers"][..],
-            &["--preview-device", "Headphones"][..],
-            &["--input-channel", "1"][..],
-            &["--output-channels", "1"][..],
-        ] {
-            let mut argv = vec!["render", "in.wav", "out", "0", "0", "phase-locked"];
-            argv.extend_from_slice(live_args);
-            assert!(
-                run_cli(&argv, &[]).is_err(),
-                "expected render to reject {live_args:?}"
-            );
+        for live_args in LIVE_ARGS {
+            for prefix in [
+                &["render", "in.wav", "out", "0", "0", "phase-locked"][..],
+                &[
+                    "render",
+                    "in.wav",
+                    "out",
+                    "4",
+                    "3",
+                    "phase-locked",
+                    "--formant",
+                    "preserve",
+                ],
+            ] {
+                let mut argv = prefix.to_vec();
+                argv.extend_from_slice(live_args);
+                let error = cli_error(&argv, &[]);
+                assert!(
+                    error.contains(&format!(
+                        "Flag {} is not supported by mofu-eval",
+                        live_args[0]
+                    )),
+                    "render {live_args:?}: {error}"
+                );
+            }
         }
+    }
+
+    #[test]
+    fn non_finite_output_names_the_algorithm_and_sample() {
+        let options = parse_dsp_options(&to_strings(&[
+            "--pitch-algorithm",
+            "td-psola",
+            "--pitch",
+            "4",
+        ]))
+        .unwrap();
+        assert!(require_finite(&[0.0, 0.5, -1.0], || describe(&options)).is_ok());
+        let error = require_finite(&[0.0, f64::NAN, 0.0], || describe(&options))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            "td-psola (pitch 4 st, formant 0 st) produced non-finite output NaN at sample 1"
+        );
+        assert!(require_finite(&[f64::INFINITY], || describe(&options)).is_err());
     }
 
     #[test]
@@ -494,49 +627,68 @@ mod tests {
         let zero_inputs = 0_u32.to_le_bytes();
 
         // Missing / bad block sizes.
-        assert!(run_cli(&["probe"], &zero_inputs).is_err());
-        assert!(run_cli(&["probe", "abc"], &zero_inputs).is_err());
-        assert!(run_cli(&["probe", "256"], &zero_inputs).is_err());
-
-        // Live-only flags must fail fast even with default-looking values.
-        for live_args in [
-            &["--help"][..],
-            &["--list-devices"][..],
-            &["--inspect"][..],
-            &["--sample-rate", "48000"][..],
-            &["--frames", "512"][..],
-            &["--seconds", "1"][..],
-            &["--backend", "auto"][..],
-            &["--device", "Mic"][..],
-            &["--output-device", "Speakers"][..],
-            &["--preview-device", "Headphones"][..],
-            &["--input-channel", "1"][..],
-            &["--output-channels", "1"][..],
-        ] {
-            let mut argv = vec!["probe", "128"];
-            argv.extend_from_slice(live_args);
+        assert!(cli_error(&["probe"], &zero_inputs).contains("Usage: mofu-eval probe"));
+        for block in ["abc", "256", "-1"] {
             assert!(
-                run_cli(&argv, &zero_inputs).is_err(),
-                "expected probe to reject {live_args:?}"
+                cli_error(&["probe", block], &zero_inputs).contains(&format!(
+                    "Invalid block size \"{block}\"; expected 128 or 512"
+                ))
             );
         }
 
+        // Live-only flags must fail fast even with values Options::parse rejects,
+        // including the argv shape evaluate.py sends.
+        for live_args in LIVE_ARGS {
+            for prefix in [
+                &["probe", "128"][..],
+                &[
+                    "probe",
+                    "512",
+                    "--pitch-algorithm",
+                    "phase-locked",
+                    "--pitch",
+                    "4",
+                    "--formant-shift",
+                    "0",
+                    "--formant",
+                    "preserve",
+                ],
+            ] {
+                let mut argv = prefix.to_vec();
+                argv.extend_from_slice(live_args);
+                let error = cli_error(&argv, &zero_inputs);
+                assert!(
+                    error.contains(&format!(
+                        "Flag {} is not supported by mofu-eval",
+                        live_args[0]
+                    )),
+                    "probe {live_args:?}: {error}"
+                );
+            }
+        }
+        assert!(cli_error(&["probe", "--frames", "512"], &zero_inputs)
+            .contains("Flag --frames is not supported by mofu-eval"));
+
         // Empty, truncated, and trailing stdin payloads must fail fast.
-        assert!(run_cli(&["probe", "128"], &[]).is_err());
+        assert!(cli_error(&["probe", "128"], &[]).contains("stdin ended before the clip count"));
         let mut truncated_count = Vec::new();
         truncated_count.extend_from_slice(&1_u32.to_le_bytes());
-        assert!(run_cli(&["probe", "128"], &truncated_count).is_err());
+        assert!(cli_error(&["probe", "128"], &truncated_count)
+            .contains("stdin ended before the sample count of clip 1/1"));
 
         let mut truncated_pcm = Vec::new();
         truncated_pcm.extend_from_slice(&1_u32.to_le_bytes());
         truncated_pcm.extend_from_slice(&4_u32.to_le_bytes());
         truncated_pcm.extend_from_slice(&[0; 6]);
-        assert!(run_cli(&["probe", "128"], &truncated_pcm).is_err());
+        assert!(cli_error(&["probe", "128"], &truncated_pcm).contains(
+            "Truncated PCM payload for clip 1/1: expected 4 samples (8 bytes), got 6 bytes"
+        ));
 
         let mut trailing = Vec::new();
         trailing.extend_from_slice(&0_u32.to_le_bytes());
         trailing.push(0x42);
-        assert!(run_cli(&["probe", "128"], &trailing).is_err());
+        assert!(cli_error(&["probe", "128"], &trailing)
+            .contains("Unexpected trailing data on stdin after 0 clips"));
 
         // Valid probe with 0 clips produces declared + 8 impulses.
         let out = run_cli(
