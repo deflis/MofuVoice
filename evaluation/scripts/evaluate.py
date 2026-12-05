@@ -1,15 +1,19 @@
 """Render and score the manifest corpus using one MofuVoice pitch algorithm."""
 import argparse
+from contextlib import contextmanager
 from datetime import datetime
 import hashlib
 from importlib.metadata import PackageNotFoundError, version
 import json
+import os
 from pathlib import Path
 import platform
 import re
+import shutil
 import struct
 import subprocess
 import sys
+import time
 from urllib.request import urlopen
 import warnings
 
@@ -26,6 +30,7 @@ ROUND_TRIPS = (4, 12)
 BLOCKS = (128, 512)
 EDGE = RATE // 10
 SCRIPTS = Path(__file__).resolve().parent
+DEFAULT_TOOLS = EVALUATION / "out" / "tools"
 UTMOS_REVISION = "ed25eacbfa42b99156c36ebec67a733b5dbb9b79"
 UTMOS_CHECKPOINT = "utmos22_strong_step7459_v1.pt"
 UTMOS_SHA256 = "38aa51ab79e2a4e09a1449758a4b37e9cbb2e8235a49662a732d33a9ba1e9bff"
@@ -40,20 +45,100 @@ def command(*args, input_bytes=None):
     return output
 
 
-def build(run):
+def tool_binaries(directory):
+    suffix = ".exe" if sys.platform == "win32" else ""
+    return directory / f"pitch_render{suffix}", directory / f"probe{suffix}"
+
+
+def tools_stamp():
+    return {
+        "source_changes_sha256": source_changes_sha256(),
+        "cargo_lock_sha256": hashlib.sha256((ROOT / "Cargo.lock").read_bytes()).hexdigest(),
+        "rustc": command("rustc", "--version").strip(),
+    }
+
+
+def tools_fresh(directory):
+    renderer, probe = tool_binaries(directory)
+    stamp_path = directory / "tools.json"
+    if not (renderer.is_file() and probe.is_file() and stamp_path.is_file()):
+        return False
+    stamp = json.loads(stamp_path.read_text(encoding="utf-8"))
+    return all(stamp.get(key) == value for key, value in tools_stamp().items())
+
+
+@contextmanager
+def exclusive_lock(path, timeout=900):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    start = time.monotonic()
+    while True:
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            break
+        except FileExistsError:
+            if time.monotonic() - start > timeout:
+                raise TimeoutError(f"Timed out waiting for {path}") from None
+            time.sleep(0.5)
+    try:
+        os.write(fd, f"{os.getpid()}\n".encode())
+        os.close(fd)
+        yield
+    finally:
+        path.unlink(missing_ok=True)
+
+
+def compile_tools(directory):
+    directory.mkdir(parents=True, exist_ok=True)
     log = command("cargo", "build", "--locked", "--release", "--no-default-features",
                   "--example", "pitch_render", "--message-format=json")
-    (run / "cargo.jsonl").write_text(log, encoding="utf-8")
+    (directory / "cargo.jsonl").write_text(log, encoding="utf-8")
     artifacts = [item for line in log.splitlines() if line.startswith("{")
                  if (item := json.loads(line)).get("reason") == "compiler-artifact"]
-    renderer = next(item["executable"] for item in artifacts if item["target"]["name"] == "pitch_render")
+    built = next(item["executable"] for item in artifacts if item["target"]["name"] == "pitch_render")
     rlib = next(Path(file) for item in artifacts if item["target"]["name"] == "mofu_voice"
                 for file in item["filenames"] if file.endswith(".rlib"))
-    probe = run / ("probe.exe" if sys.platform == "win32" else "probe")
+    renderer, probe = tool_binaries(directory)
+    if Path(built).resolve() != renderer.resolve():
+        shutil.copy2(built, renderer)
     command("rustc", "--edition=2021", "-C", "opt-level=3", "-C", "lto=thin",
             "--extern", f"mofu_voice={rlib}", "-L", f"dependency={rlib.parent}",
             SCRIPTS / "probe.rs", "-o", probe)
-    return renderer, probe
+    stamp = tools_stamp()
+    (directory / "tools.json").write_text(json.dumps(stamp, indent=2) + "\n", encoding="utf-8")
+    return str(renderer), str(probe)
+
+
+def record_tools(run, tools_dir, reused):
+    renderer, probe = tool_binaries(tools_dir)
+    payload = {
+        "reason": "reused-tools" if reused else "compiled-tools",
+        "tools_dir": tools_dir.as_posix(),
+        "renderer": renderer.as_posix(),
+        "probe": probe.as_posix(),
+        "renderer_sha256": hashlib.sha256(renderer.read_bytes()).hexdigest(),
+        "probe_sha256": hashlib.sha256(probe.read_bytes()).hexdigest(),
+    }
+    stamp_path = tools_dir / "tools.json"
+    if stamp_path.is_file():
+        payload["stamp"] = json.loads(stamp_path.read_text(encoding="utf-8"))
+    cargo_log = tools_dir / "cargo.jsonl"
+    lines = [json.dumps(payload, ensure_ascii=False)]
+    if cargo_log.is_file():
+        lines.append(cargo_log.read_text(encoding="utf-8").rstrip("\n"))
+    (run / "cargo.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return str(renderer), str(probe)
+
+
+def resolve_tools(run, tools_dir, rebuild):
+    tools_dir = (tools_dir or DEFAULT_TOOLS).resolve()
+    with exclusive_lock(tools_dir / ".lock"):
+        reused = tools_fresh(tools_dir) and not rebuild
+        if reused:
+            print(f"Reusing release renderer and probe from {tools_dir}", flush=True)
+        else:
+            print(f"Building release renderer and probe in {tools_dir}", flush=True)
+            compile_tools(tools_dir)
+    return record_tools(run, tools_dir, reused)
 
 
 def processing_probe(probe, cli, payload, block, run, shift):
@@ -290,14 +375,20 @@ def source_changes_sha256():
 
 def evaluation_parser():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("algorithm", help="Value accepted by --pitch-algorithm")
-    parser.add_argument("--output", type=Path, required=True, help="New run directory")
+    parser.add_argument("algorithm", nargs="?", help="Value accepted by --pitch-algorithm")
+    parser.add_argument("--output", type=Path, help="New run directory")
     parser.add_argument("--corpus-dir", type=Path, help="Directory of mono 48 kHz PCM16 WAV files")
     parser.add_argument("--formant-shift", type=float, default=0)
     parser.add_argument("--measure-formants", action="store_true", help="Measure F1–F3 and include pitch 0")
     parser.add_argument("--formant-ceiling", type=float, default=DEFAULT_CEILING,
                         help=f"Shared Praat formant ceiling in Hz (default: {DEFAULT_CEILING})")
     parser.add_argument("--utmos", action="store_true")
+    parser.add_argument("--tools-dir", type=Path, default=DEFAULT_TOOLS,
+                        help="Shared pitch_render/probe directory (default: evaluation/out/tools)")
+    parser.add_argument("--rebuild-tools", action="store_true",
+                        help="Force a fresh cargo/rustc build into --tools-dir")
+    parser.add_argument("--prepare-tools", action="store_true",
+                        help="Build shared tools into --tools-dir and exit")
     parser.add_argument("--dsp-args", nargs=argparse.REMAINDER, default=[],
                         help="Extra pitch_render / Options flags. Pass last.")
     return parser
@@ -306,6 +397,18 @@ def evaluation_parser():
 def main():
     parser = evaluation_parser()
     args = parser.parse_args()
+    if args.prepare_tools:
+        tools_dir = args.tools_dir.resolve()
+        print(f"Building release renderer and probe in {tools_dir}", flush=True)
+        with exclusive_lock(tools_dir / ".lock"):
+            renderer, probe = compile_tools(tools_dir)
+        print(renderer, flush=True)
+        print(probe, flush=True)
+        return
+    if not args.algorithm:
+        parser.error("algorithm is required unless --prepare-tools is set")
+    if args.output is None:
+        parser.error("--output is required unless --prepare-tools is set")
     reserved = {"--pitch", "--pitch-algorithm", "--formant-shift"}
     if any(value in reserved for value in args.dsp_args):
         parser.error(f"Specify these settings via evaluate.py rather than --dsp-args: {sorted(reserved)}")
@@ -326,8 +429,7 @@ def main():
     inputs = run / "inputs"
     inputs.mkdir()
     sources = {clip.source.name: clip.snapshot(inputs) for clip in corpus}
-    print(f"Building release renderer and probe in {run}", flush=True)
-    renderer, probe = build(run)
+    renderer, probe = resolve_tools(run, args.tools_dir, args.rebuild_tools)
 
     samples = [read_pcm(path) for path in sources.values()]
     payload = struct.pack("<I", len(samples)) + b"".join(struct.pack("<I", len(pcm) // 2) + pcm for pcm in samples)

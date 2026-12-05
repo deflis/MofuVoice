@@ -203,6 +203,47 @@ class EvaluationCliTests(unittest.TestCase):
                 self.assertIn("--formant-ceiling must be between 200 and 24000 Hz", stderr.getvalue())
                 load.assert_not_called()
 
+    def test_prepare_tools_builds_once_without_algorithm(self):
+        with TemporaryDirectory() as directory:
+            tools = Path(directory) / "tools"
+            renderer, probe = evaluate.tool_binaries(tools)
+            argv = ["evaluate.py", "--prepare-tools", "--tools-dir", str(tools)]
+
+            def fake_compile(path):
+                path.mkdir(parents=True, exist_ok=True)
+                renderer.write_bytes(b"renderer")
+                probe.write_bytes(b"probe")
+                (path / "tools.json").write_text("{}", encoding="utf-8")
+                return str(renderer), str(probe)
+
+            with patch.object(evaluate.sys, "argv", argv), \
+                    patch.object(evaluate, "compile_tools", side_effect=fake_compile) as compile_tools, \
+                    patch.object(evaluate.sys, "stdout", io.StringIO()) as stdout:
+                evaluate.main()
+            compile_tools.assert_called_once_with(tools.resolve())
+            self.assertIn(str(renderer.resolve()), stdout.getvalue())
+            self.assertIn(str(probe.resolve()), stdout.getvalue())
+
+    def test_resolve_tools_reuses_fresh_binaries(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            tools = root / "tools"
+            run = root / "run"
+            run.mkdir()
+            renderer, probe = evaluate.tool_binaries(tools)
+            tools.mkdir()
+            renderer.write_bytes(b"renderer")
+            probe.write_bytes(b"probe")
+            stamp = {"source_changes_sha256": "abc", "cargo_lock_sha256": "def", "rustc": "rustc 1"}
+            (tools / "tools.json").write_text(json.dumps(stamp), encoding="utf-8")
+            with patch.object(evaluate, "tools_stamp", return_value=stamp), \
+                    patch.object(evaluate, "compile_tools") as compile_tools:
+                got = evaluate.resolve_tools(run, tools, rebuild=False)
+            compile_tools.assert_not_called()
+            self.assertEqual(got, (str(renderer), str(probe)))
+            record = json.loads((run / "cargo.jsonl").read_text(encoding="utf-8").splitlines()[0])
+            self.assertEqual(record["reason"], "reused-tools")
+
     def test_formant_scores_with_different_analysis_ceilings_require_rerun(self):
         old = {"formant_evaluation": {"source_ceiling_hz": 5000, "shifted_ceiling_hz": 6000}}
         with self.assertRaisesRegex(ValueError, "Rerun evaluate.py"):
