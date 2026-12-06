@@ -109,13 +109,19 @@ cargo build --release --locked --no-default-features --lib
 
 ### パッケージングと CI 配布物
 
+- **Windows パッケージング**（既定の ASIO 有効ビルド）:
+  ```powershell
+  cargo build --release --features desktop --locked --bin MofuVoice
+  bash scripts/package-windows.sh
+  ```
+  `dist/` に `MofuVoice.exe`、`LICENSE`（MIT）、`LICENSE-GPL-3.0`（ASIO SDK の GPLv3 条件）を配置します。ASIO なしビルドをパッケージする場合は `MOFU_PACKAGE_ASIO=0 bash scripts/package-windows.sh` とし、`LICENSE-GPL-3.0` は同梱しません。
 - **macOS パッケージング**:
   ```bash
   cargo build --release --features desktop --locked --bin MofuVoice
   bash scripts/package-macos.sh
   ```
   `dist/` 以下に `MofuVoice_<version>_<arch>.dmg`、`MofuVoice.app.tar.gz`、`LICENSE` を生成し、アドホック署名（`codesign --sign -`）を検証します。
-- **GitHub Actions（`.github/workflows/release.yml`）**: `master` への push および手動実行で、Windows x64 ポータブル（`MofuVoice.exe` + `LICENSE`）と macOS arm64 パッケージをワークフローアーティファクトとして出力します。
+- **GitHub Actions（`.github/workflows/release.yml`）**: `master` への push および手動実行で、Windows x64 ポータブル（`MofuVoice.exe` + `LICENSE` + `LICENSE-GPL-3.0`）と macOS arm64 パッケージをワークフローアーティファクトとして出力します。
 
 ---
 
