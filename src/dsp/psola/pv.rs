@@ -42,6 +42,9 @@ pub(crate) struct PvsOla {
     /// pitch-rate read avoid a division on every sinc tap.
     normalized: Box<[f64; RING]>,
     window: Box<[f64; FRAME]>,
+    /// Pre-reset Hann^2 overlap sum e(n) = sum_{k=1..3} w^2(n + k*HOP),
+    /// matching Moinet & Dutoit (DAFx-2011) so old frames fade smoothly to 0 at FRAME - HOP.
+    reset_envelope: Box<[f64; FRAME]>,
     frame: Box<[Complex; FRAME]>,
     previous_phase: Box<[f64; FRAME]>,
     synthesis_phase: Box<[f64; FRAME]>,
@@ -55,7 +58,6 @@ pub(crate) struct PvsOla {
     resample_dot: ResampleDot,
     preserve_formants: bool,
     formant_ratio: f64,
-    polarity: f64,
     previous_valid: bool,
     previous_analysis_position: f64,
     input_clock: usize,
@@ -79,6 +81,18 @@ impl PvsOla {
     pub fn new(ratio: f64, preserve_formants: bool, formant_ratio: f64) -> Self {
         assert!(ratio.is_finite() && (0.5..=2.0).contains(&ratio));
         let window = Box::new(std::array::from_fn(|i| hann(i, FRAME)));
+        let reset_envelope = Box::new(std::array::from_fn(|i| {
+            let mut sum = 0.0;
+            let mut shift = HOP;
+            while shift < FRAME {
+                if i + shift < FRAME {
+                    let w = window[i + shift];
+                    sum += w * w;
+                }
+                shift += HOP;
+            }
+            sum
+        }));
         let mut kernels = vec![0.0; CUTOFF_TABLES * KERNEL_STRIDE].into_boxed_slice();
         for table in 0..CUTOFF_TABLES {
             fill_resample_kernels(
@@ -115,6 +129,7 @@ impl PvsOla {
             weight: Box::new([0.0; RING]),
             normalized: Box::new([0.0; RING]),
             window,
+            reset_envelope,
             frame: Box::new([Complex::default(); FRAME]),
             previous_phase: Box::new([0.0; FRAME]),
             synthesis_phase: Box::new([0.0; FRAME]),
@@ -126,7 +141,6 @@ impl PvsOla {
             resample_dot: select_dot(),
             preserve_formants,
             formant_ratio,
-            polarity: 1.0,
             previous_valid: false,
             previous_analysis_position: 0.0,
             input_clock: 0,
@@ -154,7 +168,6 @@ impl PvsOla {
         self.output.fill(0.0);
         self.weight.fill(0.0);
         self.normalized.fill(0.0);
-        self.polarity = 1.0;
         self.previous_valid = false;
         self.previous_analysis_position = 0.0;
         self.input_clock = 0;
@@ -289,7 +302,7 @@ impl PvsOla {
             let a = self.input[base % RING];
             let b = self.input[(base + 1) % RING];
             self.frame[i] = Complex {
-                re: (a + (b - a) * fraction) * self.polarity * self.window[i],
+                re: (a + (b - a) * fraction) * self.window[i],
                 im: 0.0,
             };
         }
@@ -326,7 +339,9 @@ impl PvsOla {
             let target_envelope =
                 self.envelope[lower] * (1.0 - fraction) + self.envelope[upper] * fraction;
             let formant_gain = if self.preserve_formants {
-                (target_envelope - self.envelope[raw_bin]).exp()
+                (target_envelope - self.envelope[raw_bin])
+                    .clamp(-2.0, 2.0)
+                    .exp()
             } else {
                 1.0
             };
@@ -355,10 +370,47 @@ impl PvsOla {
         }
     }
 
-    /// Linear cross-correlation via zero-padded FFTs. This computes the same
-    /// windowed, even-sample dot products as the exhaustive offset search, but
-    /// normalizes each output sample once and bounds work to three 4096 FFTs.
-    fn correlate_reset_frame(&mut self, target: usize, input_start: usize) {
+    /// Build the (optionally formant-corrected) reset frame in `self.frame`
+    /// while leaving vocoder phases untouched until a valid offset is chosen.
+    fn prepare_reset_frame(&mut self, input_start: usize) {
+        for i in 0..FRAME {
+            self.frame[i] = Complex {
+                re: self.input[(input_start + i) % RING] * self.window[i],
+                im: 0.0,
+            };
+        }
+        self.fft.forward(&mut self.frame[..]);
+        self.analyze_spectrum();
+        self.analyze_envelope(self.vector_math);
+        for bin in 0..=FRAME / 2 {
+            let target_bin =
+                (bin as f64 * self.ratio / self.formant_ratio).clamp(0.0, FRAME as f64 / 2.0);
+            let lower = target_bin.floor() as usize;
+            let upper = (lower + 1).min(FRAME / 2);
+            let fraction = target_bin - lower as f64;
+            let target = self.envelope[lower] * (1.0 - fraction) + self.envelope[upper] * fraction;
+            let gain = if self.preserve_formants {
+                (target - self.envelope[bin]).clamp(-2.0, 2.0).exp()
+            } else {
+                1.0
+            };
+            let phase = self.current_phase[bin];
+            self.frame[bin] = Complex::polar(self.magnitude[bin] * gain, phase);
+        }
+        self.frame[0].im = 0.0;
+        self.frame[FRAME / 2].im = 0.0;
+        for bin in 1..FRAME / 2 {
+            self.frame[FRAME - bin] = Complex {
+                re: self.frame[bin].re,
+                im: -self.frame[bin].im,
+            };
+        }
+        self.fft.inverse(&mut self.frame[..]);
+    }
+
+    /// Linear cross-correlation via zero-padded FFTs between the completed
+    /// vocoder output and the prepared reset frame (`self.frame[i].re * w[i]`).
+    fn correlate_reset_frame(&mut self, target: usize) {
         self.correlation_output.fill(Complex::default());
         self.correlation_input.fill(Complex::default());
         let first = target as isize - TOLERANCE as isize;
@@ -369,11 +421,8 @@ impl PvsOla {
                 self.correlation_output[i].re = self.normalized[index];
             }
         }
-        for i in (0..FRAME).step_by(2) {
-            self.correlation_input[i].re = self.input[(input_start + i) % RING]
-                * self.polarity
-                * self.window[i]
-                * self.window[i];
+        for i in 0..FRAME {
+            self.correlation_input[i].re = self.frame[i].re * self.window[i];
         }
         self.correlation_fft
             .forward(&mut self.correlation_output[..]);
@@ -394,7 +443,7 @@ impl PvsOla {
         let target = self.reset_target.take().unwrap();
         let input_start = self.reset_input_position.round() as usize;
         let mut best_offset = 0_isize;
-        let mut best_score = 0.0_f64;
+        let mut best_score = f64::NEG_INFINITY;
         let mut found = false;
         // Samples through the previous fractional read's kernel support have
         // already contributed to emitted audio and cannot be replaced.
@@ -403,19 +452,21 @@ impl PvsOla {
         } else {
             0
         };
-        self.correlate_reset_frame(target, input_start);
+        self.prepare_reset_frame(input_start);
+        self.correlate_reset_frame(target);
         for offset in -(TOLERANCE as isize)..=TOLERANCE as isize {
             if target as isize + offset < minimum_start as isize {
                 continue;
             }
             let score = self.correlation_output[(offset + TOLERANCE as isize) as usize].re;
-            let score_magnitude = score.abs();
-            let best_magnitude = best_score.abs();
-            let tie = 1e-3 * best_magnitude.max(score_magnitude);
+            let tie = if found {
+                1e-3 * best_score.abs().max(score.abs())
+            } else {
+                0.0
+            };
             if !found
-                || score_magnitude > best_magnitude + tie
-                || ((score_magnitude - best_magnitude).abs() <= tie
-                    && offset.abs() < best_offset.abs())
+                || score > best_score + tie
+                || ((score - best_score).abs() <= tie && offset.abs() < best_offset.abs())
             {
                 best_score = score;
                 best_offset = offset;
@@ -429,7 +480,6 @@ impl PvsOla {
             return;
         }
         let start = (target as isize + best_offset).max(0) as usize;
-        let sign = if best_score < 0.0 { -1.0 } else { 1.0 };
         // synthesis_position is the next frame start, not the end of the
         // audio already overlap-added by the previous temporary frame.
         let temporary_end = self.synthesis_position + FRAME - HOP;
@@ -439,43 +489,26 @@ impl PvsOla {
             self.weight[index] = 0.0;
             self.normalized[index] = 0.0;
         }
-        self.polarity *= sign;
-        for i in 0..FRAME {
-            self.frame[i] = Complex {
-                re: self.input[(input_start + i) % RING] * self.polarity * self.window[i],
-                im: 0.0,
-            };
-        }
-        self.fft.forward(&mut self.frame[..]);
-        self.analyze_spectrum();
-        self.analyze_envelope(self.vector_math);
-        for bin in 0..FRAME {
-            let raw_bin = if bin <= FRAME / 2 { bin } else { FRAME - bin };
-            let target_bin =
-                (raw_bin as f64 * self.ratio / self.formant_ratio).clamp(0.0, FRAME as f64 / 2.0);
-            let lower = target_bin.floor() as usize;
-            let upper = (lower + 1).min(FRAME / 2);
-            let fraction = target_bin - lower as f64;
-            let target = self.envelope[lower] * (1.0 - fraction) + self.envelope[upper] * fraction;
-            let gain = if self.preserve_formants {
-                (target - self.envelope[raw_bin]).exp()
-            } else {
-                1.0
-            };
+        for bin in 0..=FRAME / 2 {
             let phase = self.current_phase[bin];
             self.previous_phase[bin] = phase;
             self.synthesis_phase[bin] = phase;
-            self.frame[bin] = Complex::polar(self.magnitude[bin] * gain, phase);
         }
-        self.fft.inverse(&mut self.frame[..]);
         for i in 0..FRAME {
             let index = (start + i) % RING;
-            let window = self.window[i] * self.window[i];
+            let old_weight = self.reset_envelope[i];
+            let w2 = self.window[i] * self.window[i];
             let input = self.frame[i].re * self.window[i];
-            // Blend the phase reset into the already completed overlap. The
-            // corresponding weight blend keeps the output level normalized.
-            self.output[index] = self.output[index] * (1.0 - window) + input;
-            self.weight[index] = self.weight[index] * (1.0 - window) + window;
+            // Retain only the pre-reset overlap envelope e(n) before adding the
+            // reset frame, keeping total COLA weight constant at 1.5 and fading
+            // old temporary frames smoothly to 0 at `start + FRAME - HOP`.
+            let (old_output, retained_weight) = if old_weight > 0.0 && self.weight[index] > 1e-12 {
+                (self.normalized[index] * old_weight, old_weight)
+            } else {
+                (0.0, 0.0)
+            };
+            self.output[index] = old_output + input;
+            self.weight[index] = retained_weight + w2;
             self.refresh_normalized(index);
         }
         self.previous_analysis_position = input_start as f64;
@@ -706,21 +739,19 @@ mod tests {
         }
         for target in [256, 2048, RING + 256] {
             let input_start = target + 701;
-            dsp.correlate_reset_frame(target, input_start);
+            dsp.prepare_reset_frame(input_start);
+            dsp.correlate_reset_frame(target);
             for offset in -(TOLERANCE as isize)..=TOLERANCE as isize {
                 let start = target as isize + offset;
                 if start < 0 {
                     continue;
                 }
                 let mut expected = 0.0;
-                for i in (0..FRAME).step_by(2) {
+                for i in 0..FRAME {
                     let index = (start as usize + i) % RING;
                     if dsp.weight[index] > 1e-12 {
-                        expected += dsp.output[index] / dsp.weight[index]
-                            * dsp.input[(input_start + i) % RING]
-                            * dsp.polarity
-                            * dsp.window[i]
-                            * dsp.window[i];
+                        expected +=
+                            dsp.output[index] / dsp.weight[index] * dsp.frame[i].re * dsp.window[i];
                     }
                 }
                 let actual = dsp.correlation_output[(offset + TOLERANCE as isize) as usize].re;
@@ -861,5 +892,57 @@ mod tests {
             .all(|(&value, bits)| value.to_bits() == bits));
         dsp.push(0.0, 0.75, false, 1.0);
         assert_eq!(dsp.kernel_table, 0);
+    }
+
+    #[test]
+    fn reset_envelope_preserves_exact_cola_and_smooth_boundary() {
+        let mut dsp = PvsOla::new(1.0, false, 1.0);
+        for i in 0..RING {
+            dsp.input[i] = 0.25;
+            dsp.output[i] = 1.5 * 0.25;
+            dsp.weight[i] = 1.5;
+            dsp.refresh_normalized(i);
+        }
+        let target = 2048;
+        dsp.reset_target = Some(target);
+        dsp.reset_nominal_position = target as f64;
+        dsp.reset_input_position = target as f64;
+        dsp.synthesis_position = target + FRAME + TOLERANCE + HOP;
+        dsp.reset_from_input_frame();
+        let start = dsp.synthesis_position - HOP;
+        // Advance four subsequent frames so the entire reset span is covered.
+        for k in 0..4 {
+            dsp.vocode_frame(start + (k + 1) * HOP);
+            dsp.analysis_position += HOP as f64;
+        }
+        for i in 0..FRAME {
+            let idx = (start + i) % RING;
+            assert!(
+                (dsp.weight[idx] - 1.5).abs() < 1e-12,
+                "COLA weight broken at rel={i}: {}",
+                dsp.weight[idx]
+            );
+            assert!(
+                (dsp.normalized[idx] - 0.25).abs() < 1e-10,
+                "level discontinuity at rel={i}: {}",
+                dsp.normalized[idx]
+            );
+        }
+    }
+
+    #[test]
+    fn formant_preservation_clamps_extreme_spectral_gains() {
+        // Log-envelope gains are clamped to ±2 (≈ e^2). Unclamped master peaks
+        // near 1700 on this probe; with the clamp the peak stays ~100.
+        const MAX_ABS: f64 = 200.0;
+        let mut dsp = PvsOla::new(0.5, true, 1.0);
+        for i in 0..16000 {
+            let sample = 0.1 * (TAU * 440.0 * i as f64 / 48000.0).sin();
+            let out = dsp.push(sample, 0.5, true, 1.0);
+            assert!(
+                out.is_finite() && out.abs() < MAX_ABS,
+                "formant gain exploded at sample {i}: {out}"
+            );
+        }
     }
 }
