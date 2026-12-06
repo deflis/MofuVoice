@@ -303,7 +303,7 @@ cargo bench --no-default-features --locked --bench pipeline
 | **スペクトル位相同期** | `pvsola-sync` | 512 samples（合成窓長） | 約 10.67 ms / 約 11.61 ms | 直接スペクトル変換による位相誤差補正。ボコーダー窓長変更可。中立時 0 遅延バイパス。 |
 | **非対称 STFT** | `stft-asym` | 512 samples 固定 | 約 10.67 ms / 非対応 | **48 kHz 専用**。解析 2048・FFT 4096・合成 512・ホップ 128 固定。中立時も 512 samples 遅延（`--voice off` で 0）。Path A / B / Hybrid と True Envelope 補正強度を指定可。 |
 | **AW-SB-LPPSOLA** | `aw-sb-lppsola` | 440 samples 固定 | 約 9.17 ms / 約 9.98 ms | 非対称窓サブバンド線形予測 PSOLA（47 タップ相補 FIR 分割 + 低域（入力の半分のレート: 48 kHz 時 24 kHz / 44.1 kHz 時 22.05 kHz）LPC/PSOLA + 高域残差）。窓長固定。中立時 0 遅延バイパス。 |
-| **PVSOLA** | `pvsola` | 4608 samples 固定 | 96.00 ms / 約 104.49 ms | 位相ボコーダー時間伸縮 + 相互相関位相リセット + 帯域制限リサンプリング + ケプストラム包絡。窓長固定。 |
+| **PVSOLA** | `pvsola` | 2080 samples 固定 | 約 43.33 ms / 約 47.17 ms | 位相ボコーダー時間伸縮 + Kraft §3.1 スペクトル相互相関位相リセット（K(m)・ドリフト正弦窓）+ 帯域制限リサンプリング + ケプストラム包絡。窓長固定。 |
 | **TD-PSOLA＋フェーズボコーダー** | `td-psola` | 5376 samples（既定 PSOLA 窓） | 112.00 ms / 約 121.90 ms | 時間領域ピッチ同期重ね合わせ。`--formant preserve` 必須。PSOLA 窓長で変動（例: 解析・合成とも 1024 なら追加ボコーダーなしで 4352 samples／48 kHz 約 90.67 ms）。フォルマント移動が非ゼロ時は後段ボコーダー合成窓長（既定 512 samples）を加算。 |
 | **TD-PSOLA＋リサンプリング** | `td-psola-resampled` | 5376 samples（既定 PSOLA 窓） | 112.00 ms / 約 121.90 ms | TD-PSOLA 時間伸縮 + 帯域制限リサンプリングによる独立フォルマント処理。`--formant preserve` 必須。PSOLA 窓長で変動（例: 解析・合成とも 1024 で 4352 samples／48 kHz 約 90.67 ms）。 |
 | **FD-PSOLA** | `fd-psola` | 5376 samples（既定 PSOLA 窓） | 112.00 ms / 約 121.90 ms | ピッチ同期短時間フレームの周波数領域重ね合わせ。PSOLA 窓長で変動。フォルマント移動が非ゼロ時は後段ボコーダー合成窓長（既定 512 samples）を加算。 |

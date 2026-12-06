@@ -102,7 +102,7 @@ fn paper_pvsola_survives_pitch_transitions_and_reports_its_delay() {
         Default::default(),
     )
     .unwrap();
-    assert_eq!(PitchAlgorithm::Pvsola.latency(), 4608);
+    assert_eq!(PitchAlgorithm::Pvsola.latency(), 2080);
     let input: Vec<f64> = (0..RATE as usize)
         .map(|i| 0.1 * (std::f64::consts::TAU * 170.0 * i as f64 / RATE as f64).sin())
         .collect();
@@ -167,7 +167,7 @@ fn neutral_to_pitched_keeps_live_audio_until_the_delayed_path_is_ready() {
     for pitch in [7.0, -3.0] {
         dsp.set_semitones(pitch).unwrap();
         dsp.process_block(&input, &mut output);
-        for block in output[..4608].chunks(128) {
+        for block in output[..2080].chunks(128) {
             assert!(
                 block.iter().any(|x| x.abs() > 0.03),
                 "live signal faded into silence"

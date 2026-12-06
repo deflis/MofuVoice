@@ -1,10 +1,12 @@
 //! Streaming PVSOLA time stretching followed by pitch-rate resampling.
 //!
 //! The phase vocoder advances by a fixed synthesis hop while its analysis hop
-//! follows the requested time scale. At regular intervals a raw input frame is
-//! aligned against the completed vocoder output by cross-correlation and
-//! overlap-added, resetting the vocoder phases as described by Moinet & Dutoit.
-//! All storage is allocated at construction; the audio callback does no I/O.
+//! follows the requested time scale. Every few frames the current analysis and
+//! synthesis spectra are cross-correlated at length 2N (Kraft et al., DAFx-12
+//! §3.1) to place a phase-reset frame without Moinet-style temporary lookahead.
+//! Drift is steered with a sine selection window; formant correction stays on
+//! the cepstral path. All storage is allocated at construction; the audio
+//! callback does no I/O.
 use crate::dsp::{complex::Complex, fft::Fft, formant_math, phase, window::hann};
 use std::f64::consts::{PI, TAU};
 
@@ -13,20 +15,24 @@ use crate::dsp::sinc::{fill_kernels, select_dot, Dot as ResampleDot, PHASES as R
 const FRAME: usize = 1024;
 const HOP: usize = FRAME / 4;
 const RESET_EVERY: usize = 4;
-const TOLERANCE: usize = 2 * HOP;
+/// Kraft §3.1 asymmetric shift limits: Tl = -2 Rs, Th = +Rs.
+const SHIFT_NEG: usize = 2 * HOP;
+const SHIFT_POS: usize = HOP;
 const RESAMPLE_RADIUS: usize = 32;
 const RESAMPLE_TAPS: usize = 2 * RESAMPLE_RADIUS + 1;
 const KERNEL_STRIDE: usize = (RESAMPLE_PHASES + 1) * RESAMPLE_TAPS;
 /// Precomputed anti-alias tables for ratio 1.0..=2.0. Pitch-down shares index 0.
 /// Built at construction so smooth pitch ramps never rebuild sincs in the callback.
 const CUTOFF_TABLES: usize = 33;
-const CORRELATION_SIZE: usize = (2 * FRAME + 2 * TOLERANCE).next_power_of_two();
+/// Zero-padded 2N FFT for linear correlation of length-N frames (Kraft eq. 14).
+const CORRELATION_SIZE: usize = 2 * FRAME;
 const RING: usize = 16384;
 const CEPSTRUM_CUTOFF: usize = 48;
-/// Covers the analysis frame, PVSOLA correlation lookahead at the slowest
-/// supported ratio, and final resampler support.
-pub(crate) const LATENCY: usize = 4608;
-const _: () = assert!(LATENCY >= FRAME + (FRAME + TOLERANCE) * 2 + RESAMPLE_RADIUS);
+/// Analysis frame + Kraft search skirts + one hop of OLA headroom + resampler.
+/// Temporary Moinet lookahead (formerly ~3k samples) is no longer required.
+pub(crate) const LATENCY: usize = FRAME + SHIFT_NEG + SHIFT_POS + HOP + RESAMPLE_RADIUS;
+const _: () = assert!(LATENCY >= FRAME + SHIFT_NEG + SHIFT_POS + RESAMPLE_RADIUS);
+const _: () = assert!(CORRELATION_SIZE == 2048);
 
 pub(crate) struct PvsOla {
     fft: Fft,
@@ -35,6 +41,10 @@ pub(crate) struct PvsOla {
     math_precision: crate::pitch::MathPrecision,
     correlation_output: Box<[Complex; CORRELATION_SIZE]>,
     correlation_input: Box<[Complex; CORRELATION_SIZE]>,
+    /// K(m) = max(Zw(m), Zw(N/3)) window-autocorrelation compensation (Kraft eqs. 15–16).
+    window_norm: Box<[f64; CORRELATION_SIZE]>,
+    /// Last vocoded time-domain frame yc, kept for §3.1 spectral correlation.
+    synthesis_frame: Box<[f64; FRAME]>,
     input: Box<[f64; RING]>,
     output: Box<[f64; RING]>,
     weight: Box<[f64; RING]>,
@@ -64,6 +74,7 @@ pub(crate) struct PvsOla {
     analysis_position: f64,
     synthesis_position: usize,
     frames_since_reset: usize,
+    /// Cumulated synthesis drift ΔT relative to the unshifted timeline (Kraft §3.1).
     synthesis_offset: f64,
     reset_target: Option<usize>,
     reset_input_position: f64,
@@ -93,6 +104,21 @@ impl PvsOla {
             }
             sum
         }));
+        let correlation_fft = Fft::new(CORRELATION_SIZE);
+        let window_norm = {
+            let mut spectrum = [Complex::default(); CORRELATION_SIZE];
+            for i in 0..FRAME {
+                spectrum[i].re = window[i];
+            }
+            correlation_fft.forward(&mut spectrum);
+            for bin in &mut spectrum {
+                let power = bin.re * bin.re + bin.im * bin.im;
+                *bin = Complex { re: power, im: 0.0 };
+            }
+            correlation_fft.inverse(&mut spectrum);
+            let floor = spectrum[FRAME / 3].re;
+            Box::new(std::array::from_fn(|i| spectrum[i].re.max(floor)))
+        };
         let mut kernels = vec![0.0; CUTOFF_TABLES * KERNEL_STRIDE].into_boxed_slice();
         for table in 0..CUTOFF_TABLES {
             fill_resample_kernels(
@@ -121,9 +147,11 @@ impl PvsOla {
                     false
                 }
             },
-            correlation_fft: Fft::new(CORRELATION_SIZE),
+            correlation_fft,
             correlation_output: Box::new([Complex::default(); CORRELATION_SIZE]),
             correlation_input: Box::new([Complex::default(); CORRELATION_SIZE]),
+            window_norm,
+            synthesis_frame: Box::new([0.0; FRAME]),
             input: Box::new([0.0; RING]),
             output: Box::new([0.0; RING]),
             weight: Box::new([0.0; RING]),
@@ -237,23 +265,28 @@ impl PvsOla {
             if self.analysis_position.ceil() as usize + FRAME > self.input_clock {
                 return;
             }
-            self.vocode_frame(self.synthesis_position);
+            let frame_synthesis = self.synthesis_position;
+            let frame_analysis = self.analysis_position;
+            self.vocode_frame(frame_synthesis);
+            for i in 0..FRAME {
+                self.synthesis_frame[i] = self.frame[i].re;
+            }
             self.analysis_position += HOP as f64 / self.ratio;
             self.synthesis_position += HOP;
-            if self.reset_target.is_none() {
-                self.frames_since_reset += 1;
-                if self.frames_since_reset == RESET_EVERY {
-                    // Search around the unshifted timeline, not the last
-                    // correlation displacement. Otherwise offsets accumulate
-                    // until synthesis overwrites unread ring-buffer samples.
-                    self.reset_nominal_position =
-                        self.synthesis_position as f64 - self.synthesis_offset;
-                    self.reset_target = Some(self.reset_nominal_position.round().max(0.0) as usize);
-                    self.reset_input_position = self.analysis_position;
-                }
-            } else if self.synthesis_position > self.reset_target.unwrap() + FRAME + TOLERANCE {
-                self.reset_from_input_frame();
+            self.frames_since_reset += 1;
+            if self.frames_since_reset < RESET_EVERY {
+                continue;
             }
+            // Kraft §3.1: tc is the actual synthesis origin of yc. Track the
+            // unshifted timeline separately as ΔT = synthesis_offset.
+            self.reset_nominal_position = frame_synthesis as f64 - self.synthesis_offset;
+            self.reset_target = Some(frame_synthesis);
+            self.reset_input_position = frame_analysis;
+            if self.reset_from_input_frame() {
+                self.frames_since_reset = 0;
+            }
+            // If postponed, keep frames_since_reset >= RESET_EVERY and retry
+            // on the next vocoded frame (Kraft §3.1).
         }
     }
 
@@ -408,39 +441,61 @@ impl PvsOla {
         self.fft.inverse(&mut self.frame[..]);
     }
 
-    /// Linear cross-correlation via zero-padded FFTs between the completed
-    /// vocoder output and the prepared reset frame (`self.frame[i].re * w[i]`).
-    fn correlate_reset_frame(&mut self, target: usize) {
-        self.correlation_output.fill(Complex::default());
+    #[inline]
+    fn correlation_lag_index(lag: isize) -> usize {
+        if lag >= 0 {
+            lag as usize
+        } else {
+            (CORRELATION_SIZE as isize + lag) as usize
+        }
+    }
+
+    /// Kraft §3.1 eq. (14)–(18): 2N spectral cross-correlation of xc and yc,
+    /// compensated by K(m) and biased with a drift-tracking sine window.
+    fn correlate_reset_spectra(&mut self) {
         self.correlation_input.fill(Complex::default());
-        let first = target as isize - TOLERANCE as isize;
-        for i in 0..FRAME + 2 * TOLERANCE {
-            let absolute = first + i as isize;
-            if absolute >= 0 {
-                let index = absolute as usize % RING;
-                self.correlation_output[i].re = self.normalized[index];
-            }
-        }
+        self.correlation_output.fill(Complex::default());
         for i in 0..FRAME {
-            self.correlation_input[i].re = self.frame[i].re * self.window[i];
+            self.correlation_input[i].re = self.frame[i].re;
+            self.correlation_output[i].re = self.synthesis_frame[i];
         }
-        self.correlation_fft
-            .forward(&mut self.correlation_output[..]);
         self.correlation_fft
             .forward(&mut self.correlation_input[..]);
+        self.correlation_fft
+            .forward(&mut self.correlation_output[..]);
         for i in 0..CORRELATION_SIZE {
-            let input = self.correlation_input[i];
+            let x = self.correlation_input[i];
             self.correlation_output[i] = self.correlation_output[i].mul(Complex {
-                re: input.re,
-                im: -input.im,
+                re: x.re,
+                im: -x.im,
             });
         }
         self.correlation_fft
             .inverse(&mut self.correlation_output[..]);
     }
 
-    fn reset_from_input_frame(&mut self) {
-        let target = self.reset_target.take().unwrap();
+    fn biased_correlation_score(&self, lag: isize) -> f64 {
+        let drift = self.synthesis_offset;
+        let drift_target = -0.5 * HOP as f64;
+        let length = (SHIFT_NEG + SHIFT_POS) as f64;
+        let kl = drift_target - length * 0.5 - drift;
+        let kh = drift_target + length * 0.5 - drift;
+        let lag_f = lag as f64;
+        if lag_f <= kl || lag_f >= kh {
+            return f64::NEG_INFINITY;
+        }
+        let index = Self::correlation_lag_index(lag);
+        let compensated = self.correlation_output[index].re / self.window_norm[index];
+        let window = ((lag_f - kl) * PI / length).sin();
+        compensated * window
+    }
+
+    /// Returns `true` when a reset was applied. `false` means postpone (Kraft).
+    fn reset_from_input_frame(&mut self) -> bool {
+        let target = match self.reset_target {
+            Some(target) => target,
+            None => return false,
+        };
         let input_start = self.reset_input_position.round() as usize;
         let mut best_offset = 0_isize;
         let mut best_score = f64::NEG_INFINITY;
@@ -453,12 +508,21 @@ impl PvsOla {
             0
         };
         self.prepare_reset_frame(input_start);
-        self.correlate_reset_frame(target);
-        for offset in -(TOLERANCE as isize)..=TOLERANCE as isize {
+        self.correlate_reset_spectra();
+        let drift = self.synthesis_offset;
+        for offset in -(SHIFT_NEG as isize)..=SHIFT_POS as isize {
             if target as isize + offset < minimum_start as isize {
                 continue;
             }
-            let score = self.correlation_output[(offset + TOLERANCE as isize) as usize].re;
+            // Reject candidates that would push cumulated drift outside [Tl, Th].
+            let next_drift = drift + offset as f64;
+            if next_drift < -(SHIFT_NEG as f64) || next_drift > SHIFT_POS as f64 {
+                continue;
+            }
+            let score = self.biased_correlation_score(offset);
+            if !score.is_finite() {
+                continue;
+            }
             let tie = if found {
                 1e-3 * best_score.abs().max(score.abs())
             } else {
@@ -474,16 +538,15 @@ impl PvsOla {
             }
         }
         if !found {
-            // A rapidly changing ratio can put the whole search behind the
-            // reader. Keep the vocoder output and try a later reset instead.
-            self.frames_since_reset = 0;
-            return;
+            // Postpone: keep yc and retry on the next frame.
+            return false;
         }
+        self.reset_target = None;
         let start = (target as isize + best_offset).max(0) as usize;
-        // synthesis_position is the next frame start, not the end of the
-        // audio already overlap-added by the previous temporary frame.
-        let temporary_end = self.synthesis_position + FRAME - HOP;
-        for absolute in start + FRAME - HOP..temporary_end {
+        // Discard any synthesis past the reset COLA span (yc tail beyond the
+        // retained e(n) region), including when the previous attempt postponed.
+        let clear_end = self.synthesis_position + FRAME - HOP;
+        for absolute in start + FRAME - HOP..clear_end {
             let index = absolute % RING;
             self.output[index] = 0.0;
             self.weight[index] = 0.0;
@@ -501,7 +564,7 @@ impl PvsOla {
             let input = self.frame[i].re * self.window[i];
             // Retain only the pre-reset overlap envelope e(n) before adding the
             // reset frame, keeping total COLA weight constant at 1.5 and fading
-            // old temporary frames smoothly to 0 at `start + FRAME - HOP`.
+            // old content smoothly to 0 at `start + FRAME - HOP`.
             let (old_output, retained_weight) = if old_weight > 0.0 && self.weight[index] > 1e-12 {
                 (self.normalized[index] * old_weight, old_weight)
             } else {
@@ -514,15 +577,14 @@ impl PvsOla {
         self.previous_analysis_position = input_start as f64;
         self.analysis_position = input_start as f64 + HOP as f64 / self.ratio;
         self.synthesis_position = start + HOP;
-        self.frames_since_reset = 0;
         // Keep the displacement from the nominal timeline, including the
         // fractional analysis position rounded to the inserted input frame.
-        // Omitting that fraction would introduce a small drift on every reset.
         let rounding = input_start as f64 - self.reset_input_position;
         self.synthesis_offset =
             start as f64 - (self.reset_nominal_position + rounding * self.ratio);
 
         self.previous_valid = true;
+        true
     }
 
     fn resample(&self, position: f64) -> f64 {
@@ -704,7 +766,7 @@ mod tests {
                     let timeline_error =
                         dsp.synthesis_position as f64 - dsp.analysis_position * ratio;
                     assert!(
-                        timeline_error.abs() <= TOLERANCE as f64 + 2.0,
+                        timeline_error.abs() <= SHIFT_NEG as f64 + 2.0,
                         "timeline drift: ratio={ratio}, sample={i}, error={timeline_error}"
                     );
                     let read = dsp.read_position as usize;
@@ -723,63 +785,89 @@ mod tests {
         }
     }
     #[test]
-    fn fft_reset_scores_match_exhaustive_correlation_at_every_offset() {
+    fn spectral_correlation_matches_zero_padded_time_domain_dot_products() {
         let mut dsp = PvsOla::new(1.3, false, 1.0);
         let mut seed = 11_u32;
-        for i in 0..RING {
+        for i in 0..FRAME {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            dsp.synthesis_frame[i] = seed as f64 / u32::MAX as f64 - 0.5;
             seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
             dsp.input[i] = seed as f64 / u32::MAX as f64 - 0.5;
-            dsp.output[i] = (i as f64 * 0.127).sin();
-            dsp.weight[i] = if i % 17 == 0 {
-                0.0
-            } else {
-                0.5 + (i % 9) as f64
-            };
-            dsp.refresh_normalized(i);
         }
-        for target in [256, 2048, RING + 256] {
-            let input_start = target + 701;
-            dsp.prepare_reset_frame(input_start);
-            dsp.correlate_reset_frame(target);
-            for offset in -(TOLERANCE as isize)..=TOLERANCE as isize {
-                let start = target as isize + offset;
-                if start < 0 {
-                    continue;
+        dsp.prepare_reset_frame(0);
+        dsp.correlate_reset_spectra();
+        for lag in -(SHIFT_NEG as isize)..=SHIFT_POS as isize {
+            let mut expected = 0.0;
+            for n in 0..FRAME {
+                let y_index = n as isize + lag;
+                if (0..FRAME as isize).contains(&y_index) {
+                    expected += dsp.frame[n].re * dsp.synthesis_frame[y_index as usize];
                 }
-                let mut expected = 0.0;
-                for i in 0..FRAME {
-                    let index = (start as usize + i) % RING;
-                    if dsp.weight[index] > 1e-12 {
-                        expected +=
-                            dsp.output[index] / dsp.weight[index] * dsp.frame[i].re * dsp.window[i];
-                    }
-                }
-                let actual = dsp.correlation_output[(offset + TOLERANCE as isize) as usize].re;
-                assert!(
-                    (actual - expected).abs() < 1e-10,
-                    "target={target}, offset={offset}, expected={expected}, actual={actual}"
-                );
             }
+            let actual = dsp.correlation_output[PvsOla::correlation_lag_index(lag)].re;
+            assert!(
+                (actual - expected).abs() < 1e-9,
+                "lag={lag}, expected={expected}, actual={actual}"
+            );
         }
     }
+
     #[test]
-    fn reset_discards_the_entire_temporary_tail_including_ring_wrap() {
+    fn window_norm_matches_max_of_window_autocorrelation() {
+        let dsp = PvsOla::new(1.0, false, 1.0);
+        let floor_lag = FRAME / 3;
+        let mut floor = 0.0;
+        for n in 0..FRAME {
+            let m = n + floor_lag;
+            if m < FRAME {
+                floor += dsp.window[n] * dsp.window[m];
+            }
+        }
+        for lag in 0..=SHIFT_NEG {
+            let mut zw = 0.0;
+            for n in 0..FRAME {
+                let m = n + lag;
+                if m < FRAME {
+                    zw += dsp.window[n] * dsp.window[m];
+                }
+            }
+            let expected = zw.max(floor);
+            let actual = dsp.window_norm[lag];
+            assert!(
+                (actual - expected).abs() < 1e-9,
+                "lag={lag}, expected={expected}, actual={actual}"
+            );
+        }
+    }
+
+    #[test]
+    fn reset_discards_synthesis_past_the_reset_cola_span() {
         for target in [2048, RING - 512] {
             let mut dsp = PvsOla::new(1.0, false, 1.0);
+            for i in 0..RING {
+                dsp.input[i] = 0.25;
+            }
             dsp.output.fill(0.25);
             dsp.weight.fill(1.0);
             dsp.normalized.fill(0.25);
+            dsp.synthesis_frame.fill(0.25);
             dsp.reset_target = Some(target);
             dsp.reset_nominal_position = target as f64;
             dsp.reset_input_position = target as f64;
-            dsp.synthesis_position = target + FRAME + TOLERANCE + HOP;
-            let end = dsp.synthesis_position + FRAME - HOP;
-            dsp.reset_from_input_frame();
-            for i in target + FRAME..end {
+            let clear_end = target + FRAME;
+            dsp.synthesis_position = target + HOP;
+            dsp.synthesis_offset = 0.0;
+            assert!(dsp.reset_from_input_frame());
+            let start = dsp.synthesis_position - HOP;
+            // Samples past the reset frame itself must stay cleared; the OLA
+            // span [start, start+FRAME) is allowed to hold the new frame.
+            for i in start + FRAME..clear_end {
                 assert_eq!(dsp.output[i % RING], 0.0, "stale output at {i}");
                 assert_eq!(dsp.weight[i % RING], 0.0, "stale weight at {i}");
             }
-            assert_eq!(dsp.output[end % RING], 0.25);
+            if clear_end > start + FRAME {
+                assert_eq!(dsp.output[clear_end % RING], 0.25);
+            }
         }
     }
 
@@ -808,17 +896,23 @@ mod tests {
     #[test]
     fn reset_never_rewrites_samples_already_used_by_the_resampler() {
         let mut dsp = PvsOla::new(0.5, false, 1.0);
+        for i in 0..RING {
+            dsp.input[i] = 0.25;
+        }
         dsp.output.fill(0.25);
         dsp.weight.fill(1.0);
         dsp.normalized.fill(0.25);
+        dsp.synthesis_frame.fill(0.25);
         dsp.reset_target = Some(1024);
         dsp.reset_nominal_position = 1024.0;
         dsp.reset_input_position = 2048.0;
-        dsp.synthesis_position = 2816;
-        dsp.read_position = 1100.0;
-        dsp.reset_from_input_frame();
-        assert!(dsp.synthesis_position - HOP >= 1100 + RESAMPLE_RADIUS);
-        for i in 0..1100 + RESAMPLE_RADIUS {
+        dsp.synthesis_position = 1024 + HOP;
+        dsp.synthesis_offset = 0.0;
+        // Push the reader past Th so every Kraft candidate is already emitted.
+        dsp.read_position = (1024 + SHIFT_POS + RESAMPLE_RADIUS + 1) as f64;
+        assert!(!dsp.reset_from_input_frame());
+        let protected = dsp.read_position as usize + RESAMPLE_RADIUS;
+        for i in 0..protected {
             assert_eq!(dsp.output[i], 0.25, "read audio rewritten at {i}");
             assert_eq!(dsp.weight[i], 1.0);
         }
@@ -903,12 +997,14 @@ mod tests {
             dsp.weight[i] = 1.5;
             dsp.refresh_normalized(i);
         }
+        dsp.synthesis_frame.fill(0.25);
         let target = 2048;
         dsp.reset_target = Some(target);
         dsp.reset_nominal_position = target as f64;
         dsp.reset_input_position = target as f64;
-        dsp.synthesis_position = target + FRAME + TOLERANCE + HOP;
-        dsp.reset_from_input_frame();
+        dsp.synthesis_position = target + HOP;
+        dsp.synthesis_offset = 0.0;
+        assert!(dsp.reset_from_input_frame());
         let start = dsp.synthesis_position - HOP;
         // Advance four subsequent frames so the entire reset span is covered.
         for k in 0..4 {
