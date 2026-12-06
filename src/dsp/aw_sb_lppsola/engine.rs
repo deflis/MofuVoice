@@ -173,7 +173,7 @@ impl AwSbLppsola {
             recombiner: SubbandRecombiner::new(0),
             pre_emphasis: PreEmphasis::new(0.97)?,
             de_emphasis: DeEmphasis::new(0.97)?,
-            analyzer: LpcAnalyzer::new(low_rate, config.lpc_method, 0.996)?,
+            analyzer: LpcAnalyzer::new(low_rate, config.lpc_method, 0.993)?,
             analysis_history: [0.0; LPC_WINDOW_LEN],
             analysis_scratch: [0.0; LPC_WINDOW_LEN],
             analysis_cursor: 0,
@@ -342,7 +342,11 @@ impl AwSbLppsola {
         } else {
             0.0
         };
-        let low_band_target = (acoustic_strength / 0.15).min(1.0);
+        let low_band_target = if f0.voiced && self.config.enable_periodic_separation {
+            ((self.f0.acoustic_periodicity() - 0.15) / 0.15).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         // Slew across an F0 analysis interval and reach zero within that interval
         // when input periodicity disappears.
         self.low_band_mix += (low_band_target - self.low_band_mix)
@@ -375,7 +379,7 @@ impl AwSbLppsola {
         self.voicing += voicing_alpha * (voicing_target - self.voicing);
         let gci_confidence = self
             .latest_gci
-            .filter(|(mark, _)| time as f64 - mark <= 2.0 * f0.period_low)
+            .filter(|(mark, _)| time as f64 - mark <= 3.0 * f0.period_low)
             .map_or(0.0, |(_, confidence)| confidence);
         self.aligned[time as usize & ALIGN_MASK] = AlignedSample {
             tract: self.inverse_tract,
