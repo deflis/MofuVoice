@@ -2,11 +2,12 @@
 //!
 //! The phase vocoder advances by a fixed synthesis hop while its analysis hop
 //! follows the requested time scale. Every few frames the current analysis and
-//! synthesis spectra are cross-correlated at length 2N (Kraft et al., DAFx-12
-//! §3.1) to place a phase-reset frame without Moinet-style temporary lookahead.
-//! Drift is steered with a sine selection window; formant correction stays on
-//! the cepstral path. All storage is allocated at construction; the audio
-//! callback does no I/O.
+//! synthesis spectra are cross-correlated at length 2N per Kraft et al.
+//! (DAFx-12 §3.1 eqs. 14–18), with window-autocorrelation compensation and
+//! drift-steered selection, so the phase reset matches the paper rather than
+//! Moinet’s temporary-lookahead correlation. Formant correction stays on the
+//! cepstral path. All storage is allocated at construction; the audio callback
+//! does no I/O.
 use crate::dsp::{complex::Complex, fft::Fft, formant_math, phase, window::hann};
 use std::f64::consts::{PI, TAU};
 
@@ -28,10 +29,10 @@ const CUTOFF_TABLES: usize = 33;
 const CORRELATION_SIZE: usize = 2 * FRAME;
 const RING: usize = 16384;
 const CEPSTRUM_CUTOFF: usize = 48;
-/// Analysis frame plus ratio=0.5-scaled headroom so the reader stays behind the
-/// full negative Kraft search skirt (`SHIFT_NEG`), one synthesis hop, the
-/// resampler radius, and one extra hop of margin. Temporary Moinet lookahead
-/// is gone; this is still far below the old 4608-sample budget.
+/// Buffer depth required for Kraft §3.1 correctness: at ratio=0.5 the reader
+/// must stay behind the full negative search skirt (`SHIFT_NEG`), one synthesis
+/// hop, the resampler radius, and one extra hop of margin after the 2×
+/// input/output conversion. Sized so `Δn` search stays accurate, not to minimize delay.
 pub(crate) const LATENCY: usize = FRAME + 2 * (SHIFT_NEG + HOP + RESAMPLE_RADIUS) + 2 * HOP;
 const _: () = assert!(LATENCY == 3136);
 const _: () = assert!(LATENCY >= FRAME + 2 * (SHIFT_NEG + HOP + RESAMPLE_RADIUS));
