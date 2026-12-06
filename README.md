@@ -73,4 +73,6 @@
 
 ## ライセンス
 
-[MIT License](LICENSE) のもとで公開されています。依存ライブラリおよび Steinberg ASIO SDK には、それぞれのライセンスが適用されます。
+もふボイス本体のソースコードは [MIT License](LICENSE) のもとで公開されています。
+
+Windows 向けの **ASIO を含む配布ビルド**は、Steinberg ASIO SDK のオープンソース利用条件に従い [GNU GPLv3](LICENSE-GPL-3.0) の条件で配布します（ポータブル配布物に `LICENSE-GPL-3.0` を同梱）。ASIO SDK 自体の再配布はできません。ASIO を無効化したビルド（`--no-default-features --features cpal-backend,desktop` 等）は MIT のままです。その他の依存ライブラリにはそれぞれのライセンスが適用されます。

@@ -57,10 +57,8 @@ jobs:
       - name: Package Windows portable
         if: matrix.platform == 'windows'
         shell: bash
-        run: |
-          mkdir -p dist
-          cp target/release/MofuVoice.exe dist/
-          cp LICENSE dist/
+        # Default Windows release features include ASIO, so GPLv3 is bundled.
+        run: bash scripts/package-windows.sh
 
       - name: Package macOS app, DMG and archive
         if: matrix.platform == 'macos'
