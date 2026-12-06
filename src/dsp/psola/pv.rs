@@ -576,8 +576,14 @@ impl PvsOla {
             // Retain only the pre-reset overlap envelope e(n) before adding the
             // reset frame, keeping total COLA weight constant at 1.5 and fading
             // old content smoothly to 0 at `start + FRAME - HOP`.
-            let (old_output, retained_weight) = if old_weight > 0.0 && self.weight[index] > 1e-12 {
-                (self.normalized[index] * old_weight, old_weight)
+            // Use the true weight here (Kraft §3.1 e(n) > 1e-2 guard): the
+            // COLA floor in `refresh_normalized` protects the resampler, but
+            // would under-estimate incomplete yc tails when Δn ≥ 0.
+            let (old_output, retained_weight) = if old_weight > 0.0 && self.weight[index] > 1e-2 {
+                (
+                    (self.output[index] / self.weight[index]) * old_weight,
+                    old_weight,
+                )
             } else {
                 (0.0, 0.0)
             };
@@ -1035,6 +1041,48 @@ mod tests {
                 dsp.normalized[idx]
             );
         }
+    }
+
+    #[test]
+    fn reset_preserves_dc_level_when_overlap_weight_is_incomplete() {
+        // Bias the sine window toward Th=+HOP so the reset lands on the
+        // incomplete yc tail (weight < COLA_WEIGHT) that must use true
+        // output/weight, not the floored resampler normalized buffer.
+        let mut dsp = PvsOla::new(1.0, false, 1.0);
+        for i in 0..RING {
+            dsp.input[i] = 1.0;
+            dsp.output[i] = COLA_WEIGHT;
+            dsp.weight[i] = COLA_WEIGHT;
+            dsp.refresh_normalized(i);
+        }
+        let target = 2048;
+        for i in HOP..FRAME {
+            let idx = (target + i) % RING;
+            dsp.weight[idx] = 0.75;
+            dsp.output[idx] = 0.75;
+            dsp.refresh_normalized(idx);
+            assert!((dsp.normalized[idx] - 0.5).abs() < 1e-12);
+        }
+        dsp.synthesis_frame.fill(1.0);
+        dsp.reset_target = Some(target);
+        dsp.reset_nominal_position = target as f64;
+        dsp.reset_input_position = target as f64;
+        dsp.synthesis_position = target + HOP;
+        dsp.synthesis_offset = -1.5 * HOP as f64;
+        assert!(dsp.reset_from_input_frame());
+        let start = dsp.synthesis_position - HOP;
+        assert_eq!(start, target + HOP);
+        let mut min_level = f64::INFINITY;
+        for i in 0..FRAME {
+            let idx = (start + i) % RING;
+            if dsp.weight[idx] > 1e-12 {
+                min_level = min_level.min(dsp.output[idx] / dsp.weight[idx]);
+            }
+        }
+        assert!(
+            min_level > 0.99,
+            "incomplete-weight reset dipped DC level to {min_level}"
+        );
     }
 
     #[test]
