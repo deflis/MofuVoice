@@ -202,6 +202,7 @@ impl PvsOla {
         self.output.fill(0.0);
         self.weight.fill(0.0);
         self.normalized.fill(0.0);
+        self.synthesis_frame.fill(0.0);
         self.previous_valid = false;
         self.previous_analysis_position = 0.0;
         self.input_clock = 0;
@@ -497,14 +498,46 @@ impl PvsOla {
         }
         let index = Self::correlation_lag_index(lag);
         let compensated = self.correlation_output[index].re / self.window_norm[index];
-        // Negative compensated scores would prefer the sine-window edges
-        // (near-zero weight) over the center; reject them so unvoiced/noise
-        // frames postpone instead of jumping to max |Δn|.
+        // A negative compensated score times a near-zero sine-window edge can
+        // beat a more-negative center score and pin Δn at Tl/Th; drop negatives.
         if compensated <= 0.0 {
             return f64::NEG_INFINITY;
         }
         let window = ((lag_f - kl) * PI / length).sin();
         compensated * window
+    }
+
+    /// Kraft eq. (18): plain argmax of the drift-steered score.
+    /// Exact numeric ties prefer the sine-window center (ΔT0 − ΔT), not lag 0.
+    fn find_reset_offset(&self, minimum_absolute_start: usize, target: usize) -> Option<isize> {
+        let preferred_lag = -0.5 * HOP as f64 - self.synthesis_offset;
+        let mut best_offset = 0_isize;
+        let mut best_score = f64::NEG_INFINITY;
+        let mut found = false;
+        for offset in -(SHIFT_NEG as isize)..=SHIFT_POS as isize {
+            if target as isize + offset < minimum_absolute_start as isize {
+                continue;
+            }
+            let score = self.biased_correlation_score(offset);
+            if !score.is_finite() {
+                continue;
+            }
+            let closer_to_preferred =
+                (offset as f64 - preferred_lag).abs() < (best_offset as f64 - preferred_lag).abs();
+            if !found
+                || score > best_score + 1e-12
+                || ((score - best_score).abs() <= 1e-12 && closer_to_preferred)
+            {
+                best_score = score;
+                best_offset = offset;
+                found = true;
+            }
+        }
+        if found && best_score > 0.0 {
+            Some(best_offset)
+        } else {
+            None
+        }
     }
 
     /// Returns `true` when a reset was applied. `false` means postpone (Kraft).
@@ -514,9 +547,6 @@ impl PvsOla {
             None => return false,
         };
         let input_start = self.reset_input_position.round() as usize;
-        let mut best_offset = 0_isize;
-        let mut best_score = f64::NEG_INFINITY;
-        let mut found = false;
         // Samples through the previous fractional read's kernel support have
         // already contributed to emitted audio and cannot be replaced.
         let minimum_start = if self.read_position > 0.0 {
@@ -526,32 +556,13 @@ impl PvsOla {
         };
         self.prepare_reset_frame(input_start);
         self.correlate_reset_spectra();
-        for offset in -(SHIFT_NEG as isize)..=SHIFT_POS as isize {
-            if target as isize + offset < minimum_start as isize {
-                continue;
+        let best_offset = match self.find_reset_offset(minimum_start, target) {
+            Some(offset) => offset,
+            None => {
+                // Postpone: keep yc and retry on the next frame.
+                return false;
             }
-            let score = self.biased_correlation_score(offset);
-            if !score.is_finite() {
-                continue;
-            }
-            let tie = if found {
-                1e-3 * best_score.abs().max(score.abs())
-            } else {
-                0.0
-            };
-            if !found
-                || score > best_score + tie
-                || ((score - best_score).abs() <= tie && offset.abs() < best_offset.abs())
-            {
-                best_score = score;
-                best_offset = offset;
-                found = true;
-            }
-        }
-        if !found || best_score <= 0.0 {
-            // Postpone: keep yc and retry on the next frame.
-            return false;
-        }
+        };
         self.reset_target = None;
         let start = (target as isize + best_offset).max(0) as usize;
         // Discard any synthesis past the reset COLA span (yc tail beyond the
@@ -576,10 +587,10 @@ impl PvsOla {
             // Retain only the pre-reset overlap envelope e(n) before adding the
             // reset frame, keeping total COLA weight constant at 1.5 and fading
             // old content smoothly to 0 at `start + FRAME - HOP`.
-            // Use the true weight here (Kraft §3.1 e(n) > 1e-2 guard): the
+            // Use the true weight here (Kraft §3.1 e(n) > 1e-3 guard): the
             // COLA floor in `refresh_normalized` protects the resampler, but
             // would under-estimate incomplete yc tails when Δn ≥ 0.
-            let (old_output, retained_weight) = if old_weight > 0.0 && self.weight[index] > 1e-2 {
+            let (old_output, retained_weight) = if old_weight > 0.0 && self.weight[index] > 1e-3 {
                 (
                     (self.output[index] / self.weight[index]) * old_weight,
                     old_weight,
@@ -1083,6 +1094,90 @@ mod tests {
             min_level > 0.99,
             "incomplete-weight reset dipped DC level to {min_level}"
         );
+    }
+
+    #[test]
+    fn kraft_argmax_follows_true_peak_instead_of_zero_lag_tiebreak() {
+        // A 110 Hz peak is wide enough that a 1e-3 relative zero-lag tie-break
+        // pulls Δn toward 0 by 1–3 samples. Align the Kraft sine-window center
+        // on the true peak so the test isolates that policy, not drift steering.
+        let true_lag = 5_isize;
+        let omega = TAU * 110.0 / 48_000.0;
+        let mut dsp = PvsOla::new(1.0, false, 1.0);
+        for i in 0..FRAME {
+            // xc[n] = yc[n + true_lag] ⇒ linear correlation peaks at m = true_lag.
+            dsp.synthesis_frame[i] = (omega * i as f64).sin() * dsp.window[i];
+            dsp.frame[i] = Complex {
+                re: (omega * (i as isize + true_lag) as f64).sin() * dsp.window[i],
+                im: 0.0,
+            };
+        }
+        dsp.correlate_reset_spectra();
+        dsp.synthesis_offset = -0.5 * HOP as f64 - true_lag as f64;
+        let preferred = -0.5 * HOP as f64 - dsp.synthesis_offset;
+        assert!((preferred - true_lag as f64).abs() < 1e-9);
+
+        // Show the previous 1e-3 |offset|-toward-0 policy would miss the peak.
+        let mut zero_biased = 0_isize;
+        let mut best = f64::NEG_INFINITY;
+        let mut found = false;
+        for offset in -(SHIFT_NEG as isize)..=SHIFT_POS as isize {
+            let score = dsp.biased_correlation_score(offset);
+            if !score.is_finite() {
+                continue;
+            }
+            let tie = if found {
+                1e-3 * best.abs().max(score.abs())
+            } else {
+                0.0
+            };
+            if !found
+                || score > best + tie
+                || ((score - best).abs() <= tie && offset.abs() < zero_biased.abs())
+            {
+                best = score;
+                zero_biased = offset;
+                found = true;
+            }
+        }
+        assert_ne!(
+            zero_biased, true_lag,
+            "fixture must expose the 1e-3 zero-lag bias (got {zero_biased})"
+        );
+
+        // target = SHIFT_NEG keeps every lag in [Tl, Th] past absolute start 0.
+        assert_eq!(
+            dsp.find_reset_offset(0, SHIFT_NEG),
+            Some(true_lag),
+            "Kraft argmax must keep the true peak; zero-biased picked {zero_biased}"
+        );
+    }
+
+    #[test]
+    fn low_male_pitch_keeps_drift_inside_kraft_search_skirts() {
+        // Kraft §5: one period should fit the steered search window. Check
+        // 90–110 Hz speech-like tones stay within [Tl, Th] without underrun.
+        for &f0 in &[90.0, 100.0, 110.0] {
+            let mut dsp = PvsOla::new(1.0, false, 1.0);
+            for i in 0..96_000 {
+                let sample = 0.1 * (TAU * f0 * i as f64 / 48_000.0).sin();
+                dsp.push(sample, 1.0, false, 1.0);
+                if i <= LATENCY * 2 {
+                    continue;
+                }
+                assert!(
+                    dsp.synthesis_offset >= -(SHIFT_NEG as f64) - 1.0
+                        && dsp.synthesis_offset <= SHIFT_POS as f64 + 1.0,
+                    "f0={f0} drift {} left [Tl, Th] at sample {i}",
+                    dsp.synthesis_offset
+                );
+                let read = (dsp.read_position + RESAMPLE_RADIUS as f64).ceil() as isize;
+                assert!(
+                    dsp.synthesis_position as isize - read >= 0,
+                    "f0={f0} underrun at sample {i}"
+                );
+            }
+        }
     }
 
     #[test]
