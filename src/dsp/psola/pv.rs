@@ -28,11 +28,16 @@ const CUTOFF_TABLES: usize = 33;
 const CORRELATION_SIZE: usize = 2 * FRAME;
 const RING: usize = 16384;
 const CEPSTRUM_CUTOFF: usize = 48;
-/// Analysis frame + Kraft search skirts + one hop of OLA headroom + resampler.
-/// Temporary Moinet lookahead (formerly ~3k samples) is no longer required.
-pub(crate) const LATENCY: usize = FRAME + SHIFT_NEG + SHIFT_POS + HOP + RESAMPLE_RADIUS;
-const _: () = assert!(LATENCY >= FRAME + SHIFT_NEG + SHIFT_POS + RESAMPLE_RADIUS);
+/// Analysis frame plus ratio=0.5-scaled headroom so the reader stays behind the
+/// full negative Kraft search skirt (`SHIFT_NEG`), one synthesis hop, the
+/// resampler radius, and one extra hop of margin. Temporary Moinet lookahead
+/// is gone; this is still far below the old 4608-sample budget.
+pub(crate) const LATENCY: usize = FRAME + 2 * (SHIFT_NEG + HOP + RESAMPLE_RADIUS) + 2 * HOP;
+const _: () = assert!(LATENCY == 3136);
+const _: () = assert!(LATENCY >= FRAME + 2 * (SHIFT_NEG + HOP + RESAMPLE_RADIUS));
 const _: () = assert!(CORRELATION_SIZE == 2048);
+/// Steady-state Hann^2 COLA weight at 75% overlap (`HOP = FRAME/4`).
+const COLA_WEIGHT: f64 = 1.5;
 
 pub(crate) struct PvsOla {
     fft: Fft,
@@ -252,8 +257,11 @@ impl PvsOla {
 
     #[inline(always)]
     fn refresh_normalized(&mut self, index: usize) {
-        let weight = self.weight[index];
-        self.normalized[index] = if weight > 1e-12 {
+        // Floor the divisor at the steady COLA weight so incomplete startup
+        // overlaps (tiny w^2 at the frame edges) cannot amplify leakage into
+        // huge normalized samples before the overlap sum reaches 1.5.
+        let weight = self.weight[index].max(COLA_WEIGHT);
+        self.normalized[index] = if self.weight[index] > 1e-12 {
             self.output[index] / weight
         } else {
             0.0
@@ -475,6 +483,8 @@ impl PvsOla {
     }
 
     fn biased_correlation_score(&self, lag: isize) -> f64 {
+        // Sine-window bounds already encode ΔT ∈ (Tl, Th) via
+        // kl = ΔT0 - L/2 - ΔT and kh = ΔT0 + L/2 - ΔT (Kraft eqs. 17–18).
         let drift = self.synthesis_offset;
         let drift_target = -0.5 * HOP as f64;
         let length = (SHIFT_NEG + SHIFT_POS) as f64;
@@ -486,6 +496,12 @@ impl PvsOla {
         }
         let index = Self::correlation_lag_index(lag);
         let compensated = self.correlation_output[index].re / self.window_norm[index];
+        // Negative compensated scores would prefer the sine-window edges
+        // (near-zero weight) over the center; reject them so unvoiced/noise
+        // frames postpone instead of jumping to max |Δn|.
+        if compensated <= 0.0 {
+            return f64::NEG_INFINITY;
+        }
         let window = ((lag_f - kl) * PI / length).sin();
         compensated * window
     }
@@ -509,14 +525,8 @@ impl PvsOla {
         };
         self.prepare_reset_frame(input_start);
         self.correlate_reset_spectra();
-        let drift = self.synthesis_offset;
         for offset in -(SHIFT_NEG as isize)..=SHIFT_POS as isize {
             if target as isize + offset < minimum_start as isize {
-                continue;
-            }
-            // Reject candidates that would push cumulated drift outside [Tl, Th].
-            let next_drift = drift + offset as f64;
-            if next_drift < -(SHIFT_NEG as f64) || next_drift > SHIFT_POS as f64 {
                 continue;
             }
             let score = self.biased_correlation_score(offset);
@@ -537,7 +547,7 @@ impl PvsOla {
                 found = true;
             }
         }
-        if !found {
+        if !found || best_score <= 0.0 {
             // Postpone: keep yc and retry on the next frame.
             return false;
         }
@@ -1028,17 +1038,40 @@ mod tests {
 
     #[test]
     fn formant_preservation_clamps_extreme_spectral_gains() {
-        // Log-envelope gains are clamped to ±2 (≈ e^2). Unclamped master peaks
-        // near 1700 on this probe; with the clamp the peak stays ~100.
-        const MAX_ABS: f64 = 200.0;
+        // Log-envelope gains are clamped to ±2 (≈ e^2). With COLA-weight flooring
+        // in refresh_normalized, a 0.1 amplitude probe must stay below unity.
         let mut dsp = PvsOla::new(0.5, true, 1.0);
         for i in 0..16000 {
             let sample = 0.1 * (TAU * 440.0 * i as f64 / 48000.0).sin();
             let out = dsp.push(sample, 0.5, true, 1.0);
             assert!(
-                out.is_finite() && out.abs() < MAX_ABS,
+                out.is_finite() && out.abs() < 1.0,
                 "formant gain exploded at sample {i}: {out}"
             );
         }
+    }
+
+    #[test]
+    fn ratio_half_keeps_negative_kraft_search_ahead_of_the_reader() {
+        let mut dsp = PvsOla::new(0.5, false, 1.0);
+        let mut min_lead = usize::MAX;
+        for i in 0..96_000 {
+            let sample = 0.1 * (TAU * 170.0 * i as f64 / 48000.0).sin();
+            dsp.push(sample, 0.5, false, 1.0);
+            if !dsp.ready() {
+                continue;
+            }
+            let read = (dsp.read_position + RESAMPLE_RADIUS as f64).ceil() as isize;
+            let lead = dsp.synthesis_position as isize - read;
+            assert!(
+                lead >= SHIFT_NEG as isize,
+                "ratio=0.5 underruns Kraft Tl at sample {i}: lead={lead}"
+            );
+            min_lead = min_lead.min(lead as usize);
+        }
+        assert!(
+            min_lead >= SHIFT_NEG,
+            "minimum reader lead {min_lead} < SHIFT_NEG"
+        );
     }
 }
