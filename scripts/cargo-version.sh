@@ -6,6 +6,9 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
 
+# Cargo-compatible / SemVer-ish: MAJOR.MINOR.PATCH with optional pre-release/build.
+semver_re='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)([.-][0-9A-Za-z.-]+)?$'
+
 version=""
 if command -v cargo >/dev/null 2>&1; then
   # Prefer cargo so package resolution matches the built crate.
@@ -30,7 +33,7 @@ if [[ -z "$version" ]]; then
   )"
 fi
 
-if [[ ! "$version" =~ ^[0-9][0-9A-Za-z.+-]*$ ]]; then
+if [[ ! "$version" =~ $semver_re ]]; then
   echo "Cannot determine package version from Cargo.toml (got: ${version:-<empty>})" >&2
   exit 1
 fi

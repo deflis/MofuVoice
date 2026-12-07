@@ -85,17 +85,27 @@ test -f dist/MofuVoice.exe
 test -f dist/LICENSE
 test -f dist/README.md
 test -f "dist/${zip_name}"
-# Reject non-ZIP containers (for example a mis-created tar renamed to .zip).
+# Verify ZIP members and CRC (and reject non-ZIP containers).
 if command -v python3 >/dev/null 2>&1 || command -v python >/dev/null 2>&1; then
   py=python3
   command -v python3 >/dev/null 2>&1 || py=python
-  "$py" - "dist/${zip_name}" <<'PY'
+  "$py" - "dist/${zip_name}" "$include_asio" <<'PY'
 import sys
+import zipfile
 from pathlib import Path
 
 path = Path(sys.argv[1])
-if path.read_bytes()[:2] != b"PK":
-    raise SystemExit(f"{path} is not a ZIP archive")
+include_asio = sys.argv[2] == "1"
+expected = {"MofuVoice.exe", "LICENSE", "README.md"}
+if include_asio:
+    expected.add("LICENSE-GPL-3.0")
+with zipfile.ZipFile(path) as archive:
+    bad = archive.testzip()
+    if bad is not None:
+        raise SystemExit(f"{path} failed CRC check for {bad}")
+    names = set(archive.namelist())
+if names != expected:
+    raise SystemExit(f"{path} members {sorted(names)} != {sorted(expected)}")
 PY
 fi
 if [[ "$include_asio" -eq 1 ]]; then

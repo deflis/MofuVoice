@@ -122,15 +122,15 @@ cargo build --release --locked --no-default-features --lib
   ```
   `dist/` 以下に `MofuVoice_<version>_<arch>.dmg`（中に `README.md`）、`MofuVoice_<version>_<arch>.app.tar.gz`（互換用に `MofuVoice.app.tar.gz` も）、`LICENSE`、`README.md`、`VERSION` を生成し、アドホック署名（`codesign --sign -`）を検証します。
 - **GitHub Actions**:
-  - **Bump version**（`.github/workflows/bump-version.yml`）: `master` 上で手動実行。`patch` / `minor` / `major` / `exact` で `Cargo.toml`・`Cargo.lock`・`Info.plist` を更新し、`Release vX.Y.Z` を commit して `vX.Y.Z` タグを push する
+  - **Bump version**（`.github/workflows/bump-version.yml`）: `master` 上で手動実行。`patch` / `minor` / `major` / `exact` で `Cargo.toml`・`Cargo.lock`・`Info.plist` を更新し、`Release vX.Y.Z` を commit して `vX.Y.Z` タグを `git push --atomic` で push したあと、`GITHUB_TOKEN` では後続 workflow が自動起動しないため **Release をそのタグ ref で `workflow_dispatch`** する
   - **Release**（`.github/workflows/release.yml`）:
-    - `master` への push および手動実行: Windows x64 / macOS arm64 パッケージをワークフローアーティファクトとして出力
-    - `vX.Y.Z` タグの push: 同じ成果物を **[GitHub Releases](https://github.com/deflis/MofuVoice/releases)** に公開（タグの `X.Y.Z` は `Cargo.toml` の `version` と一致必須。ハイフン付きタグは pre-release）
+    - `master` への push および `master` での手動実行: Windows x64 / macOS arm64 パッケージをワークフローアーティファクトとして出力
+    - `vX.Y.Z` タグ（push または Bump version からの dispatch）: 同じ成果物を **[GitHub Releases](https://github.com/deflis/MofuVoice/releases)** に公開（タグの `X.Y.Z` は `Cargo.toml` の `version` と一致必須。ハイフン付きタグは pre-release）
 
 #### タグ付きリリース手順
 
 1. Actions の **Bump version** を `master` で実行し、`patch` / `minor` / `major`（または `exact` + バージョン）を選ぶ
-2. ワークフローが `Cargo.toml` を更新して `vX.Y.Z` タグを push する
+2. ワークフローが `Cargo.toml` を更新して `vX.Y.Z` タグを push し、Release をタグ ref で起動する
 3. Release ワークフローがビルド後、同名の GitHub Release に次を添付する
    - `MofuVoice_<version>_windows-x64.zip`（`README.md` 同梱）
    - `MofuVoice_<version>_arm64.dmg`（`README.md` 同梱）

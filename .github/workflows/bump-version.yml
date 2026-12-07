@@ -1,7 +1,8 @@
 name: Bump version
 
 # Manually bump Cargo.toml (source of truth), commit to master, and push a v* tag.
-# The Release workflow then builds packages and publishes the GitHub Release.
+# GITHUB_TOKEN pushes do not start other workflows, so this job explicitly
+# workflow_dispatch-es Release on the new tag (allowed chaining exception).
 
 on:
   workflow_dispatch:
@@ -24,6 +25,7 @@ on:
 
 permissions:
   contents: write
+  actions: write
 
 concurrency:
   group: bump-version
@@ -44,6 +46,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          ref: master
+
+      - name: Sync to latest master
+        run: |
+          set -euo pipefail
+          git fetch origin master
+          git checkout -B master origin/master
 
       - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
 
@@ -65,15 +74,19 @@ jobs:
           fi
           next="$(bash scripts/bump-version.sh "$target")"
           tag="v${next}"
+          if git ls-remote --tags origin "refs/tags/${tag}" | grep -q .; then
+            echo "Tag ${tag} already exists on origin" >&2
+            exit 1
+          fi
           if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
-            echo "Tag ${tag} already exists" >&2
+            echo "Tag ${tag} already exists locally" >&2
             exit 1
           fi
           echo "version=${next}" >> "$GITHUB_OUTPUT"
           echo "tag=${tag}" >> "$GITHUB_OUTPUT"
           echo "Bumped to ${next}"
 
-      - name: Commit, tag, and push
+      - name: Commit, tag, and push atomically
         env:
           VERSION: ${{ steps.bump.outputs.version }}
           TAG: ${{ steps.bump.outputs.tag }}
@@ -84,5 +97,14 @@ jobs:
           git add Cargo.toml Cargo.lock Info.plist
           git commit -m "Release ${TAG}"
           git tag -a "$TAG" -m "Release ${TAG}"
-          git push origin "HEAD:master"
-          git push origin "$TAG"
+          git push --atomic origin "HEAD:master" "refs/tags/${TAG}"
+
+      - name: Dispatch Release workflow on the new tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.bump.outputs.tag }}
+        run: |
+          set -euo pipefail
+          # workflow_dispatch is one of the events that may be chained from GITHUB_TOKEN.
+          gh workflow run release.yml --repo "${GITHUB_REPOSITORY}" --ref "$TAG"
+          echo "Dispatched Release for ${TAG}"
