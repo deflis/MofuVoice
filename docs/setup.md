@@ -15,10 +15,10 @@
 
 ### アプリの入手方法
 
-配布ビルドは **[GitHub Releases](https://github.com/deflis/MofuVoice/releases)** から入手してください（`vX.Y.Z` タグの push で自動公開）。公開前の最新 `master` を試す場合は、GitHub にログインした状態で Actions の **[Release ワークフロー](https://github.com/deflis/MofuVoice/actions/workflows/release.yml)** の最新成功実行から Artifacts を取得できます（Artifacts には有効期限があります）。どちらも無い場合は **[DEVELOPMENT.md のビルド手順](../DEVELOPMENT.md#2-ビルド環境の構築とビルド手順)** からソースビルドしてください。
+配布ビルドは **[GitHub Releases](https://github.com/deflis/MofuVoice/releases)** から入手してください（Actions の **Bump version** ワークフローが `Cargo.toml` のバージョンを更新して `v*` タグを押し、Release ワークフローが配布物を公開します）。ZIP / DMG には導入手順の `README.md` も同梱されています。公開前の最新 `master` を試す場合は、GitHub にログインした状態で Actions の **[Release ワークフロー](https://github.com/deflis/MofuVoice/actions/workflows/release.yml)** の最新成功実行から Artifacts を取得できます（Artifacts には有効期限があります）。どちらも無い場合は **[DEVELOPMENT.md のビルド手順](../DEVELOPMENT.md#2-ビルド環境の構築とビルド手順)** からソースビルドしてください。
 
-- **Windows（x64）**: `MofuVoice_<version>_windows-x64.zip` を展開し、`MofuVoice.exe` を書き込み可能なフォルダ（`Program Files` 以外）に配置します。
-- **macOS（Apple Silicon / arm64）**: `MofuVoice_<version>_arm64.dmg`、または `MofuVoice_<version>_arm64.app.tar.gz` から `MofuVoice.app` を取り出します。アドホック署名のため、初回起動時に Gatekeeper の確認が出た場合はシステム設定「プライバシーとセキュリティ」から許可して開いてください。
+- **Windows（x64）**: `MofuVoice_<version>_windows-x64.zip` を展開し、同梱の `README.md` に従って `MofuVoice.exe` を書き込み可能なフォルダ（`Program Files` 以外）に配置します。
+- **macOS（Apple Silicon / arm64）**: `MofuVoice_<version>_arm64.dmg`、または `MofuVoice_<version>_arm64.app.tar.gz` から `MofuVoice.app` を取り出します（DMG 内にも `README.md` があります）。アドホック署名のため、初回起動時に Gatekeeper の確認が出た場合はシステム設定「プライバシーとセキュリティ」から許可して開いてください。
 - **Linux（参考対応）**: 配布物がないため **[DEVELOPMENT.md のビルド手順](../DEVELOPMENT.md#2-ビルド環境の構築とビルド手順)** からソースビルドしてください（グローバルホットキーは X11 のみ対応）。
 
 ---

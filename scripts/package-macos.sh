@@ -8,11 +8,14 @@ app="$root/target/release/bundle/macos/MofuVoice.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" dist
 cp target/release/MofuVoice "$app/Contents/MacOS/MofuVoice"
-version="$(cargo pkgid --offline | sed 's/.*#\([^@]*@\)\{0,1\}//')"
-if [[ ! "$version" =~ ^[0-9][0-9A-Za-z.+-]*$ ]]; then
-  echo "Cannot determine package version: $version" >&2
+version="$("$root/scripts/cargo-version.sh")"
+readme_src="$root/resources/distribution-readme.md"
+if [[ ! -f "$readme_src" ]]; then
+  echo "Missing $readme_src" >&2
   exit 1
 fi
+printf '%s\n' "$version" >dist/VERSION
+cp "$readme_src" dist/README.md
 
 iconset_root=""
 stage=""
@@ -44,15 +47,18 @@ stage="$(mktemp -d)"
 mount="$(mktemp -d)"
 ditto "$app" "$stage/MofuVoice.app"
 ln -s /Applications "$stage/Applications"
+cp "$readme_src" "$stage/README.md"
 arch="$(uname -m)"
 dmg="dist/MofuVoice_${version}_${arch}.dmg"
 hdiutil create -volname MofuVoice -srcfolder "$stage" -ov -format UDZO "$dmg"
 hdiutil attach "$dmg" -readonly -nobrowse -mountpoint "$mount"
 test -x "$mount/MofuVoice.app/Contents/MacOS/MofuVoice"
 test -L "$mount/Applications"
+test -f "$mount/README.md"
 codesign --verify --deep --strict "$mount/MofuVoice.app"
 hdiutil detach "$mount"
 tar -czf "dist/MofuVoice_${version}_${arch}.app.tar.gz" -C "$(dirname "$app")" MofuVoice.app
 # Keep a stable alias for local workflows that still expect the unversioned name.
 cp "dist/MofuVoice_${version}_${arch}.app.tar.gz" dist/MofuVoice.app.tar.gz
 cp LICENSE dist/
+test -f dist/README.md

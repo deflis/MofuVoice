@@ -23,18 +23,21 @@ case "$include_asio" in
     ;;
 esac
 
-version="$(cargo pkgid --offline | sed 's/.*#\([^@]*@\)\{0,1\}//')"
-if [[ ! "$version" =~ ^[0-9][0-9A-Za-z.+-]*$ ]]; then
-  echo "Cannot determine package version: $version" >&2
+version="$("$root/scripts/cargo-version.sh")"
+readme_src="$root/resources/distribution-readme.md"
+if [[ ! -f "$readme_src" ]]; then
+  echo "Missing $readme_src" >&2
   exit 1
 fi
 
 mkdir -p dist
+printf '%s\n' "$version" >dist/VERSION
 cp "$exe" dist/
 cp LICENSE dist/
+cp "$readme_src" dist/README.md
 rm -f dist/LICENSE-GPL-3.0
 
-zip_members=(MofuVoice.exe LICENSE)
+zip_members=(MofuVoice.exe LICENSE README.md)
 if [[ "$include_asio" -eq 1 ]]; then
   if [[ ! -f LICENSE-GPL-3.0 ]]; then
     echo "Missing LICENSE-GPL-3.0 required for ASIO-enabled packages" >&2
@@ -80,6 +83,7 @@ fi
 
 test -f dist/MofuVoice.exe
 test -f dist/LICENSE
+test -f dist/README.md
 test -f "dist/${zip_name}"
 # Reject non-ZIP containers (for example a mis-created tar renamed to .zip).
 if command -v python3 >/dev/null 2>&1 || command -v python >/dev/null 2>&1; then

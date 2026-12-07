@@ -1,7 +1,7 @@
 name: Release
 
 # - master / workflow_dispatch: portable GUI packages as workflow artifacts
-# - tag v*: same packages published to a GitHub Release
+# - tag v* (normally created by Bump version workflow): publish GitHub Release
 
 on:
   push:
@@ -36,6 +36,24 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
+
+      - name: Verify tag matches Cargo.toml version
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          expected="${tag#v}"
+          if [[ "$tag" != "v${expected}" ]]; then
+            echo "Tag must look like vX.Y.Z (got: $tag)" >&2
+            exit 1
+          fi
+          actual="$(bash scripts/cargo-version.sh)"
+          if [[ "$actual" != "$expected" ]]; then
+            echo "Tag version ($expected) does not match Cargo.toml ($actual)" >&2
+            exit 1
+          fi
+          echo "Building release assets for Cargo version $actual"
 
       - name: Cache LLVM
         if: matrix.setup_llvm
@@ -82,20 +100,16 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Verify tag matches Cargo.toml version
+      - name: Resolve Cargo.toml version
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME}"
           expected="${tag#v}"
-          if [[ "$tag" != "v${expected}" || ! "$expected" =~ ^[0-9][0-9A-Za-z.+-]*$ ]]; then
+          if [[ "$tag" != "v${expected}" ]]; then
             echo "Tag must look like vX.Y.Z (got: $tag)" >&2
             exit 1
           fi
-          actual="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
-          if [[ -z "$actual" ]]; then
-            echo "Could not read version from Cargo.toml" >&2
-            exit 1
-          fi
+          actual="$(bash scripts/cargo-version.sh)"
           if [[ "$actual" != "$expected" ]]; then
             echo "Tag version ($expected) does not match Cargo.toml ($actual)" >&2
             exit 1
@@ -123,11 +137,20 @@ jobs:
             fi
             cp "$path" release-assets/
           done
+          # Sanity-check that each artifact was packaged from the same Cargo version.
+          for platform in windows-x64 macos-arm64; do
+            artifact_version="$(tr -d '[:space:]' < "artifacts/${platform}/VERSION")"
+            if [[ "$artifact_version" != "$VERSION" ]]; then
+              echo "${platform} VERSION ($artifact_version) != Cargo version ($VERSION)" >&2
+              exit 1
+            fi
+          done
           ls -la release-assets
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
+          name: ${{ env.VERSION }}
           files: release-assets/*
           generate_release_notes: true
           fail_on_unmatched_files: true
