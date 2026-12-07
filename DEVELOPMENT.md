@@ -125,7 +125,7 @@ cargo build --release --locked --no-default-features --lib
   - **Bump version**（`.github/workflows/bump-version.yml`）: `master` 上で手動実行。`patch` / `minor` / `major` / `exact` で `Cargo.toml`・`Cargo.lock`・`Info.plist` を更新し、`Release vX.Y.Z` を commit して `vX.Y.Z` タグを `git push --atomic` で push したあと、`GITHUB_TOKEN` では後続 workflow が自動起動しないため **Release をそのタグ ref で `workflow_dispatch`** する
   - **Release**（`.github/workflows/release.yml`）:
     - `master` への push および `master` での手動実行: Windows x64 / macOS arm64 パッケージをワークフローアーティファクトとして出力
-    - `vX.Y.Z` タグ（push または Bump version からの dispatch）: 同じ成果物を **[GitHub Releases](https://github.com/deflis/MofuVoice/releases)** に公開（タグの `X.Y.Z` は `Cargo.toml` の `version` と一致必須。ハイフン付きタグは pre-release）
+    - `vX.Y.Z` タグ（push または Bump version からの dispatch）: 同じ成果物を **[GitHub Releases](https://github.com/deflis/MofuVoice/releases)** に公開（タグの `X.Y.Z` は `Cargo.toml` の `version` と一致必須。`-pre` 付きは pre-release。`+build` メタデータだけでは正式版のまま）
 
 #### タグ付きリリース手順
 

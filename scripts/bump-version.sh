@@ -68,6 +68,24 @@ if [[ ! "$plist_version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ 
   exit 1
 fi
 
+# Reject numeric SemVer identifiers with leading zeros (e.g. -01) before writing files.
+python3 - "$next" <<'PY'
+import re
+import sys
+
+version = sys.argv[1]
+core_and_pre, _, build = version.partition("+")
+core, _, pre = core_and_pre.partition("-")
+for label, part in (("core", core), ("pre-release", pre), ("build", build)):
+    if not part:
+        continue
+    for ident in part.split("."):
+        if ident.isdigit() and (len(ident) > 1 and ident.startswith("0")):
+            raise SystemExit(f"Invalid {label} numeric identifier with leading zero: {ident}")
+        if not re.fullmatch(r"[0-9A-Za-z-]+", ident):
+            raise SystemExit(f"Invalid {label} identifier: {ident}")
+PY
+
 python3 - "$current" "$next" "$plist_version" <<'PY'
 import pathlib
 import re
