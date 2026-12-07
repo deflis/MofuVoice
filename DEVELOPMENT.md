@@ -136,6 +136,12 @@ cargo build --release --locked --no-default-features --lib
    - `MofuVoice_<version>_arm64.dmg`（`README.md` 同梱）
    - `MofuVoice_<version>_arm64.app.tar.gz`
 
+タグ push 後に Release の `workflow_dispatch` だけ失敗した場合は、**Bump version を再実行せず**次で復旧する。
+
+```bash
+gh workflow run release.yml --ref vX.Y.Z
+```
+
 ---
 
 ## 3. 開発ワークフロー・テスト・ベンチマーク
