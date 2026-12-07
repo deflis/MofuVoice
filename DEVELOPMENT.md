@@ -114,14 +114,25 @@ cargo build --release --locked --no-default-features --lib
   cargo build --release --features desktop --locked --bin MofuVoice
   bash scripts/package-windows.sh
   ```
-  `dist/` に `MofuVoice.exe`、`LICENSE`（MIT）、`LICENSE-GPL-3.0`（ASIO SDK の GPLv3 条件）を配置します。ASIO なしビルドをパッケージする場合は `MOFU_PACKAGE_ASIO=0 bash scripts/package-windows.sh` とし、`LICENSE-GPL-3.0` は同梱しません。
+  `dist/` に `MofuVoice.exe`、`LICENSE`（MIT）、`LICENSE-GPL-3.0`（ASIO SDK の GPLv3 条件）、および GitHub Release 用の `MofuVoice_<version>_windows-x64.zip` を配置します。ASIO なしビルドをパッケージする場合は `MOFU_PACKAGE_ASIO=0 bash scripts/package-windows.sh` とし、`LICENSE-GPL-3.0` は同梱しません。
 - **macOS パッケージング**:
   ```bash
   cargo build --release --features desktop --locked --bin MofuVoice
   bash scripts/package-macos.sh
   ```
-  `dist/` 以下に `MofuVoice_<version>_<arch>.dmg`、`MofuVoice.app.tar.gz`、`LICENSE` を生成し、アドホック署名（`codesign --sign -`）を検証します。
-- **GitHub Actions（`.github/workflows/release.yml`）**: `master` への push および手動実行で、Windows x64 ポータブル（`MofuVoice.exe` + `LICENSE` + `LICENSE-GPL-3.0`）と macOS arm64 パッケージをワークフローアーティファクトとして出力します。
+  `dist/` 以下に `MofuVoice_<version>_<arch>.dmg`、`MofuVoice_<version>_<arch>.app.tar.gz`（互換用に `MofuVoice.app.tar.gz` も）、`LICENSE` を生成し、アドホック署名（`codesign --sign -`）を検証します。
+- **GitHub Actions（`.github/workflows/release.yml`）**:
+  - `master` への push および手動実行: Windows x64 / macOS arm64 パッケージをワークフローアーティファクトとして出力
+  - `vX.Y.Z` タグの push: 同じ成果物を **[GitHub Releases](https://github.com/deflis/MofuVoice/releases)** に公開（タグの `X.Y.Z` は `Cargo.toml` の `version` と一致必須。ハイフン付きタグは pre-release）
+
+#### タグ付きリリース手順
+
+1. `Cargo.toml` の `version` を上げて commit / merge する（例: `0.1.0`）
+2. そのコミットに `v` 付きタグを付けて push する（例: `git tag v0.1.0 && git push origin v0.1.0`）
+3. Release ワークフローがビルド後、同名の GitHub Release に次を添付する
+   - `MofuVoice_<version>_windows-x64.zip`
+   - `MofuVoice_<version>_arm64.dmg`
+   - `MofuVoice_<version>_arm64.app.tar.gz`
 
 ---
 

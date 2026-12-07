@@ -9,7 +9,10 @@ rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" dist
 cp target/release/MofuVoice "$app/Contents/MacOS/MofuVoice"
 version="$(cargo pkgid --offline | sed 's/.*#\([^@]*@\)\{0,1\}//')"
-case "$version" in *[!0-9.]*|'') echo "Cannot determine package version: $version" >&2; exit 1;; esac
+if [[ ! "$version" =~ ^[0-9][0-9A-Za-z.+-]*$ ]]; then
+  echo "Cannot determine package version: $version" >&2
+  exit 1
+fi
 
 iconset_root=""
 stage=""
@@ -49,5 +52,7 @@ test -x "$mount/MofuVoice.app/Contents/MacOS/MofuVoice"
 test -L "$mount/Applications"
 codesign --verify --deep --strict "$mount/MofuVoice.app"
 hdiutil detach "$mount"
-tar -czf dist/MofuVoice.app.tar.gz -C "$(dirname "$app")" MofuVoice.app
+tar -czf "dist/MofuVoice_${version}_${arch}.app.tar.gz" -C "$(dirname "$app")" MofuVoice.app
+# Keep a stable alias for local workflows that still expect the unversioned name.
+cp "dist/MofuVoice_${version}_${arch}.app.tar.gz" dist/MofuVoice.app.tar.gz
 cp LICENSE dist/
