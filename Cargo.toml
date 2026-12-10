@@ -22,7 +22,8 @@ path = "src/bin/mofu_eval.rs"
 [features]
 default = ["cpal-backend", "asio"]
 cpal-backend = ["dep:cpal"]
-asio = ["dep:asio-sys"]
+# Direct ASIO duplex (`src/asio.rs`) plus CPAL's optional ASIO host on Windows.
+asio = ["dep:asio-sys", "cpal?/asio"]
 desktop = ["dep:gpui-kit", "dep:serde_json", "dep:sys-locale", "dep:image", "dep:embed-resource", "dep:global-hotkey"]
 desktop-tests = ["desktop", "gpui-kit/test-support"]
 
@@ -39,6 +40,10 @@ windows = { version = "0.62", features = [
     "Win32_System_Com",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+# Keep a single `links = "asio"` crate when CPAL's asio feature pulls asio-sys.
+[patch.crates-io]
+asio-sys = { path = "vendor/asio-sys" }
 
 [profile.release]
 lto = "thin"

@@ -15,8 +15,8 @@
 - **言語 / ツールチェーン**: Rust 2021（`mise.toml` 指定: Rust `1.99.1`、`rustfmt`・`clippy`）
 - **GUI**: `gpui-kit` `=0.11.0`（Rust ネイティブ GUI。WebView・Node.js 不要）
 - **音声 I/O バックエンド**:
-  - `cpal` `0.18`（クロスプラットフォーム: Windows WASAPI / macOS CoreAudio / Linux ALSA）
-  - `asio-sys` `=0.4.0`（Windows 向け直接 ASIO）
+  - `cpal` `0.18`（クロスプラットフォーム: Windows WASAPI / macOS CoreAudio / Linux ALSA。`asio` フィーチャー有効時は Windows で CPAL の ASIO ホストも利用）
+  - `asio-sys` `=0.4.0`（`vendor/asio-sys`。Windows 向け直接 ASIO duplex と、CPAL `asio` フィーチャー共用。`[patch.crates-io]` で一本化）
 - **ホットキー**: `global-hotkey` `0.7`（`Ctrl+Shift+M` のグローバルミュート。Linux は X11 のみ対応）
 - **DSP 実装方針**: ピッチ・フォルマント変換、FFT、EQ、ゲート、コンプレッサー、リミッター、ディエッサー、反響低減、リバーブ、リサンプリングはすべて外部 DSP ライブラリを使わず本リポジトリ内で実装・検証しています。
 
@@ -29,7 +29,7 @@
 | `mofu-eval`（`src/bin/mofu_eval.rs`） | オフライン評価用レンダリング・計測 CLI（`evaluation/scripts/evaluate.py` から使用） |
 | `default` | `["cpal-backend", "asio"]` |
 | `cpal-backend` | CPAL 音声バックエンドを有効化 |
-| `asio` | Windows 向け ASIO 音声バックエンドを有効化（`cfg(windows)`） |
+| `asio` | Windows 向け直接 ASIO duplex（`src/asio.rs`）と CPAL の ASIO ホスト（`cpal?/asio`）を有効化（`cfg(windows)`） |
 | `desktop` | GPUI Kit ベースのデスクトップ GUI を有効化 |
 | `desktop-tests` | `desktop` + `gpui-kit/test-support`（GUI ヘッドレス操作テスト用） |
 
