@@ -1,5 +1,6 @@
 """Render and score the manifest corpus using one MofuVoice pitch algorithm."""
 import argparse
+from collections import namedtuple
 from contextlib import contextmanager
 from datetime import datetime
 import errno
@@ -40,14 +41,38 @@ if find_spec("pesq") is None:
 else:
     from pesq import pesq
 
-SHIFTS = (4, -4, 12)
-ROUND_TRIPS = (4, 12)
+Scenario = namedtuple("Scenario", ("id", "pitch", "formant"))
+
+# Fixed male-to-female beginner scenarios for the Matsukaze corpus.
+SCENARIOS = (
+    Scenario("p7f3", 7, 3),
+    Scenario("p10f5", 10, 5),
+    Scenario("p12f4", 12, 4),
+    Scenario("p12f0", 12, 0),
+)
+# Pitch-0 formant-only checks added by --measure-formants.
+FORMANT_ONLY_SCENARIOS = (
+    Scenario("p0f3", 0, 3),
+    Scenario("p0f5", 0, 5),
+)
+# Downward F0 regression stays on the synthetic control, not the speech corpus.
+CONTROL_DOWN = Scenario("m4f0", -4, 0)
+ALL_KNOWN_SCENARIOS = {scenario.id: scenario for scenario in (*SCENARIOS, *FORMANT_ONLY_SCENARIOS, CONTROL_DOWN)}
+
 BLOCKS = (128, 512)
 EDGE = RATE // 10
 DEFAULT_TOOLS = EVALUATION / "out" / "tools"
 UTMOS_REVISION = "ed25eacbfa42b99156c36ebec67a733b5dbb9b79"
 UTMOS_CHECKPOINT = "utmos22_strong_step7459_v1.pt"
 UTMOS_SHA256 = "38aa51ab79e2a4e09a1449758a4b37e9cbb2e8235a49662a732d33a9ba1e9bff"
+
+
+def speech_scenarios(measure_formants):
+    return (*SCENARIOS, *FORMANT_ONLY_SCENARIOS) if measure_formants else SCENARIOS
+
+
+def control_scenarios(measure_formants):
+    return (*speech_scenarios(measure_formants), CONTROL_DOWN)
 
 
 def command(*args, input_bytes=None):
@@ -227,9 +252,9 @@ def resolve_tools(run, tools_dir, rebuild, snapshot):
         return record_tools(run, tools_dir, reused, snapshot)
 
 
-def processing_probe(tool, cli, payload, block, run, shift):
+def processing_probe(tool, cli, payload, block, run, scenario):
     log = command(tool, "probe", block, *cli, input_bytes=payload)
-    (run / f"probe_{shift:+d}_{block}.csv").write_text(log, encoding="utf-8")
+    (run / f"probe_{scenario.id}_{block}.csv").write_text(log, encoding="utf-8")
     latency = None
     impulses, durations = [], []
     for line in log.splitlines():
@@ -243,7 +268,7 @@ def processing_probe(tool, cli, payload, block, run, shift):
         elif kind == "block":
             durations.append(int(fields[1]) / 1000)
     if latency is None or not durations or len(impulses) != 8:
-        raise ValueError(f"Incomplete probe output for shift {shift}, block {block}")
+        raise ValueError(f"Incomplete probe output for scenario {scenario.id}, block {block}")
     budget_us = block * 1e6 / RATE
     return {"block": block, "declared_samples": latency, "impulses": impulses,
             "n": len(durations), "mean_us": float(np.mean(durations)),
@@ -465,9 +490,13 @@ def require_current_results(results, label):
     environment = results["environment"]
     if "source_changes_sha256" not in environment:
         raise ValueError(f"{label} lacks source_changes_sha256. {RERUN}")
+    if "scenarios" not in results:
+        raise ValueError(f"{label} lacks scenarios. {RERUN}")
     corpus_identity(environment, label)
     for section in ("clips", "round_trips"):
         for row in results[section]:
+            if "scenario" not in row or "formant_shift" not in row:
+                raise ValueError(f"{label}: {row.get('audio', section)} lacks scenario fields. {RERUN}")
             if "output_pcm_sha256" not in row:
                 raise ValueError(f"{label}: {row['audio']} lacks output_pcm_sha256. {RERUN}")
     for row in results["round_trips"]:
@@ -504,8 +533,8 @@ def evaluation_parser():
     parser.add_argument("algorithm", nargs="?", help="Value accepted by --pitch-algorithm")
     parser.add_argument("--output", type=Path, help="New run directory")
     parser.add_argument("--corpus-dir", type=Path, help="Directory of mono 48 kHz PCM16 WAV files")
-    parser.add_argument("--formant-shift", type=float, default=0)
-    parser.add_argument("--measure-formants", action="store_true", help="Measure F1–F3 and include pitch 0")
+    parser.add_argument("--measure-formants", action="store_true",
+                        help="Measure F1–F3 and add pitch-0 formant-only scenarios")
     parser.add_argument("--formant-ceiling", type=float, default=DEFAULT_CEILING,
                         help=f"Shared Praat formant ceiling in Hz (default: {DEFAULT_CEILING})")
     parser.add_argument("--utmos", action="store_true")
@@ -540,15 +569,10 @@ def main():
     reserved = {"--pitch", "--pitch-algorithm", "--formant-shift"}
     if any(value in reserved for value in args.dsp_args):
         parser.error(f"Specify these settings via evaluate.py rather than --dsp-args: {sorted(reserved)}")
-    if not -12 <= args.formant_shift <= 12:
-        parser.error("--formant-shift must be between -12 and +12 semitones")
-    shifts = SHIFTS
-    round_shifts = ROUND_TRIPS
-    if args.measure_formants:
-        if not MIN_CEILING <= args.formant_ceiling <= MAX_CEILING:
-            parser.error(f"--formant-ceiling must be between {MIN_CEILING} and {MAX_CEILING} Hz")
-        shifts = (0, *SHIFTS)
-        round_shifts = (0, *ROUND_TRIPS)
+    scenarios = speech_scenarios(args.measure_formants)
+    controls = control_scenarios(args.measure_formants)
+    if args.measure_formants and not MIN_CEILING <= args.formant_ceiling <= MAX_CEILING:
+        parser.error(f"--formant-ceiling must be between {MIN_CEILING} and {MAX_CEILING} Hz")
     corpus, corpus_metadata = load_corpus(args.corpus_dir)
     utmos = load_utmos() if args.utmos else None
     run = args.output.resolve()
@@ -575,11 +599,11 @@ def main():
     }
     print("Benchmarking 128/512-sample blocks and impulses", flush=True)
     probes = {}
-    for shift in shifts:
-        cli = ["--pitch-algorithm", args.algorithm, "--pitch", str(shift),
-               "--formant-shift", str(args.formant_shift), *args.dsp_args]
-        probes[shift] = [processing_probe(tool, cli, payload, block, run, shift) for block in BLOCKS]
-        if len({row["declared_samples"] for row in probes[shift]}) != 1:
+    for scenario in scenarios:
+        cli = ["--pitch-algorithm", args.algorithm, "--pitch", str(scenario.pitch),
+               "--formant-shift", str(scenario.formant), *args.dsp_args]
+        probes[scenario.id] = [processing_probe(tool, cli, payload, block, run, scenario) for block in BLOCKS]
+        if len({row["declared_samples"] for row in probes[scenario.id]}) != 1:
             raise ValueError("Block-size dependent declared latency")
 
     print("Rendering and scoring speech and a harmonic control", flush=True)
@@ -595,17 +619,20 @@ def main():
     if abs(np.median(control_ref[1][control_ref[1] > 0]) - 160) > 1 or dry_control["rmse_cents"] != 0 or dry_lsd != 0:
         raise RuntimeError("Dry analysis control failed")
     checks = {}
-    for shift in shifts:
-        path, metadata = render(tool, control, run / "control" / f"{shift:+d}",
-                                args, shift, args.formant_shift)
-        generated = t * (160 * 2 ** (shift / 12))
+    for scenario in controls:
+        path, metadata = render(tool, control, run / "control" / scenario.id,
+                                args, scenario.pitch, scenario.formant)
+        generated = t * (160 * 2 ** (scenario.pitch / 12))
         known = sum(np.sin(2 * np.pi * h * generated) / h for h in range(1, 7)) * 0.2
-        expected = ratio_errors(control_ref, known, shift)
+        expected = ratio_errors(control_ref, known, scenario.pitch)
         if expected["both_voiced"] < 0.95 * expected["ref_voiced"] or expected["rmse_cents"] is None or expected["rmse_cents"] > 5:
-            raise RuntimeError(f"F0 estimator failed independent {shift:+d} synthetic control: {expected}")
-        checks[shift] = {"known_target": expected,
-                         "rendered": ratio_errors(control_ref, pcm_float(read_scored_pcm(path, metadata)), shift),
-                         **metadata}
+            raise RuntimeError(f"F0 estimator failed independent {scenario.id} synthetic control: {expected}")
+        checks[scenario.id] = {
+            "scenario": scenario.id, "shift": scenario.pitch, "formant_shift": scenario.formant,
+            "known_target": expected,
+            "rendered": ratio_errors(control_ref, pcm_float(read_scored_pcm(path, metadata)), scenario.pitch),
+            **metadata,
+        }
 
     clips, rounds = [], []
     for clip in corpus:
@@ -616,39 +643,41 @@ def main():
             voiced = (reference[1] >= 60) & (reference[1] <= 650)
             formants = FormantScorer(original, reference[0][voiced], args.formant_ceiling)
         base = {"name": clip.source.name, "corpus": clip.group}
-        for shift in shifts:
-            path, metadata = render(tool, source, run / "single" / f"{shift:+d}" / source.stem,
-                                    args, shift, args.formant_shift)
-            if metadata["trim_samples"] != probes[shift][0]["declared_samples"]:
+        for scenario in scenarios:
+            path, metadata = render(tool, source, run / "single" / scenario.id / source.stem,
+                                    args, scenario.pitch, scenario.formant)
+            if metadata["trim_samples"] != probes[scenario.id][0]["declared_samples"]:
                 raise ValueError(f"Probe and renderer latency differ for {path}")
             processed = pcm_float(read_scored_pcm(path, metadata))
             output_pitch = aligned_pitch(reference, processed)
-            single = {**base, "shift": shift, "audio": path.relative_to(run).as_posix(),
-                      **metadata, **pitch_errors(reference[1], output_pitch, len(processed), shift)}
+            single = {**base, "scenario": scenario.id, "shift": scenario.pitch,
+                      "formant_shift": scenario.formant, "audio": path.relative_to(run).as_posix(),
+                      **metadata, **pitch_errors(reference[1], output_pitch, len(processed), scenario.pitch)}
             if args.measure_formants:
-                single["formants"] = formants.score(processed, output_pitch[voiced] > 0, args.formant_shift)
+                single["formants"] = formants.score(processed, output_pitch[voiced] > 0, scenario.formant)
             clips.append(single)
-            if shift in round_shifts:
-                back, second = render(tool, path, run / "roundtrip" / f"{shift:+d}" / source.stem,
-                                      args, -shift, -args.formant_shift)
-                returned = pcm_float(read_scored_pcm(back, second))
-                round_score = {**base, "k": shift, "audio": back.relative_to(run).as_posix(),
-                               "first_trim_samples": metadata["trim_samples"], **second,
-                               **round_trip(original, returned)}
-                if args.measure_formants:
-                    round_score["formants"] = formants.score(returned, aligned_pitch(reference, returned)[voiced] > 0, 0)
-                rounds.append(round_score)
+            back, second = render(tool, path, run / "roundtrip" / scenario.id / source.stem,
+                                  args, -scenario.pitch, -scenario.formant)
+            returned = pcm_float(read_scored_pcm(back, second))
+            round_score = {**base, "scenario": scenario.id, "shift": scenario.pitch,
+                           "formant_shift": scenario.formant, "audio": back.relative_to(run).as_posix(),
+                           "first_trim_samples": metadata["trim_samples"], **second,
+                           **round_trip(original, returned)}
+            if args.measure_formants:
+                round_score["formants"] = formants.score(returned, aligned_pitch(reference, returned)[voiced] > 0, 0)
+            rounds.append(round_score)
 
     print("Scoring STOI and the enabled UTMOS/PESQ metrics", flush=True)
     missing = extra_metrics(run, clips, rounds, utmos, sources)
     if tools_stamp() != snapshot:
         raise RuntimeError("Evaluation source changed during the run")
-    results = {"environment": environment, "algorithm": args.algorithm, "probes": probes,
-               "clips": clips, "round_trips": rounds, "harmonic_control": checks,
+    results = {"environment": environment, "algorithm": args.algorithm, "scenarios": [
+                   {"id": scenario.id, "pitch": scenario.pitch, "formant": scenario.formant}
+                   for scenario in scenarios
+               ], "probes": probes, "clips": clips, "round_trips": rounds, "harmonic_control": checks,
                "dry_control": {"f0": dry_control, "lsd_db": dry_lsd}, "optional_status": missing}
     if args.measure_formants:
-        results["formant_evaluation"] = {"target_semitones": args.formant_shift,
-                                         "ceiling_hz": args.formant_ceiling}
+        results["formant_evaluation"] = {"ceiling_hz": args.formant_ceiling}
     (run / "results.json").write_text(json.dumps(results, ensure_ascii=False, allow_nan=False, indent=2) + "\n",
                                       encoding="utf-8")
     print(f"Wrote {run / 'results.json'}", flush=True)

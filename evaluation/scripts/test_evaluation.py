@@ -46,20 +46,24 @@ F0_ROW = {"samples": 100, "frames": 10, "ref_voiced": 8, "both_voiced": 8, "out_
 def results_fixture():
     return {
         "algorithm": "phase-locked",
+        "scenarios": [{"id": "p7f3", "pitch": 7, "formant": 3}],
         "environment": {"git": "abc", "source_changes_sha256": "src", "manifest_entries_sha256": "rows",
                         "cargo_lock_sha256": "lock", "rustc": "rustc 1", "cargo": "cargo 1", "python": "3.14",
                         "packages": {}, "tracked_changes": "", "argv": ["phase-locked", "--output", "out"]},
-        "clips": [{"name": "a.wav", "corpus": "ITA", "shift": 4, "audio": "single/+4/a/processed.wav",
-                   "trim_samples": 512, "full_scale": 0, "output_pcm_sha256": "x", **F0_ROW}],
-        "round_trips": [{"name": "a.wav", "corpus": "ITA", "k": 4, "audio": "roundtrip/+4/a/processed.wav",
-                         "samples": 100, "trim_samples": 512, "first_trim_samples": 512, "active_lsd_frames": 5,
-                         "full_scale": 0, "output_pcm_sha256": "y", "lsd_db": 1.0, "lsd_to_8khz_db": 1.0,
+        "clips": [{"name": "a.wav", "corpus": "ITA", "scenario": "p7f3", "shift": 7, "formant_shift": 3,
+                   "audio": "single/p7f3/a/processed.wav", "trim_samples": 512, "full_scale": 0,
+                   "output_pcm_sha256": "x", **F0_ROW}],
+        "round_trips": [{"name": "a.wav", "corpus": "ITA", "scenario": "p7f3", "shift": 7, "formant_shift": 3,
+                         "audio": "roundtrip/p7f3/a/processed.wav", "samples": 100, "trim_samples": 512,
+                         "first_trim_samples": 512, "active_lsd_frames": 5, "full_scale": 0,
+                         "output_pcm_sha256": "y", "lsd_db": 1.0, "lsd_to_8khz_db": 1.0,
                          "snr_db": 2.0, "si_sdr_db": 3.0, "stoi": 0.9}],
-        "harmonic_control": {"4": {"known_target": F0_ROW, "rendered": F0_ROW, "samples": 100,
-                                   "trim_samples": 512, "full_scale": 0, "output_pcm_sha256": "z"}},
+        "harmonic_control": {"p7f3": {"scenario": "p7f3", "shift": 7, "formant_shift": 3,
+                                      "known_target": F0_ROW, "rendered": F0_ROW, "samples": 100,
+                                      "trim_samples": 512, "full_scale": 0, "output_pcm_sha256": "z"}},
         "dry_control": {"f0": F0_ROW, "lsd_db": 0.0},
-        "probes": {"4": [{"block": 128, "n": 10, "declared_samples": 512,
-                          "impulses": [{"offset": 0, "peak": 512, "onset": 500}]}]},
+        "probes": {"p7f3": [{"block": 128, "n": 10, "declared_samples": 512,
+                             "impulses": [{"offset": 0, "peak": 512, "onset": 500}]}]},
     }
 
 
@@ -72,16 +76,23 @@ def listening_corpus(root):
     return directory, samples, corpus.load_corpus(directory)[1]
 
 
-def listening_run(root, name, samples, corpus_metadata, formant_shift=0, shifts=(0, 4, -4, 12)):
+def listening_run(root, name, samples, corpus_metadata, scenarios=("p7f3", "p10f5", "p12f4", "p12f0"),
+                  measure_formants=False):
     run = root / name
     clips = []
-    for shift in shifts:
-        audio = Path("single") / f"{shift:+d}" / "clip.wav"
+    scenario_rows = []
+    for scenario_id in scenarios:
+        scenario = evaluate.ALL_KNOWN_SCENARIOS[scenario_id]
+        audio = Path("single") / scenario_id / "clip.wav"
         (run / audio).parent.mkdir(parents=True)
-        clips.append({"name": "clip.wav", "shift": shift, "audio": audio.as_posix(),
+        clips.append({"name": "clip.wav", "scenario": scenario_id, "shift": scenario.pitch,
+                      "formant_shift": scenario.formant, "audio": audio.as_posix(),
                       **write_scored_wav(run / audio, samples)})
-    argv = ["stft-asym", "--output", str(run), "--formant-shift", str(formant_shift)]
-    results = {"algorithm": "stft-asym", "clips": clips, "round_trips": [],
+        scenario_rows.append({"id": scenario.id, "pitch": scenario.pitch, "formant": scenario.formant})
+    argv = ["stft-asym", "--output", str(run)]
+    if measure_formants:
+        argv.append("--measure-formants")
+    results = {"algorithm": "stft-asym", "scenarios": scenario_rows, "clips": clips, "round_trips": [],
                "environment": {"argv": argv, "git": "abc", "source_changes_sha256": "src", **corpus_metadata}}
     (run / "results.json").write_text(json.dumps(results), encoding="utf-8")
     return run
@@ -285,11 +296,11 @@ class ScoringTests(unittest.TestCase):
 
     def test_semantically_identical_cli_settings(self):
         self.assertEqual(
-            settings(["phase-locked", "--output=a", "--formant-shift=3"]),
-            settings(["phase-locked", "--output", "b", "--formant-shift", "3"]),
+            settings(["phase-locked", "--output=a", "--measure-formants"]),
+            settings(["phase-locked", "--output", "b", "--measure-formants"]),
         )
         self.assertNotEqual(
-            settings(["phase-locked", "--output=a", "--formant-shift=3"]),
+            settings(["phase-locked", "--output=a", "--measure-formants"]),
             settings(["phase-locked", "--output=b"]),
         )
 
@@ -312,11 +323,11 @@ class ScoringTests(unittest.TestCase):
         self.assertAlmostEqual(scores["si_sdr_db"], 10 * np.log10(np.sum(target ** 2) / np.sum((y - target) ** 2)))
 
     def test_stoi_and_pesq_row_failures_are_fatal(self):
-        row = {"audio": "roundtrip/+4/a/processed.wav"}
+        row = {"audio": "roundtrip/p7f3/a/processed.wav"}
         ref = out = np.zeros(10)
         with patch.object(evaluate, "pesq", None):
             with patch.object(evaluate, "stoi", side_effect=ValueError("too short")), \
-                    self.assertRaisesRegex(RuntimeError, r"STOI failed for roundtrip/\+4/a/processed.wav.*too short"):
+                    self.assertRaisesRegex(RuntimeError, r"STOI failed for roundtrip/p7f3/a/processed.wav.*too short"):
                 evaluate.intelligibility_scores(dict(row), ref, out)
             with patch.object(evaluate, "stoi", return_value=float("nan")), \
                     self.assertRaisesRegex(ValueError, "Non-finite STOI score nan"):
@@ -377,8 +388,13 @@ class EvaluationCliTests(unittest.TestCase):
 
     def test_evaluation_parser_preserves_formant_defaults(self):
         parsed = evaluate.evaluation_parser().parse_args(["phase-locked", "--output", "out"])
-        self.assertEqual(parsed.formant_shift, 0)
+        self.assertFalse(parsed.measure_formants)
         self.assertEqual(parsed.formant_ceiling, DEFAULT_CEILING)
+        self.assertEqual([scenario.id for scenario in evaluate.speech_scenarios(False)],
+                         ["p7f3", "p10f5", "p12f4", "p12f0"])
+        self.assertEqual([scenario.id for scenario in evaluate.speech_scenarios(True)],
+                         ["p7f3", "p10f5", "p12f4", "p12f0", "p0f3", "p0f5"])
+        self.assertEqual(evaluate.control_scenarios(False)[-1].id, "m4f0")
 
     def test_prepare_tools_builds_reuses_and_rebuilds_single_binary(self):
         with TemporaryDirectory() as directory:
@@ -424,7 +440,6 @@ class EvaluationCliTests(unittest.TestCase):
             ["phase-locked"],
             ["--output", "out"],
             ["--corpus-dir", "corpus"],
-            ["--formant-shift", "0"],
             ["--formant-ceiling", str(DEFAULT_CEILING)],
             ["--measure-formants"],
             ["--utmos"],
@@ -693,9 +708,10 @@ class EvaluationCliTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             root = Path(directory)
             _, samples, metadata = listening_corpus(root)
-            run = listening_run(root, "run", samples, metadata, shifts=(4,))
-            with self.assertRaisesRegex(ValueError, r"missing pitch \+0 audio for clip\.wav.*--measure-formants") as err:
-                listening.read_run(run, [Path("clip.wav")], (0,), metadata)
+            run = listening_run(root, "run", samples, metadata, scenarios=("p7f3",))
+            with self.assertRaisesRegex(ValueError,
+                                        r"missing scenario p0f3 audio for clip\.wav.*--measure-formants") as err:
+                listening.read_run(run, [Path("clip.wav")], ("p0f3",), metadata)
             self.assertIn(str(run), str(err.exception))
 
     def test_listening_seed_is_random_by_default_and_replayable(self):
@@ -718,12 +734,17 @@ class EvaluationCliTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             root = Path(directory)
             corpus_dir, samples, metadata = listening_corpus(root)
-            run = listening_run(root, "run", samples, metadata)
-            for name, extra, expected in (("default", [], [4, -4, 12]), ("zero", ["--shift", "0"], [0])):
+            run = listening_run(root, "run", samples, metadata,
+                                scenarios=("p7f3", "p10f5", "p12f4", "p12f0", "p0f3", "p0f5"),
+                                measure_formants=True)
+            for name, extra, expected in (
+                ("default", [], ["p7f3", "p10f5", "p12f4", "p12f0"]),
+                ("zero", ["--scenario", "p0f3"], ["p0f3"]),
+            ):
                 self.assertEqual(run_listening(run, "--corpus-dir", corpus_dir, "--output", root / name, *extra)[0], 0)
                 key = json.loads((root / name / "key.json").read_text(encoding="utf-8"))
-                self.assertEqual(key["shifts"], expected)
-                self.assertEqual(sorted({trial["semitones"] for trial in key["trials"].values()}), sorted(expected))
+                self.assertEqual(key["scenarios"], expected)
+                self.assertEqual(sorted({trial["scenario"] for trial in key["trials"].values()}), sorted(expected))
 
     def test_ab_player_can_be_shared_separately_from_the_key(self):
         with TemporaryDirectory() as directory:
@@ -733,7 +754,7 @@ class EvaluationCliTests(unittest.TestCase):
             candidate = listening_run(root, "candidate", samples, metadata)
             output = root / "ab"
             self.assertEqual(run_listening(reference, "--candidate", candidate, "--corpus-dir", corpus_dir,
-                                           "--shift", 4, "--output", output)[0], 0)
+                                           "--scenario", "p7f3", "--output", output)[0], 0)
             player = output / "player"
             key = json.loads((output / "key.json").read_text(encoding="utf-8"))
             page = (player / "index.html").read_text(encoding="utf-8")
@@ -745,16 +766,18 @@ class EvaluationCliTests(unittest.TestCase):
             for label in "AB":
                 self.assertTrue((player / "001" / f"{label}.wav").is_file())
 
-    def test_listening_rejects_formant_shift_and_corpus_mismatches(self):
+    def test_listening_rejects_scenario_set_and_corpus_mismatches(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
             corpus_dir, samples, metadata = listening_corpus(root)
             reference = listening_run(root, "reference", samples, metadata)
-            shifted = listening_run(root, "shifted", samples, metadata, formant_shift=3)
+            shifted = listening_run(root, "shifted", samples, metadata,
+                                    scenarios=("p7f3", "p10f5", "p12f4", "p12f0", "p0f3", "p0f5"),
+                                    measure_formants=True)
             code, stderr = run_listening(reference, "--candidate", shifted, "--corpus-dir", corpus_dir,
                                          "--output", root / "ab")
             self.assertEqual(code, 2)
-            self.assertIn("A/B requires the same requested formant shift", stderr)
+            self.assertIn("A/B requires the same evaluation scenario set", stderr)
             other = listening_run(root, "other", samples, {"corpus_sha256": "0" * 64})
             code, stderr = run_listening(other, "--corpus-dir", corpus_dir, "--output", root / "mismatch")
             self.assertEqual(code, 2)
@@ -768,7 +791,7 @@ class EvaluationCliTests(unittest.TestCase):
             ("snr_db", lambda r: r["round_trips"][0].update(snr_db=2.01)),
             ("corpus", lambda r: r["environment"].update(manifest_entries_sha256="other")),
             ("source_changes_sha256", lambda r: r["environment"].update(source_changes_sha256="edited")),
-            ("formant_shift|evaluation options", lambda r: r["environment"]["argv"].extend(["--formant-shift", "3"])),
+            ("evaluation options", lambda r: r["environment"]["argv"].extend(["--measure-formants"])),
         ):
             right = results_fixture()
             edit(right)
@@ -787,6 +810,7 @@ class EvaluationCliTests(unittest.TestCase):
                 manifest_sha256=r["environment"].pop("manifest_entries_sha256"))),
             ("lacks source_changes_sha256", lambda r: r["environment"].pop("source_changes_sha256")),
             ("lacks output_pcm_sha256", lambda r: r["clips"][0].pop("output_pcm_sha256")),
+            ("lacks scenarios", lambda r: r.pop("scenarios")),
         ):
             outdated = results_fixture()
             edit(outdated)
