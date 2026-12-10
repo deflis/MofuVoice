@@ -13,6 +13,8 @@
 
 Use adjacent unit tests and integration tests. Cover formats, mapping, transitions, phase continuity, formant correction, invalid arguments, and block boundaries. Preserve neutral bypass output bits; run DSP quality tests in Release. Measure processing time per pitch setting while preserving achieved quality.
 
+For standard offline pitch-shifter evaluations, follow `evaluation/README.md` and `evaluation/AGENTS.md` using the fixed Matsukaze corpus and default scenario set.
+
 Record hardware settings, overruns, sample-position discontinuities, and listening results locally. Distinguish DSP delay, reported driver latency, and measured round-trip latency.
 
 ## Documentation Guidelines

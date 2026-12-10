@@ -9,33 +9,40 @@ import numpy as np
 from scipy.io.wavfile import write
 
 from corpus import RATE, corpus_identity, load_corpus, read_scored_pcm
-from evaluate import SHIFTS, evaluation_parser, pcm_float, require_current_results
+from evaluate import ALL_KNOWN_SCENARIOS, FORMANT_ONLY_SCENARIOS, SCENARIOS, pcm_float, require_current_results
+
+DEFAULT_LISTENING = tuple(scenario.id for scenario in SCENARIOS)
+FORMANT_LISTENING = tuple(scenario.id for scenario in FORMANT_ONLY_SCENARIOS)
+KNOWN_LISTENING = (*DEFAULT_LISTENING, *FORMANT_LISTENING)
 
 
-def read_run(directory, paths, shifts, corpus_metadata):
+def read_run(directory, paths, scenarios, corpus_metadata):
     results = json.loads((directory / "results.json").read_text(encoding="utf-8"))
     require_current_results(results, str(directory))
     expected = corpus_identity(corpus_metadata, "Selected corpus")
     if corpus_identity(results["environment"], str(directory)) != expected:
         raise ValueError(f"Corpus mismatch: {directory} was evaluated on a different corpus than the one selected "
                          "here. Pass the --corpus-dir used for that run, or rerun evaluate.py on this corpus.")
-    outputs = {(row["name"], row["shift"]): row for row in results["clips"]}
+    outputs = {(row["name"], row["scenario"]): row for row in results["clips"]}
     settings = results["environment"]["argv"]
-    formant = evaluation_parser().parse_args(settings).formant_shift
     sounds = {}
     for path in paths:
-        for shift in shifts:
-            key = path.name, shift
+        for scenario in scenarios:
+            key = path.name, scenario
             row = outputs.get(key)
             if row is None:
-                hint = " Run evaluate.py with --measure-formants to include pitch 0." if shift == 0 else ""
-                raise ValueError(f"{directory}: missing pitch {shift:+d} audio for {path.name}.{hint}")
+                hint = ""
+                if scenario in FORMANT_LISTENING:
+                    hint = " Run evaluate.py with --measure-formants to include pitch-0 formant scenarios."
+                raise ValueError(f"{directory}: missing scenario {scenario} audio for {path.name}.{hint}")
             result = directory / row["audio"]
             if not result.is_file():
                 raise FileNotFoundError(result)
             sounds[key] = result, row
-    return sounds, {"algorithm": results["algorithm"], "formant_shift": formant,
-                    "git": results["environment"]["git"], "argv": settings, "run": str(directory)}
+    return sounds, {"algorithm": results["algorithm"], "scenarios": [
+                        {"id": row["id"], "pitch": row["pitch"], "formant": row["formant"]}
+                        for row in results.get("scenarios", [])
+                    ], "git": results["environment"]["git"], "argv": settings, "run": str(directory)}
 
 
 def playback_pair(reference, candidates):
@@ -64,11 +71,11 @@ def playback_pair(reference, candidates):
 def listening_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reference_run", type=Path)
-    parser.add_argument("--candidate", type=Path, help="A second completed run for same-shift A/B")
+    parser.add_argument("--candidate", type=Path, help="A second completed run for same-scenario A/B")
     parser.add_argument("--output", type=Path, required=True, help="A new output directory")
     parser.add_argument("--corpus-dir", type=Path, help="Directory of mono 48 kHz PCM16 WAV files")
-    parser.add_argument("--shift", type=int, choices=(0, *SHIFTS), action="append",
-                        help="Repeat to select shifts; 0 requires a formant evaluation run")
+    parser.add_argument("--scenario", choices=KNOWN_LISTENING, action="append",
+                        help="Repeat to select scenarios; pitch-0 IDs require --measure-formants")
     parser.add_argument("--seed", type=int, default=secrets.randbits(64),
                         help="Trial order seed; defaults to a fresh random value. Pass the seed from key.json to replay.")
     return parser
@@ -77,7 +84,7 @@ def listening_parser():
 def main():
     parser = listening_parser()
     args = parser.parse_args()
-    shifts = tuple(dict.fromkeys(args.shift or SHIFTS))
+    scenarios = tuple(dict.fromkeys(args.scenario or DEFAULT_LISTENING))
     corpus, corpus_metadata = load_corpus(args.corpus_dir)
     paths = [clip.source for clip in corpus]
     directories = [args.reference_run.resolve()]
@@ -86,15 +93,15 @@ def main():
         if directories[0] == directories[1]:
             parser.error("Provide distinct runs for A/B")
     try:
-        runs = [read_run(directory, paths, shifts, corpus_metadata) for directory in directories]
+        runs = [read_run(directory, paths, scenarios, corpus_metadata) for directory in directories]
     except ValueError as error:
         parser.error(str(error))
-    if len(runs) == 2 and runs[0][1]["formant_shift"] != runs[1][1]["formant_shift"]:
-        parser.error("A/B requires the same requested formant shift")
+    if len(runs) == 2 and runs[0][1]["scenarios"] != runs[1][1]["scenarios"]:
+        parser.error("A/B requires the same evaluation scenario set")
 
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
-    order = [(clip, shift) for clip in corpus for shift in shifts]
+    order = [(clip, scenario) for clip in corpus for scenario in scenarios]
     rng = random.Random(args.seed)
     rng.shuffle(order)
     key = {}
@@ -104,22 +111,26 @@ def main():
         playback_dir.mkdir()
     scores = [
         "# ブラインド試聴票", "",
-        "自然さは 1（非常に不自然）〜5（自然）。摩擦・破裂、有声／無声の接続、金属音、母音のゆらぎを聴く。",
-        "A/B では A・B を個別に採点し、総合の好みは A／B／同等で記録する。再生条件と試聴者 ID を記録してから始める。",
+        "採点は DSP 起因の劣化（金属音・ガビつき・歯擦音崩れ・母音のゆらぎ・有声／無声の接続不良）の少なさで行う。",
+        "地声のまま高シフトしたときの声質そのものの違和感や好みは採点基準に含めない。",
+        "自然さは 1（非常に不自然）〜5（自然）。A/B では A・B を個別に採点し、総合の好みは A／B／同等で記録する。",
+        "再生条件と試聴者 ID を記録してから始める。",
         "", "- 試聴者 ID", "- 日付・再生機器・音量", "",
         "| 試行 | 音声 | 自然さ A | 自然さ B | 好み | 気づいた箇所／時刻・症状 |",
         "|---|---|---|---|---|---|",
     ]
-    for index, (clip, shift) in enumerate(order, 1):
+    for index, (clip, scenario_id) in enumerate(order, 1):
         source = clip.source
         trial = f"{index:03d}"
         trial_dir = playback_dir / trial
         trial_dir.mkdir()
         positions = list(range(len(runs)))
         rng.shuffle(positions)
-        candidates = [pcm_float(read_scored_pcm(*runs[pos][0][source.name, shift])) for pos in positions]
+        candidates = [pcm_float(read_scored_pcm(*runs[pos][0][source.name, scenario_id])) for pos in positions]
         pair = playback_pair(pcm_float(clip.read()), candidates)
-        key[trial] = {"source": source.name, "semitones": shift, "labels": {}}
+        scenario = ALL_KNOWN_SCENARIOS[scenario_id]
+        key[trial] = {"source": source.name, "scenario": scenario_id, "semitones": scenario.pitch,
+                      "formant_shift": scenario.formant, "labels": {}}
         labels = []
         for label, (audio, gain), pos in zip("AB", pair, positions):
             write(trial_dir / f"{label}.wav", RATE, audio)
@@ -127,7 +138,7 @@ def main():
             key[trial]["labels"][label] = {"run_index": pos, "playback_gain_db": float(20 * np.log10(gain))}
         scores.append(f"| {trial} | {' / '.join(labels)} | | | | |")
     (output / "試聴票.md").write_text("\n".join(scores) + "\n", encoding="utf-8")
-    metadata = {"seed": args.seed, "shifts": shifts, "runs": [meta for _, meta in runs], "trials": key}
+    metadata = {"seed": args.seed, "scenarios": scenarios, "runs": [meta for _, meta in runs], "trials": key}
     if session_id is not None:
         metadata["session_id"] = session_id
         template = Path(__file__).with_name("listening_player.html").read_text(encoding="utf-8")

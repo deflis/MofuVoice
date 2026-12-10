@@ -23,7 +23,7 @@ def close(left, right, tolerance, label):
 
 def settings(argv):
     args = evaluation_parser().parse_args(argv)
-    return args.formant_shift, args.utmos, args.dsp_args, args.measure_formants, (
+    return args.utmos, args.dsp_args, args.measure_formants, (
         args.formant_ceiling if args.measure_formants else None
     )
 
@@ -50,6 +50,7 @@ def compare(left, right):
     formant_config = result_formant_config(left)
     equal(formant_config, result_formant_config(right), "formant evaluation settings")
     equal(left["algorithm"], right["algorithm"], "algorithm")
+    equal(left.get("scenarios"), right.get("scenarios"), "scenarios")
     a, b = left["environment"], right["environment"]
     for key in ("git", "source_changes_sha256", "cargo_lock_sha256", "rustc", "cargo", "python", "packages"):
         equal(a[key], b[key], key)
@@ -58,18 +59,19 @@ def compare(left, right):
     equal(formant_config is not None, evaluation_parser().parse_args(a["argv"]).measure_formants,
           "formant evaluation coverage")
 
-    for section, identifier, exact, approximate, optional in (
-        ("clips", "shift", ("trim_samples", "full_scale"),
+    for section, exact, approximate, optional in (
+        ("clips", ("shift", "formant_shift", "trim_samples", "full_scale"),
          {}, {"utmos": 0.001, "utmos_input": 0.001}),
-        ("round_trips", "k", ("samples", "trim_samples", "first_trim_samples", "active_lsd_frames", "full_scale"),
+        ("round_trips", ("shift", "formant_shift", "samples", "trim_samples", "first_trim_samples",
+                         "active_lsd_frames", "full_scale"),
          {"lsd_db": 0.001, "lsd_to_8khz_db": 0.001, "snr_db": 0.001, "si_sdr_db": 0.001, "stoi": 0.001},
          {"pesq": 0.001}),
     ):
         rows, repeated = left[section], right[section]
         equal(len(rows), len(repeated), section)
         for first, second in zip(rows, repeated):
-            label = f"{section}/{first['name']}/{first[identifier]}"
-            for key in ("name", identifier, *exact):
+            label = f"{section}/{first['name']}/{first['scenario']}"
+            for key in ("name", "scenario", *exact):
                 equal(first[key], second[key], f"{label}/{key}")
             for key, tolerance in approximate.items():
                 close(first[key], second[key], tolerance, f"{label}/{key}")
@@ -89,21 +91,21 @@ def compare(left, right):
 
     compare_f0(left["dry_control"]["f0"], right["dry_control"]["f0"], "dry control")
     close(left["dry_control"]["lsd_db"], right["dry_control"]["lsd_db"], 0.001, "dry control LSD")
-    equal(left["harmonic_control"].keys(), right["harmonic_control"].keys(), "harmonic shifts")
-    for shift, first in left["harmonic_control"].items():
-        second = right["harmonic_control"][shift]
+    equal(left["harmonic_control"].keys(), right["harmonic_control"].keys(), "harmonic scenarios")
+    for scenario, first in left["harmonic_control"].items():
+        second = right["harmonic_control"][scenario]
         for key in ("known_target", "rendered"):
-            compare_f0(first[key], second[key], f"harmonic {shift}/{key}")
-        for key in ("samples", "trim_samples", "full_scale"):
-            equal(first[key], second[key], f"harmonic {shift}/{key}")
+            compare_f0(first[key], second[key], f"harmonic {scenario}/{key}")
+        for key in ("samples", "trim_samples", "full_scale", "shift", "formant_shift"):
+            equal(first[key], second[key], f"harmonic {scenario}/{key}")
 
-    equal(left["probes"].keys(), right["probes"].keys(), "probe pitch settings")
-    for shift, probes in left["probes"].items():
+    equal(left["probes"].keys(), right["probes"].keys(), "probe scenarios")
+    for scenario, probes in left["probes"].items():
         def positions(rows):
             return [(row["block"], row["n"], row["declared_samples"],
                      [(pulse["offset"], pulse["peak"], pulse["onset"]) for pulse in row["impulses"]])
                     for row in rows]
-        equal(positions(probes), positions(right["probes"][shift]), f"{shift} impulse positions")
+        equal(positions(probes), positions(right["probes"][scenario]), f"{scenario} impulse positions")
 
 
 def main():
@@ -116,8 +118,8 @@ def main():
         for section in ("clips", "round_trips"):
             for row in result[section]:
                 read_scored_pcm(run / row["audio"], row)
-        for shift, row in result["harmonic_control"].items():
-            read_scored_pcm(run / "control" / f"{int(shift):+d}" / "processed.wav", row)
+        for scenario, row in result["harmonic_control"].items():
+            read_scored_pcm(run / "control" / scenario / "processed.wav", row)
     print("Repeatability check passed. Timing is excluded; missing optional scores are listed in each report.")
 
 
