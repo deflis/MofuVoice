@@ -29,8 +29,6 @@ ARCHIVES = {
 }
 RATE = 48000
 MIN_EVALUATION_FRAMES = RATE // 5 + 2048
-CORPUS_HASH_KEYS = ("manifest_entries_sha256", "corpus_sha256")
-RERUN = "Rerun evaluate.py with the current scripts."
 
 
 def parse_entries(text):
@@ -106,25 +104,6 @@ def read_pcm_bytes(data, path):
 
 def read_pcm(path):
     return read_pcm_bytes(path.read_bytes(), path)
-
-
-def read_scored_pcm(path, row):
-    if "output_pcm_sha256" not in row:
-        raise ValueError(f"Result row for {path} lacks output_pcm_sha256. {RERUN}")
-    pcm = read_pcm(path)
-    if len(pcm) != row["samples"] * 2:
-        raise ValueError(f"Scored WAV length mismatch: {path}")
-    actual = hashlib.sha256(pcm).hexdigest()
-    if actual != row["output_pcm_sha256"]:
-        raise ValueError(f"Scored WAV PCM hash mismatch: {path} has {actual}, results expect {row['output_pcm_sha256']}")
-    return pcm
-
-
-def corpus_identity(environment, label):
-    present = [key for key in CORPUS_HASH_KEYS if key in environment]
-    if len(present) != 1:
-        raise ValueError(f"{label} lacks a corpus fingerprint ({' or '.join(CORPUS_HASH_KEYS)}). {RERUN}")
-    return present[0], environment[present[0]]
 
 
 def fingerprint(rows):

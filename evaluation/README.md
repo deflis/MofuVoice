@@ -1,140 +1,116 @@
-# ピッチシフターのオフライン評価手順
+# ピッチシフターのオフライン評価ツール
 
-- **対象**: 単方向変換のピッチ精度（F0）・予測音質（UTMOS）、往復変換の復元度（LSD / PESQ / STOI / SNR / SI-SDR）、フォルマントシフト精度（F1–F3、オプション）、合成倍音列での F0 検証（下げ方向 `-4` を含む回帰確認）、処理時間、インパルスによる遅延測定
-- **想定ユースケース（固定コーパス）**: 固定コーパス（松風データセット）はボイチェン向け発声を行わない通常の男性朗読音声であり、**地声をそのまま入力するボイチェン初心者相当（男声→女声）**での基礎品質と耐破綻性を評価します。既定の評価条件は [声作り・エフェクト設定ガイド](../docs/voice-and-effects.md) の推奨範囲（ピッチ `+7.0〜+10.0`・フォルマント `+3.0〜+5.0`）の下限・上限と `+12` 半音ベースで構成します。
-- **対象外**: MCD、スイープ、実機の往復遅延、会話しながらのモニタリング（別試験で実施）。0 半音のニュートラル透過性・遅延は単体テスト（`cargo test`）で検証します。裏声・ミックスボイス・ささやき・笑い声などの発声や、女声→男声など下げ方向の実音声品質は固定コーパスの対象外とし、必要時は `--corpus-dir` で別コーパスを用いて評価します。
+固定ワークフロー用の専用スクリプトは置かず、WAV と JSON を扱う小さな CLI を組み合わせて評価します。標準シナリオや集計・再現確認の組み立ては [AGENTS.md](AGENTS.md) に従い、エージェントまたは利用者が実行します。
+
+- **プリミティブ**: `corpus.py`（固定コーパス準備）、`mofu-eval`（レンダリング／probe）、`score.py`（客観指標）、任意で `listening.py`（HTML ブラインド試聴の構成例）
+- **想定ユースケース（固定コーパス）**: 松風データセットはボイチェン向け発声を行わない通常の男性朗読音声であり、**地声をそのまま入力するボイチェン初心者相当（男声→女声）**での基礎品質と耐破綻性を評価します。
+- **対象外**: MCD、スイープ、実機の往復遅延、会話しながらのモニタリング（別試験で実施）。0 半音のニュートラル透過性・遅延は単体テスト（`cargo test`）で検証します。
 
 ## 前提と環境準備
 
-- **前提**: Git、`mise`、および `cargo` / `rustc` が利用可能であること。Rust のバージョンはリポジトリルートの [mise.toml](../mise.toml) の指定に従います（未導入の場合はルートで `mise trust`・`mise install` を実行してください）。
-- **環境準備**: [evaluation/mise.toml](mise.toml) は評価用 Python / `uv` のバージョン固定と仮想環境（`evaluation/.venv`）のセットアップ専用です。評価や集計を実行する mise タスクは置かず、常に `evaluation/scripts/*.py` を直接 Python で実行します。
+- **前提**: Git、`mise`、および `cargo` / `rustc` が利用可能であること。Rust のバージョンはリポジトリルートの [mise.toml](../mise.toml) の指定に従います。
+- **環境準備**: [evaluation/mise.toml](mise.toml) は評価用 Python / `uv` のバージョン固定と仮想環境（`evaluation/.venv`）のセットアップ専用です。評価実行用の mise タスクは置きません。
 
 ```sh
-# ルートの Rust ツールチェーンが未導入の場合
 mise trust
 mise install
-
-# 初回セットアップ: 評価用 Python / uv の導入と evaluation/.venv の作成
 mise -C evaluation trust
 mise -C evaluation install
 mise -C evaluation run setup
 
-# 任意: 追加指標の導入（いずれも setup 実行後）
+# 任意
 mise -C evaluation run setup:utmos  # UTMOS 用の CPU 版 PyTorch 群
 mise -C evaluation run setup:pesq   # PESQ（ビルドに C コンパイラが必要）
 ```
 
-各スクリプトはリポジトリルートで仮想環境（`evaluation/.venv`）を有効化して実行します。有効化する代わりに、例の `python` を Windows（PowerShell）では `./evaluation/.venv/Scripts/python.exe`（コマンドプロンプトでは `evaluation\.venv\Scripts\python.exe`）、POSIX シェルでは `./evaluation/.venv/bin/python` に置き換えて実行できます。
+例の `python` は `./evaluation/.venv/bin/python`（Windows では `evaluation\.venv\Scripts\python.exe`）に置き換えられます。
 
 ## 1. 固定コーパスの準備
 
-[MANIFEST.md](MANIFEST.md) の配布フォルダーから ZIP 3 本（ITA・MANA・声優統計コーパス）を取得し、表の相対パスどおりに `evaluation/source/matsukaze_voice_data/` へ配置します（ZIP は展開不要）。展開済み音源を使う場合は `--source` または環境変数 `MATSUKAZE_VOICE_DATA` で指定します。
+[MANIFEST.md](MANIFEST.md) の配布フォルダーから ZIP 3 本を取得し、`evaluation/source/matsukaze_voice_data/` へ配置します（ZIP は展開不要）。
 
 ```sh
-# 配布 ZIP から固定 WAV を生成・検証
 python -X utf8 evaluation/scripts/corpus.py --archives --source evaluation/source/matsukaze_voice_data
-
-# 生成済み WAV（evaluation/corpus/）の検証のみ。MATSUKAZE_VOICE_DATA は未設定
 python -X utf8 evaluation/scripts/corpus.py
-
-# 展開済み音源から不足分を再作成し、元データとの一致を確認
-python -X utf8 evaluation/scripts/corpus.py --source <展開済み音源のパス> --check-source
 ```
 
-ハッシュ不一致が出た場合は、該当 WAV を `evaluation/corpus/` から退避して再作成してください。
+別コーパスを使う場合は、48 kHz・mono PCM16 の発話 WAV（11,648 フレーム以上）を用意し、以降のコマンドでパスを直接渡します。
 
-### 別のコーパスを使う場合
-
-発話 WAV を 48 kHz・mono PCM16 で用意し、評価時に `--corpus-dir` でディレクトリを指定します。直下の WAV をファイル名順に処理します。各 WAV は 11,648 フレーム以上にしてください。STOI や PESQ を測る場合は、数秒程度の発話を使ってください。
+## 2. DSP 実行（mofu-eval）
 
 ```sh
-# 変換が必要なときは出力先ディレクトリを作成し、FFmpeg などで WAV を用意
-ffmpeg -i utterance.flac -ac 1 -ar 48000 -c:a pcm_s16le evaluation/source/my-corpus/utterance.wav
-python -X utf8 evaluation/scripts/evaluate.py phase-locked --corpus-dir evaluation/source/my-corpus --output evaluation/out/custom
-python -X utf8 evaluation/scripts/report.py evaluation/out/custom --output evaluation/out/custom-report.md
-python -X utf8 evaluation/scripts/listening.py evaluation/out/custom --corpus-dir evaluation/source/my-corpus --scenario p7f3 --output evaluation/out/custom-listening
+cargo build --locked --release --no-default-features --bin mofu-eval
+
+# 単方向レンダリング例（出力ディレクトリは新規）
+./target/release/mofu-eval render evaluation/corpus/racitation002.wav evaluation/out/render/p7f3/racitation002 \
+  7 3 phase-locked --formant preserve --analysis-window 2048 --synthesis-window 512
 ```
 
-評価結果にはファイル名と各 WAV の SHA-256 から求めた入力一覧のハッシュを記録します。再現確認やブラインド試聴の生成には同じ名前・同じ内容の WAV を使ってください。
+往復は単方向出力の `processed.wav` を入力に、ピッチ／フォルマントの符号を反転して再度 `render` します。下げ方向 `-4` 半音のアルゴリズム回帰は `score.py harmonic` で合成倍音列を用意し、`control/` 相当のパスへレンダリングして確認します。
 
-## 2. 評価実行とレポート生成
+## 3. 客観指標（score.py）
 
-第 1 引数にアルゴリズム名（`--pitch-algorithm` のキー）を指定し、出力ディレクトリとレポート Markdown には新規パスを指定します。追加の DSP フラグは `--dsp-args` の後ろ（コマンド末尾）に渡します（`--pitch`・`--pitch-algorithm`・`--formant-shift` は `--dsp-args` には渡せず、評価シナリオ側で制御します）。
-
-評価用バイナリ `mofu-eval`（レンダリングと計測を兼ねる単一バイナリ）は既定で `evaluation/out/tools` に共有されます。再ビルドの要否は Git の `HEAD`、ソース指紋（`HEAD` に対する全追跡ファイルの差分、および `src`・`vendor`・`.cargo`・`build.rs`・`evaluation/scripts` 配下の未追跡ファイル）、`Cargo.lock`、`rustc` バージョンの 4 項目の一致で判定され、これらが変わらない限り再利用します。ビルド中や評価実行中にこれら 4 項目（`HEAD` の移動・ソース指紋・`Cargo.lock`・`rustc`）のいずれかが変化した場合は、結果の再現性を保つため実行を中断します（変更後に再実行すると自動で再ビルドされます）。並列評価も同じ `--tools-dir` を共有してください（アルゴリズムごとに `CARGO_TARGET_DIR` を分ける必要はありません）。先に一度だけ用意する場合は `--prepare-tools`（最新なら再利用）、強制再ビルドは `--rebuild-tools` です。
+いずれも 48 kHz mono PCM16 WAV を対象に、標準出力または `--output` へ JSON を書き出します。ディレクトリを渡すと同名 WAV を自動ペアリングします。
 
 ```sh
-# 任意: 共有ツールを先に用意
-python -X utf8 evaluation/scripts/evaluate.py --prepare-tools
+# F0
+python -X utf8 evaluation/scripts/score.py f0 evaluation/corpus/racitation002.wav \
+  evaluation/out/render/p7f3/racitation002/processed.wav --target-pitch 7
 
-python -X utf8 evaluation/scripts/evaluate.py phase-locked --output evaluation/out/phase-locked --dsp-args --formant preserve --analysis-window 2048 --synthesis-window 512
-# UTMOS も計測する場合（要 setup:utmos）は --utmos を追加
-# python -X utf8 evaluation/scripts/evaluate.py phase-locked --output evaluation/out/phase-locked --utmos --dsp-args --formant preserve --analysis-window 2048 --synthesis-window 512
-python -X utf8 evaluation/scripts/report.py evaluation/out/phase-locked --output evaluation/out/phase-locked-report.md
+# 往復復元度（LSD / SNR / SI-SDR / STOI / PESQ）
+python -X utf8 evaluation/scripts/score.py roundtrip evaluation/corpus/racitation002.wav \
+  evaluation/out/roundtrip/p7f3/racitation002/processed.wav
+
+# フォルマント
+python -X utf8 evaluation/scripts/score.py formants evaluation/corpus/racitation002.wav \
+  evaluation/out/render/p0f3/racitation002/processed.wav --target-formant 3
+
+# UTMOS（要 setup:utmos）
+python -X utf8 evaluation/scripts/score.py utmos evaluation/out/render/p7f3/racitation002/processed.wav
+
+# probe（処理時間・インパルス遅延）
+python -X utf8 evaluation/scripts/score.py probe --tool ./target/release/mofu-eval --block 128 \
+  --wavs evaluation/corpus -- --pitch-algorithm phase-locked --pitch 7 --formant-shift 3
+
+# 合成倍音列
+python -X utf8 evaluation/scripts/score.py harmonic evaluation/out/harmonic_160hz.wav
 ```
 
-- 実行途中でエラーが出た場合は途中出力を使わず、新規出力パスで再実行してください。
-- UTMOS は `--utmos` 指定時のみ実行されます（既定ではスキップ）。事前に `mise -C evaluation run setup:utmos` が必要で、初回実行時はネットワーク接続によりモデル重みと `torch.hub` リポジトリを `evaluation/.cache/torch/hub/` へ取得します。
-- レポートの「欠測・生データ」および `results.json` の `optional_status` に記録されるのは、`--utmos` 省略による UTMOS スキップと、`pesq` パッケージ未導入による PESQ スキップのみです。`--utmos` 指定時の未導入・ダウンロード／SHA-256 検証／`torch.hub` 読み込み失敗・非有限スコア、導入済みだが破損した `pesq` のインポート失敗、および発話ごとの PESQ / STOI 採点失敗はいずれも欠測扱いにせず即座にエラー終了します。
-
-既定では、固定コーパス（男性地声→女声）に対して次の `(ピッチ, フォルマント)` シナリオを単方向・往復とも評価します（下げ方向 `-4` 半音のアルゴリズム回帰は `control/` の 160 Hz 合成倍音列で確認します）。
+### 標準シナリオ
 
 | シナリオ ID | ピッチ（半音） | フォルマント（半音） | 位置づけ |
 |---|---:|---:|---|
-| `p7f3` | `+7` | `+3` | [声作り・エフェクト設定ガイド](../docs/voice-and-effects.md) 推奨範囲の**下限** |
-| `p10f5` | `+10` | `+5` | 同ガイド推奨範囲の**上限**（高シフト・フォルマント上限の境界確認） |
-| `p12f4` | `+12` | `+4` | 初心者向け `+12` 半音ベースの実用・極限確認 |
-| `p12f0` | `+12` | `0` | フォルマント無移動の対照（ピッチ単体劣化とフォルマント移動劣化の切り分け） |
+| `p7f3` | `+7` | `+3` | [声作り・エフェクト設定ガイド](../docs/voice-and-effects.md) 推奨範囲の下限 |
+| `p10f5` | `+10` | `+5` | 同ガイド推奨範囲の上限 |
+| `p12f4` | `+12` | `+4` | `+12` 半音ベースの実用・極限確認 |
+| `p12f0` | `+12` | `0` | フォルマント無移動の対照 |
+| `p0f3` / `p0f5` | `0` | `+3` / `+5` | フォルマント移動量の定量（任意） |
+| `m4f0` | `-4` | `0` | 合成倍音列での下げ方向回帰 |
 
-各指標の計算条件と読み方は次のとおりです。
+### 指標の計算条件
 
-- **単方向 F0**: 両端 100 ms を除き、原音の 60–650 Hz の有声フレームを採点します（Praat 探索上限 1400 Hz により `+12` 半音までカバー）。
-- **往復変換の共通前処理**: 復路でピッチとフォルマントの符号を反転し、各パスで宣言遅延を除去したうえで両端 100 ms を除いて採点します。
-- **LSD**: 周期 Hann 2048 点（窓 `w`）・ホップ 480 サンプルで分析し、原音フレームの RMS が最大フレーム RMS の 1%（−40 dB）以上となる有音フレームのみを対象にします。各フレームの片側振幅スペクトルを `A = |rfft(frame · w)| × (2 / Σw)`（DC 成分と Nyquist 成分はさらに `0.5` 倍）とし、対数振幅 `L = 20 × log₁₀(max(A, 1e-4))`（上記スケーリング後に −80 dB で下限クリップ）へ変換します。フレームごとに周波数ビン方向の dB 差の二乗平均平方根（`sqrt(mean((L_ref − L_out)²))`）を求め、有音フレーム全体で平均した値を全帯域および 0–8 kHz（`f ≤ 8000 Hz`）で算出します。`+7〜+12` 半音の往復では高域がナイキスト周波数（24 kHz）を跨いで復元できないため、**0–8 kHz（`lsd_to_8khz_db`）を主指標**として参照してください。
-- **SNR / SI-SDR**: 原音 `ref`・往復出力 `out` に対し、`SNR = 10 × log₁₀(Σ ref² / Σ (ref − out)²)` で算出します。`SI-SDR` は平均を差し引いた `r = ref − mean(ref)`・`y = out − mean(out)` から射影 `s_target = ((r · y) / ‖r‖²) r` を求め、`10 × log₁₀(‖s_target‖² / ‖y − s_target‖²)` で算出します（`‖r‖² = 0` または `r · y = 0` のときは欠測）。`SNR`・`SI-SDR` とも、`log₁₀(0)` を防ぐため各エネルギー項に倍精度の最小正正規化数（`np.finfo(float).tiny`）の下限を適用します。位相変化に敏感なため、異方式間の優劣判定ではなく**同一方式内の回帰確認の参考値**として扱ってください。
-- **PESQ / STOI**: PESQ は 48 kHz から 16 kHz へダウンサンプリングした WB モード（`setup:pesq` 導入時のみ）、STOI は 48 kHz の入力で評価します。
-- **UTMOS**: 加工劣化の大まかな検知用補助指標として扱い、声質設計の優劣や最終判断はブラインド試聴で行ってください。
+- **単方向 F0**: 両端 100 ms を除き、原音の 60–650 Hz の有声フレームを採点します（Praat 探索上限 1400 Hz）。
+- **往復変換**: 各パスで宣言遅延を除去したうえで両端 100 ms を除いて採点します。
+- **LSD**: 周期 Hann 2048 点・ホップ 480。有音フレーム（最大 RMS の −40 dB 以上）のみ。`A = |rfft(frame · w)| × (2 / Σw)`（DC / Nyquist はさらに 0.5 倍）、`L = 20 × log₁₀(max(A, 1e-4))`。フレームごとの dB 差 RMSE を全帯域と 0–8 kHz で平均。高シフト往復では **`lsd_to_8khz_db` を主指標**とします。
+- **SNR / SI-SDR**: `SNR = 10 × log₁₀(Σ ref² / Σ (ref − out)²)`。SI-SDR は平均除去後の射影から算出（エネルギー 0 または内積 0 は欠測）。同一方式内の回帰参考値として扱います。
+- **PESQ / STOI**: PESQ は 16 kHz WB（`setup:pesq` 時のみ）、STOI は 48 kHz。
+- **UTMOS**: 加工劣化の補助指標。最終判断は DSP 劣化基準の試聴で行います。
+- **フォルマント**: Praat Burg。上限既定 6000 Hz（`--ceiling` で 200〜24,000 Hz）。観測値は半音換算の移動量です。
 
-### フォルマントシフトの評価
+再現確認が必要な場合は、出力 WAV や JSON を `sha256sum` / `diff` / `jq` などの汎用ツールで比較してください（処理時間は比較対象外です）。
 
-`--measure-formants` を付けると、F1–F3 を採点し、ピッチ 0 半音でフォルマントのみを動かす検証条件（例: `(0, +3)` / `(0, +5)`）を追加します。`+7〜+12` 半音のシナリオでは倍音間隔が広がって推定が不安定になりやすいため、**フォルマント移動量の定量検証はピッチ 0 の行を主とし**、実用シナリオ（`p7f3` / `p10f5` / `p12f4`）の品質は試聴と合わせて判断してください。フォルマント保持の精度は `p12f0` で確認できます。無変換の対照には、中立バイパスを持つ方式でのピッチ 0・フォルマント 0 や、`stft-asym` で `--dsp-args --formant off` を指定したときのピッチ 0 を使えます。
+## 4. HTML ブラインド試聴の構成例（任意）
 
-```sh
-python -X utf8 evaluation/scripts/evaluate.py phase-locked --measure-formants --output evaluation/out/formant-check --dsp-args --formant preserve --analysis-window 2048 --synthesis-window 512
-python -X utf8 evaluation/scripts/report.py evaluation/out/formant-check --output evaluation/out/formant-check-report.md
-```
-
-両端 100 ms を除いた原音 60–650 Hz の有声フレームのうち、出力も有声かつ [Praat Burg](https://praat.org/manual/Sound__To_Formant__burg____.html) で対応する帯域を推定できた時刻を集計します。観測値は `12 × log₂(出力 Hz / 原音 Hz)` 半音です。単方向の目標は指定したシフト量、往復の目標は 0 半音です。レポートでは観測平均（半音）、目標との差の RMSE（cent）、計測数（対応フレーム数／原音での検出数）を確認できます。推定精度は話者や母音に依存するため、計測数と試聴も合わせて確認してください。ピッチ 0 の音声は `listening.py` の `--scenario` で明示指定して選べます。
-
-推定上限は原音・単方向・往復で共通です。既定は 6000 Hz、`--formant-ceiling` で 200〜24,000 Hz の範囲に設定できます。大きな変換で共鳴が上限をまたぐと帯域番号がずれることがあるため、特に `+10`・`+12` 半音では計測値だけで判断しないでください。上限を調整する場合も、比較する実行は同じ上限で取り直してください。
-
-再現確認が必要な場合は、同じ条件で別ディレクトリに再実行し、`results.json` の `output_pcm_sha256` や出力 WAV を `sha256sum` / `diff` / `jq` などの汎用ツールで比較してください（処理時間は比較対象外です）。
-
-## 3. 定性的評価（HTML ブラインド試聴）
-
-単方向 WAV からブラインド試聴用の `player/index.html` を作成します。`--scenario` は複数回指定でき、省略すると既定の 4 シナリオ（`p7f3` / `p10f5` / `p12f4` / `p12f0`）を対象にします（`--measure-formants` 実行のピッチ `0` シナリオを含める場合は明示してください）。A/B 比較（`--candidate`）には同じコーパス・同じシナリオセットの実行を指定します。
+必須手順ではありません。必要時の構成例として、任意の WAV／ディレクトリから `player/index.html` を生成できます。
 
 ```sh
 # 単独評価
-python -X utf8 evaluation/scripts/listening.py evaluation/out/phase-locked --scenario p7f3 --scenario p10f5 --output evaluation/out/listening-recommended
+python -X utf8 evaluation/scripts/listening.py evaluation/out/render/p7f3 --ref evaluation/corpus \
+  --output evaluation/out/listening-single
 
-# A/B 比較（+12 ベース実用条件）
-python -X utf8 evaluation/scripts/listening.py evaluation/out/phase-locked --candidate evaluation/out/candidate --scenario p12f4 --output evaluation/out/listening-ab-p12f4
+# A/B 比較（同名 WAV を自動ペアリング）
+python -X utf8 evaluation/scripts/listening.py --a evaluation/out/render/a --b evaluation/out/render/b \
+  --ref evaluation/corpus --output evaluation/out/listening-ab
 ```
 
-出力先の `player/index.html` をブラウザで開きます。単独評価では 1〜5（1: 劣化大 〜 5: 自然）で採点し、任意メモを残せます。A/B 比較では A と B を試聴し、「A」「B」「差がわからない」から選びます。最後に「結果をコピー」でチャットに貼り付けるか、「JSONを保存」で回答ファイルを共有できます。他の人に試聴を依頼する場合は、WAV を含む `player/` フォルダーをそのまま渡してください（開票用の `key.json` は含めません）。地声そのまま＋高シフト（特に `+12` 半音）による「声質そのものの違和感・好み」ではなく、**DSP 起因の劣化（金属音・ガビつき・サ行／シャ行などの歯擦音崩れ・母音のゆらぎ・有声／無声の接続不良）の少なさ**を基準に採点してください。
-
-確定まで `key.json` は開かないでください。回答確定後は `key.json` の `trials` で、試行ごとのラベルと評価設定の対応を確認できます。固定コーパスでは [MANIFEST.md](MANIFEST.md) の選定理由と照合できます。
-
-## 主な出力ファイル
-
-| パス | 内容 |
-|---|---|
-| `inputs/<ID>.wav` | 評価に使用した原音 |
-| `single/<scenario>/<ID>/` | 原音コピーと単方向変換後 WAV（既定: `p7f3` / `p10f5` / `p12f4` / `p12f0`、`--measure-formants` 時はピッチ `0` シナリオも出力） |
-| `roundtrip/<scenario>/<ID>/` | 1 パス目出力コピーと往復変換後 WAV（既定: `p7f3` / `p10f5` / `p12f4` / `p12f0`、`--measure-formants` 時はピッチ `0` シナリオも出力） |
-| `control/` | 160 Hz 倍音列の変換結果（`-4` 半音を含む上げ下げの回帰検証） |
-| `probe_*.csv` | ブロックごとの処理時間とインパルス位置 |
-| `results.json` | 発話別集計と実行環境メタデータ |
-
-出力 ID は固定コーパスでは WAV 名の拡張子を除いた部分、別のコーパスではファイル名順の 4 桁連番（`0001` など）です。
+`player/index.html` をブラウザで開き採点します（単独: 1〜5＋任意メモ、A/B: A／B／差がわからない）。共有時は `player/` のみ渡し、開票用の `key.json` は含めません。採点基準は DSP 起因の劣化（金属音・ガビつき・歯擦音崩れ・母音のゆらぎ・有声／無声の接続不良）の少なさです。
