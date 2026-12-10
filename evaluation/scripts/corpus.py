@@ -106,6 +106,29 @@ def read_pcm(path):
     return read_pcm_bytes(path.read_bytes(), path)
 
 
+def pcm_float(pcm):
+    return np.frombuffer(pcm, dtype="<i2").astype(np.float64) / 32768
+
+
+def wave_float(path):
+    return pcm_float(read_pcm(path))
+
+
+def list_wavs(path):
+    path = path.resolve(strict=True)
+    if path.is_file():
+        if path.suffix.lower() != ".wav":
+            raise ValueError(f"Expected a .wav file: {path}")
+        return [path]
+    paths = sorted(
+        (item for item in path.iterdir() if item.is_file() and item.suffix.lower() == ".wav"),
+        key=lambda item: item.name,
+    )
+    if not paths:
+        raise ValueError(f"No WAV files in {path}")
+    return paths
+
+
 def fingerprint(rows):
     encoded = json.dumps(rows, ensure_ascii=True, separators=(",", ":")).encode("ascii")
     return hashlib.sha256(encoded).hexdigest()

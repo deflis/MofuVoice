@@ -5,7 +5,6 @@ import errno
 import hashlib
 from importlib.util import find_spec
 import json
-import math
 import os
 from pathlib import Path
 import shutil
@@ -23,7 +22,7 @@ from pystoi import stoi
 from scipy.io.wavfile import write as write_wav
 from scipy.signal import resample_poly
 
-from corpus import EVALUATION, RATE, read_pcm
+from corpus import EVALUATION, RATE, list_wavs, read_pcm, wave_float
 
 if sys.platform == "win32":
     import msvcrt
@@ -46,14 +45,6 @@ UTMOS_CHECKPOINT = "utmos22_strong_step7459_v1.pt"
 UTMOS_SHA256 = "38aa51ab79e2a4e09a1449758a4b37e9cbb2e8235a49662a732d33a9ba1e9bff"
 
 
-def pcm_float(pcm):
-    return np.frombuffer(pcm, dtype="<i2").astype(np.float64) / 32768
-
-
-def wave_float(path):
-    return pcm_float(read_pcm(path))
-
-
 def dump_json(payload, output):
     text = json.dumps(payload, ensure_ascii=False, allow_nan=False, indent=2) + "\n"
     if output is None:
@@ -61,20 +52,6 @@ def dump_json(payload, output):
     else:
         with output.open("x", encoding="utf-8") as handle:
             handle.write(text)
-
-
-def list_wavs(path):
-    path = path.resolve(strict=True)
-    if path.is_file():
-        if path.suffix.lower() != ".wav":
-            raise ValueError(f"Expected a .wav file: {path}")
-        return [path]
-    paths = sorted((item for item in path.iterdir()
-                    if item.is_file() and item.suffix.lower() == ".wav"),
-                   key=lambda item: item.name)
-    if not paths:
-        raise ValueError(f"No WAV files in {path}")
-    return paths
 
 
 def pair_wavs(reference, processed):
@@ -92,6 +69,19 @@ def pair_wavs(reference, processed):
             raise ValueError(f"Missing processed WAV for {ref.name} under {processed}")
         pairs.append((ref, out))
     return pairs
+
+
+def load_wav_pair(reference, processed):
+    ref = wave_float(reference)
+    out = wave_float(processed)
+    if len(ref) != len(out):
+        raise ValueError(f"Length mismatch: {reference} ({len(ref)}) vs {processed} ({len(out)})")
+    return ref, out
+
+
+def score_pairs(reference, processed, scorer):
+    rows = [scorer(ref, out) for ref, out in pair_wavs(reference, processed)]
+    return rows[0] if len(rows) == 1 else {"pairs": rows}
 
 
 def try_lock(handle):
@@ -143,7 +133,8 @@ def file_sha256(path):
 
 def pitch_track(samples):
     pitch = parselmouth.Sound(samples, sampling_frequency=RATE).to_pitch_ac(
-        time_step=0.01, pitch_floor=45, pitch_ceiling=1400)
+        time_step=0.01, pitch_floor=45, pitch_ceiling=1400,
+    )
     times, hz = pitch.xs(), pitch.selected_array["frequency"]
     keep = (times >= EDGE / RATE) & (times < (len(samples) - EDGE) / RATE)
     return times[keep], hz[keep]
@@ -163,23 +154,24 @@ def pitch_errors(f_ref, f_out, sample_count, semitones):
     valid = (f_ref > 0) & (f_out > 0)
     cents = 1200 * np.log2(f_out[valid] / f_ref[valid]) - 100 * semitones
     return {
-        "samples": sample_count, "frames": len(f_ref),
-        "ref_voiced": int(np.count_nonzero(f_ref)), "out_voiced": int(np.count_nonzero(f_out)),
-        "both_voiced": len(cents), "false_voiced": int(np.count_nonzero((f_ref == 0) & (f_out > 0))),
+        "samples": sample_count,
+        "frames": len(f_ref),
+        "ref_voiced": int(np.count_nonzero(f_ref)),
+        "out_voiced": int(np.count_nonzero(f_out)),
+        "both_voiced": len(cents),
+        "false_voiced": int(np.count_nonzero((f_ref == 0) & (f_out > 0))),
         "over_100_cents": int(np.count_nonzero(np.abs(cents) > 100)),
         "within_100_cents": int(np.count_nonzero(np.abs(cents) <= 100)),
         "octave_like_1100_1300": int(np.count_nonzero((np.abs(cents) >= 1100) & (np.abs(cents) <= 1300))),
-        "sum_cents": float(np.sum(cents)), "sum_squared_cents": float(np.sum(cents ** 2)),
+        "sum_cents": float(np.sum(cents)),
+        "sum_squared_cents": float(np.sum(cents ** 2)),
         "rmse_cents": float(np.sqrt(np.mean(cents ** 2))) if len(cents) else None,
         "mean_cents": float(np.mean(cents)) if len(cents) else None,
     }
 
 
 def score_f0(reference, processed, target_pitch):
-    ref = wave_float(reference)
-    out = wave_float(processed)
-    if len(ref) != len(out):
-        raise ValueError(f"Length mismatch: {reference} ({len(ref)}) vs {processed} ({len(out)})")
+    ref, out = load_wav_pair(reference, processed)
     track = pitch_track(ref)
     return {
         "reference": str(reference),
@@ -245,10 +237,7 @@ def strict_stoi(ref, out):
 
 
 def score_roundtrip(reference, processed):
-    ref = wave_float(reference)
-    out = wave_float(processed)
-    if len(ref) != len(out):
-        raise ValueError(f"Length mismatch: {reference} ({len(ref)}) vs {processed} ({len(out)})")
+    ref, out = load_wav_pair(reference, processed)
     scores = {
         "reference": str(reference),
         "processed": str(processed),
@@ -259,10 +248,13 @@ def score_roundtrip(reference, processed):
     scores["stoi"] = score_row("STOI", label, lambda: strict_stoi(ref_edge, out_edge))
     if pesq is None:
         scores["pesq"] = None
-        scores["pesq_status"] = "PESQ skipped: the optional pesq package is not installed (mise -C evaluation run setup:pesq)."
+        scores["pesq_status"] = (
+            "PESQ skipped: the optional pesq package is not installed (mise -C evaluation run setup:pesq)."
+        )
     else:
         scores["pesq"] = score_row(
-            "PESQ", label,
+            "PESQ",
+            label,
             lambda: pesq(16000, resample_poly(ref_edge, 1, 3), resample_poly(out_edge, 1, 3), "wb"),
         )
     return scores
@@ -272,8 +264,11 @@ def track_formants(samples, times, ceiling):
     if not len(times):
         return np.empty((len(FORMANTS), 0))
     track = parselmouth.Sound(samples, sampling_frequency=RATE).to_formant_burg(
-        time_step=0.01, max_number_of_formants=5, maximum_formant=ceiling,
-        window_length=0.025, pre_emphasis_from=50,
+        time_step=0.01,
+        max_number_of_formants=5,
+        maximum_formant=ceiling,
+        window_length=0.025,
+        pre_emphasis_from=50,
     )
     return np.array([[track.get_value_at_time(band, time) for time in times]
                      for band in range(1, len(FORMANTS) + 1)])
@@ -301,10 +296,7 @@ def formant_errors(reference, output, output_voiced, semitones):
 def score_formants(reference, processed, target_formant, ceiling):
     if not MIN_CEILING <= ceiling <= MAX_CEILING:
         raise ValueError(f"--ceiling must be between {MIN_CEILING} and {MAX_CEILING} Hz")
-    ref = wave_float(reference)
-    out = wave_float(processed)
-    if len(ref) != len(out):
-        raise ValueError(f"Length mismatch: {reference} ({len(ref)}) vs {processed} ({len(out)})")
+    ref, out = load_wav_pair(reference, processed)
     track = pitch_track(ref)
     voiced = (track[1] >= 60) & (track[1] <= 650)
     times = track[0][voiced]
@@ -339,7 +331,9 @@ def load_utmos():
     try:
         import torch
     except ImportError as error:
-        raise RuntimeError("utmos needs the pinned torch packages. Run `mise -C evaluation run setup:utmos`.") from error
+        raise RuntimeError(
+            "utmos needs the pinned torch packages. Run `mise -C evaluation run setup:utmos`."
+        ) from error
     torch.set_num_threads(2)
     torch.hub.set_dir(str(EVALUATION / ".cache" / "torch" / "hub"))
     hub = Path(torch.hub.get_dir())
@@ -349,14 +343,18 @@ def load_utmos():
             download_utmos_checkpoint(checkpoint)
         weights = file_sha256(checkpoint)
         if weights != UTMOS_SHA256:
-            raise ValueError(f"UTMOS checkpoint {checkpoint} has SHA-256 {weights}, expected {UTMOS_SHA256}. "
-                             "Delete it and rerun to download it again.")
+            raise ValueError(
+                f"UTMOS checkpoint {checkpoint} has SHA-256 {weights}, expected {UTMOS_SHA256}. "
+                "Delete it and rerun to download it again."
+            )
         repository = f"tarepan/SpeechMOS:{UTMOS_REVISION}"
         try:
             model = torch.hub.load(repository, "utmos22_strong", trust_repo=True, skip_validation=True)
         except Exception as error:
-            raise RuntimeError(f"Could not load utmos22_strong from torch.hub {repository} (hub dir {hub}): "
-                               f"{type(error).__name__}: {error}") from error
+            raise RuntimeError(
+                f"Could not load utmos22_strong from torch.hub {repository} (hub dir {hub}): "
+                f"{type(error).__name__}: {error}"
+            ) from error
     return model.eval().cpu(), weights
 
 
@@ -386,31 +384,44 @@ def parse_probe(log, block):
             latency = int(fields[0])
         elif kind == "impulse":
             offset, onset, peak, amplitude = fields
-            impulses.append({"offset": int(offset), "onset": None if onset == "NA" else int(onset),
-                             "peak": None if peak == "NA" else int(peak), "amplitude": float(amplitude)})
+            impulses.append({
+                "offset": int(offset),
+                "onset": None if onset == "NA" else int(onset),
+                "peak": None if peak == "NA" else int(peak),
+                "amplitude": float(amplitude),
+            })
         elif kind == "block":
             durations.append(int(fields[1]) / 1000)
     if latency is None or not durations or len(impulses) != 8:
         raise ValueError(f"Incomplete probe output for block {block}")
     budget_us = block * 1e6 / RATE
-    return {"block": block, "declared_samples": latency, "impulses": impulses,
-            "n": len(durations), "mean_us": float(np.mean(durations)),
-            "p99_us": float(np.quantile(durations, 0.99, method="higher")),
-            "max_us": max(durations), "rtf": float(np.mean(durations) / budget_us),
-            "over_budget": sum(x > budget_us for x in durations)}
+    return {
+        "block": block,
+        "declared_samples": latency,
+        "impulses": impulses,
+        "n": len(durations),
+        "mean_us": float(np.mean(durations)),
+        "p99_us": float(np.quantile(durations, 0.99, method="higher")),
+        "max_us": max(durations),
+        "rtf": float(np.mean(durations) / budget_us),
+        "over_budget": sum(x > budget_us for x in durations),
+    }
 
 
 def run_probe(tool, block, wavs, dsp_args):
     paths = [path for item in wavs for path in list_wavs(item)]
     samples = [read_pcm(path) for path in paths]
     payload = struct.pack("<I", len(samples)) + b"".join(
-        struct.pack("<I", len(pcm) // 2) + pcm for pcm in samples)
+        struct.pack("<I", len(pcm) // 2) + pcm for pcm in samples
+    )
     command = [str(tool), "probe", str(block), *dsp_args]
     result = subprocess.run(command, input=payload, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
     errors = result.stderr.decode("utf-8", errors="replace")
     if result.returncode:
-        raise RuntimeError(f"Exit {result.returncode} from {command!r}\n"
-                           f"stderr (last 4000 characters):\n{errors[-4000:]}")
+        raise RuntimeError(
+            f"Exit {result.returncode} from {command!r}\n"
+            f"stderr (last 4000 characters):\n{errors[-4000:]}"
+        )
     sys.stderr.write(errors)
     log = result.stdout.decode("utf-8", errors="replace")
     return {
@@ -434,38 +445,38 @@ def write_harmonic(path, frequency, duration):
 
 def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
-    sub = parser.add_subparsers(dest="command", required=True)
+    subparsers = parser.add_subparsers(dest="command", required=True)
 
-    f0 = sub.add_parser("f0", help="Score single-pass F0 accuracy")
+    f0 = subparsers.add_parser("f0", help="Score single-pass F0 accuracy")
     f0.add_argument("reference", type=Path)
     f0.add_argument("processed", type=Path)
     f0.add_argument("--target-pitch", type=float, required=True)
     f0.add_argument("--output", type=Path)
 
-    rt = sub.add_parser("roundtrip", help="Score round-trip restoration metrics")
-    rt.add_argument("reference", type=Path)
-    rt.add_argument("processed", type=Path)
-    rt.add_argument("--output", type=Path)
+    roundtrip = subparsers.add_parser("roundtrip", help="Score round-trip restoration metrics")
+    roundtrip.add_argument("reference", type=Path)
+    roundtrip.add_argument("processed", type=Path)
+    roundtrip.add_argument("--output", type=Path)
 
-    formants = sub.add_parser("formants", help="Score F1–F3 shift accuracy")
+    formants = subparsers.add_parser("formants", help="Score F1–F3 shift accuracy")
     formants.add_argument("reference", type=Path)
     formants.add_argument("processed", type=Path)
     formants.add_argument("--target-formant", type=float, required=True)
     formants.add_argument("--ceiling", type=float, default=DEFAULT_CEILING)
     formants.add_argument("--output", type=Path)
 
-    utmos = sub.add_parser("utmos", help="Predict UTMOS for one or more WAV paths")
+    utmos = subparsers.add_parser("utmos", help="Predict UTMOS for one or more WAV paths")
     utmos.add_argument("paths", nargs="+", type=Path)
     utmos.add_argument("--output", type=Path)
 
-    probe = sub.add_parser("probe", help="Run mofu-eval probe and summarize timing/latency")
+    probe = subparsers.add_parser("probe", help="Run mofu-eval probe and summarize timing/latency")
     probe.add_argument("--tool", type=Path, required=True)
     probe.add_argument("--block", type=int, choices=(128, 512), required=True)
     probe.add_argument("--wavs", nargs="+", type=Path, required=True)
     probe.add_argument("--output", type=Path)
     probe.add_argument("dsp_args", nargs=argparse.REMAINDER)
 
-    harmonic = sub.add_parser("harmonic", help="Write a synthetic harmonic control WAV")
+    harmonic = subparsers.add_parser("harmonic", help="Write a synthetic harmonic control WAV")
     harmonic.add_argument("output_wav", type=Path)
     harmonic.add_argument("--freq", type=float, default=160.0)
     harmonic.add_argument("--duration", type=float, default=2.0)
@@ -473,31 +484,31 @@ def build_parser():
     return parser
 
 
+def run_command(args):
+    if args.command == "f0":
+        return score_pairs(args.reference, args.processed, lambda ref, out: score_f0(ref, out, args.target_pitch))
+    if args.command == "roundtrip":
+        return score_pairs(args.reference, args.processed, score_roundtrip)
+    if args.command == "formants":
+        return score_pairs(
+            args.reference,
+            args.processed,
+            lambda ref, out: score_formants(ref, out, args.target_formant, args.ceiling),
+        )
+    if args.command == "utmos":
+        return score_utmos(args.paths)
+    if args.command == "probe":
+        dsp_args = args.dsp_args[1:] if args.dsp_args[:1] == ["--"] else args.dsp_args
+        return run_probe(args.tool.resolve(strict=True), args.block, args.wavs, dsp_args)
+    if args.command == "harmonic":
+        return write_harmonic(args.output_wav, args.freq, args.duration)
+    raise ValueError(f"Unknown command {args.command}")
+
+
 def main():
     parser = build_parser()
     args = parser.parse_args()
-    if args.command == "f0":
-        rows = [score_f0(ref, out, args.target_pitch) for ref, out in pair_wavs(args.reference, args.processed)]
-        dump_json(rows[0] if len(rows) == 1 else {"pairs": rows}, args.output)
-    elif args.command == "roundtrip":
-        rows = [score_roundtrip(ref, out) for ref, out in pair_wavs(args.reference, args.processed)]
-        dump_json(rows[0] if len(rows) == 1 else {"pairs": rows}, args.output)
-    elif args.command == "formants":
-        rows = [score_formants(ref, out, args.target_formant, args.ceiling)
-                for ref, out in pair_wavs(args.reference, args.processed)]
-        dump_json(rows[0] if len(rows) == 1 else {"pairs": rows}, args.output)
-    elif args.command == "utmos":
-        dump_json(score_utmos(args.paths), args.output)
-    elif args.command == "probe":
-        dsp_args = args.dsp_args
-        if dsp_args and dsp_args[0] == "--":
-            dsp_args = dsp_args[1:]
-        dump_json(run_probe(args.tool.resolve(strict=True), args.block, args.wavs, dsp_args), args.output)
-    elif args.command == "harmonic":
-        meta = write_harmonic(args.output_wav, args.freq, args.duration)
-        dump_json(meta, args.output)
-    else:
-        parser.error(f"Unknown command {args.command}")
+    dump_json(run_command(args), args.output)
 
 
 if __name__ == "__main__":

@@ -8,31 +8,11 @@ import secrets
 import numpy as np
 from scipy.io.wavfile import write
 
-from corpus import RATE, read_pcm
-
-
-def pcm_float(pcm):
-    return np.frombuffer(pcm, dtype="<i2").astype(np.float64) / 32768
-
-
-def list_wavs(path):
-    path = path.resolve(strict=True)
-    if path.is_file():
-        if path.suffix.lower() != ".wav":
-            raise ValueError(f"Expected a .wav file: {path}")
-        return [path]
-    paths = sorted((item for item in path.iterdir()
-                    if item.is_file() and item.suffix.lower() == ".wav"),
-                   key=lambda item: item.name)
-    if not paths:
-        raise ValueError(f"No WAV files in {path}")
-    return paths
+from corpus import RATE, list_wavs, wave_float
 
 
 def collect_inputs(paths):
-    files = []
-    for path in paths:
-        files.extend(list_wavs(path))
+    files = [wav for path in paths for wav in list_wavs(path)]
     if not files:
         raise ValueError("No WAV inputs provided")
     return files
@@ -41,6 +21,8 @@ def collect_inputs(paths):
 def pair_by_name(left, right):
     left_files = list_wavs(left)
     right_list = list_wavs(right)
+    if len(left_files) == 1 and len(right_list) == 1:
+        return [(left_files[0], right_list[0])]
     right_files = {path.name: path for path in right_list}
     if len(right_files) != len(right_list):
         raise ValueError("Duplicate WAV names on the B side")
@@ -92,20 +74,23 @@ def listening_parser():
     return parser
 
 
-def resolve_reference(ref_path, primary, fallback_samples):
+def build_reference_index(ref_path):
     if ref_path is None:
+        return None
+    return {path.name: path for path in list_wavs(ref_path)}
+
+
+def resolve_reference(ref_index, primary, fallback_samples):
+    if ref_index is None:
         return fallback_samples
-    refs = {path.name: path for path in list_wavs(ref_path)}
-    if primary.name in refs:
-        return pcm_float(read_pcm(refs[primary.name]))
-    if len(refs) == 1:
-        return pcm_float(read_pcm(next(iter(refs.values()))))
-    raise ValueError(f"No reference WAV matching {primary.name} under {ref_path}")
+    if primary.name in ref_index:
+        return wave_float(ref_index[primary.name])
+    if len(ref_index) == 1:
+        return wave_float(next(iter(ref_index.values())))
+    raise ValueError(f"No reference WAV matching {primary.name}")
 
 
-def main():
-    parser = listening_parser()
-    args = parser.parse_args()
+def plan_trials(args, parser):
     if bool(args.a) != bool(args.b):
         parser.error("Provide both --a and --b for A/B listening")
     if args.a and args.inputs:
@@ -114,15 +99,58 @@ def main():
         parser.error("Provide WAV inputs, or both --a and --b")
 
     mode = "ab" if args.a else "single"
-    session_id = secrets.token_hex(16)
     try:
-        if mode == "ab":
-            order = list(pair_by_name(args.a, args.b))
-        else:
-            order = [(path,) for path in collect_inputs(args.inputs)]
+        order = list(pair_by_name(args.a, args.b)) if mode == "ab" else [(path,) for path in collect_inputs(args.inputs)]
+        ref_index = build_reference_index(args.ref)
     except ValueError as error:
         parser.error(str(error))
+    return mode, order, ref_index
 
+
+def write_ab_trial(trial, trial_dir, pair_paths, ref_index, rng):
+    left, right = pair_paths
+    candidates = [wave_float(left), wave_float(right)]
+    positions = [0, 1]
+    rng.shuffle(positions)
+    ordered = [candidates[pos] for pos in positions]
+    reference = resolve_reference(ref_index, left, ordered[0])
+    rendered = playback_pair(reference, ordered)
+
+    sources = [left, right]
+    labels = {}
+    for label, (audio, gain), pos in zip("AB", rendered, positions):
+        write(trial_dir / f"{label}.wav", RATE, audio)
+        labels[label] = {
+            "source": str(sources[pos]),
+            "playback_gain_db": float(20 * np.log10(gain)),
+        }
+    return {"sources": [str(left), str(right)], "labels": labels}, {"trial": trial, "a": str(left), "b": str(right)}
+
+
+def write_single_trial(trial, trial_dir, path, ref_index):
+    samples = wave_float(path)
+    reference = resolve_reference(ref_index, path, samples)
+    (audio, gain), = playback_pair(reference, [samples])
+    write(trial_dir / "A.wav", RATE, audio)
+    entry = {
+        "sources": [str(path)],
+        "labels": {"A": {"source": str(path), "playback_gain_db": float(20 * np.log10(gain))}},
+    }
+    return entry, {"trial": trial, "source": str(path)}
+
+
+def write_player(playback_dir, mode, session_id, trial_ids):
+    template = Path(__file__).with_name("listening_player.html").read_text(encoding="utf-8")
+    session = json.dumps({"mode": mode, "id": session_id, "trials": trial_ids})
+    (playback_dir / "index.html").write_text(template.replace("__SESSION__", session), encoding="utf-8")
+
+
+def main():
+    parser = listening_parser()
+    args = parser.parse_args()
+    mode, order, ref_index = plan_trials(args, parser)
+
+    session_id = secrets.token_hex(16)
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
     playback_dir = output / "player"
@@ -130,7 +158,7 @@ def main():
 
     rng = random.Random(args.seed)
     rng.shuffle(order)
-    key = {}
+    trials = {}
     inputs = []
     try:
         for index, item in enumerate(order, 1):
@@ -138,45 +166,21 @@ def main():
             trial_dir = playback_dir / trial
             trial_dir.mkdir()
             if mode == "ab":
-                left, right = item
-                candidates = [pcm_float(read_pcm(left)), pcm_float(read_pcm(right))]
-                positions = [0, 1]
-                rng.shuffle(positions)
-                ordered = [candidates[pos] for pos in positions]
-                reference = resolve_reference(args.ref, left, ordered[0])
-                pair = playback_pair(reference, ordered)
-                sources = [left, right]
-                key[trial] = {"sources": [str(left), str(right)], "labels": {}}
-                for label, (audio, gain), pos in zip("AB", pair, positions):
-                    write(trial_dir / f"{label}.wav", RATE, audio)
-                    key[trial]["labels"][label] = {
-                        "source": str(sources[pos]),
-                        "playback_gain_db": float(20 * np.log10(gain)),
-                    }
-                inputs.append({"trial": trial, "a": str(left), "b": str(right)})
+                entry, record = write_ab_trial(trial, trial_dir, item, ref_index, rng)
             else:
-                (path,) = item
-                samples = pcm_float(read_pcm(path))
-                reference = resolve_reference(args.ref, path, samples)
-                (audio, gain), = playback_pair(reference, [samples])
-                write(trial_dir / "A.wav", RATE, audio)
-                key[trial] = {
-                    "sources": [str(path)],
-                    "labels": {"A": {"source": str(path), "playback_gain_db": float(20 * np.log10(gain))}},
-                }
-                inputs.append({"trial": trial, "source": str(path)})
+                entry, record = write_single_trial(trial, trial_dir, item[0], ref_index)
+            trials[trial] = entry
+            inputs.append(record)
     except ValueError as error:
         parser.error(str(error))
 
-    template = Path(__file__).with_name("listening_player.html").read_text(encoding="utf-8")
-    session = json.dumps({"mode": mode, "id": session_id, "trials": list(key)})
-    (playback_dir / "index.html").write_text(template.replace("__SESSION__", session), encoding="utf-8")
+    write_player(playback_dir, mode, session_id, list(trials))
     metadata = {
         "mode": mode,
         "session_id": session_id,
         "seed": args.seed,
         "inputs": inputs,
-        "trials": key,
+        "trials": trials,
     }
     (output / "key.json").write_text(json.dumps(metadata, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(f"Wrote {len(order)} trials in {output}. Keep key.json hidden until scoring is complete.")

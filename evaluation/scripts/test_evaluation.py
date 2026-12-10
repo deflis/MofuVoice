@@ -32,8 +32,6 @@ from score import (
     track_formants,
 )
 
-SCRIPTS = Path(__file__).resolve().parent
-
 
 def write_wav(path, samples):
     pcm = np.asarray(samples, dtype="<i2").tobytes()
@@ -418,6 +416,14 @@ class ListeningTests(unittest.TestCase):
             key = self.assert_player(ab, "ab", "AB")
             self.assertEqual({key["trials"]["001"]["labels"][label]["source"] for label in "AB"},
                              {str((left / "a.wav").resolve()), str((right / "a.wav").resolve())})
+
+            sine_wav(right / "other.wav", frequency=440)
+            ab_files = root / "ab-files"
+            code, _, _ = run_module(listening, "--a", left / "a.wav", "--b", right / "other.wav", "--output", ab_files)
+            self.assertEqual(code, 0)
+            key = self.assert_player(ab_files, "ab", "AB")
+            self.assertEqual({key["trials"]["001"]["labels"][label]["source"] for label in "AB"},
+                             {str((left / "a.wav").resolve()), str((right / "other.wav").resolve())})
 
     def test_listening_rejects_incomplete_ab_and_missing_pairs(self):
         with TemporaryDirectory() as directory:

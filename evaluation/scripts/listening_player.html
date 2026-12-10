@@ -62,39 +62,51 @@
   const result = document.querySelector("#result");
   const shareStatus = document.querySelector("#share-status");
   let index = 0;
-  let active = null;
+  let activeSource = null;
 
-  title.textContent = mode === "ab" ? "A/B 試聴" : "単独試聴";
-  document.title = title.textContent;
-  if (mode === "ab") {
-    playRow.innerHTML = `
-      <button type="button" class="play" data-play="A">▶ Aを再生</button>
-      <button type="button" class="play" data-play="B">▶ Bを再生</button>`;
-    prompt.textContent = "どちらの音声が好みですか？";
-    choiceRow.className = "row choices";
-    choiceRow.innerHTML = `
-      <button type="button" data-choice="A">A</button>
-      <button type="button" data-choice="B">B</button>
-      <button type="button" data-choice="indistinguishable">差がわからない</button>`;
-  } else {
-    playRow.style.gridTemplateColumns = "1fr";
-    playRow.innerHTML = `<button type="button" class="play" data-play="A">▶ 音声を再生</button>`;
-    prompt.textContent = "自然さはどれくらいですか？（1: 劣化大 〜 5: 自然）";
-    choiceRow.className = "row scores";
-    choiceRow.innerHTML = [1, 2, 3, 4, 5]
-      .map((score) => `<button type="button" data-score="${score}">${score}</button>`)
-      .join("");
-    note.hidden = false;
+  function setupModeUi() {
+    title.textContent = mode === "ab" ? "A/B 試聴" : "単独試聴";
+    document.title = title.textContent;
+    if (mode === "ab") {
+      playRow.innerHTML = `
+        <button type="button" class="play" data-play="A">▶ Aを再生</button>
+        <button type="button" class="play" data-play="B">▶ Bを再生</button>`;
+      prompt.textContent = "どちらの音声が劣化が少ないですか？";
+      choiceRow.className = "row choices";
+      choiceRow.innerHTML = `
+        <button type="button" data-choice="A">A</button>
+        <button type="button" data-choice="B">B</button>
+        <button type="button" data-choice="indistinguishable">差がわからない</button>`;
+    } else {
+      playRow.style.gridTemplateColumns = "1fr";
+      playRow.innerHTML = `<button type="button" class="play" data-play="A">▶ 音声を再生</button>`;
+      prompt.textContent = "自然さはどれくらいですか？（1: 劣化大 〜 5: 自然）";
+      choiceRow.className = "row scores";
+      choiceRow.innerHTML = [1, 2, 3, 4, 5]
+        .map((score) => `<button type="button" data-score="${score}">${score}</button>`)
+        .join("");
+      note.hidden = false;
+    }
   }
 
-  const playButtons = document.querySelectorAll("[data-play]");
+  function formatResultText() {
+    if (mode === "ab") {
+      const lines = answers.map(({ trial, choice }) =>
+        `${trial}  ${choice === "indistinguishable" ? "差がわからない" : choice}`);
+      return ["A/B 試聴結果", `セッション ID ${session.id}`, ...lines].join("\n");
+    }
+    const lines = answers.map(({ trial, score, note: memo }) =>
+      `${trial}  ${score}${memo ? `  ${memo}` : ""}`);
+    return ["単独試聴結果", `セッション ID ${session.id}`, ...lines].join("\n");
+  }
 
   function showTrial() {
-    active = null;
+    activeSource = null;
     audio.removeAttribute("src");
     audio.load();
     playbackStatus.textContent = "";
     for (const button of playButtons) button.setAttribute("aria-pressed", "false");
+
     const done = index === session.trials.length;
     document.querySelector("#trial").hidden = done;
     document.querySelector("#complete").hidden = !done;
@@ -108,103 +120,94 @@
       note.value = answers[index]?.note || "";
     }
     if (done) {
-      if (mode === "ab") {
-        const lines = answers.map(({ trial, choice }) =>
-          `${trial}  ${choice === "indistinguishable" ? "差がわからない" : choice}`);
-        result.value = ["A/B 試聴結果", `セッション ID ${session.id}`, ...lines].join("\n");
-      } else {
-        const lines = answers.map(({ trial, score, note: memo }) =>
-          `${trial}  ${score}${memo ? `  ${memo}` : ""}`);
-        result.value = ["単独試聴結果", `セッション ID ${session.id}`, ...lines].join("\n");
-      }
+      result.value = formatResultText();
     }
     back.disabled = index === 0;
-  }
-
-  for (const button of playButtons) {
-    button.addEventListener("click", async () => {
-      const label = button.dataset.play;
-      const source = `${session.trials[index]}/${label}.wav`;
-      active = source;
-      audio.src = source;
-      for (const other of playButtons) other.setAttribute("aria-pressed", String(other === button));
-      playbackStatus.textContent = mode === "ab" ? `${label} を選択中` : "音声を選択中";
-      try {
-        await audio.play();
-      } catch (error) {
-        if (active === source && error.name !== "AbortError") {
-          playbackStatus.textContent = mode === "ab"
-            ? `${label} を再生できませんでした。WAV が試行フォルダーにあるか確認してください。`
-            : "音声を再生できませんでした。WAV が試行フォルダーにあるか確認してください。";
-        }
-      }
-    });
   }
 
   function advance() {
     index += 1;
     showTrial();
-    if (index === session.trials.length) {
-      document.querySelector("#copy").focus();
-    } else if (mode === "ab") {
-      document.querySelector("[data-play=A]").focus();
-    } else {
-      document.querySelector("[data-play=A]").focus();
-    }
+    document.querySelector(index === session.trials.length ? "#copy" : "[data-play=A]").focus();
   }
 
-  for (const button of document.querySelectorAll("[data-choice]")) {
-    button.addEventListener("click", () => {
-      answers[index] = { trial: session.trials[index], choice: button.dataset.choice };
-      advance();
+  function bindEvents() {
+    for (const button of playButtons) {
+      button.addEventListener("click", async () => {
+        const label = button.dataset.play;
+        const source = `${session.trials[index]}/${label}.wav`;
+        activeSource = source;
+        audio.src = source;
+        for (const other of playButtons) other.setAttribute("aria-pressed", String(other === button));
+        playbackStatus.textContent = mode === "ab" ? `${label} を選択中` : "音声を選択中";
+        try {
+          await audio.play();
+        } catch (error) {
+          if (activeSource === source && error.name !== "AbortError") {
+            playbackStatus.textContent = mode === "ab"
+              ? `${label} を再生できませんでした。WAV が試行フォルダーにあるか確認してください。`
+              : "音声を再生できませんでした。WAV が試行フォルダーにあるか確認してください。";
+          }
+        }
+      });
+    }
+
+    for (const button of document.querySelectorAll("[data-choice]")) {
+      button.addEventListener("click", () => {
+        answers[index] = { trial: session.trials[index], choice: button.dataset.choice };
+        advance();
+      });
+    }
+
+    for (const button of document.querySelectorAll("[data-score]")) {
+      button.addEventListener("click", () => {
+        answers[index] = {
+          trial: session.trials[index],
+          score: Number(button.dataset.score),
+          note: note.value.trim(),
+        };
+        advance();
+      });
+    }
+
+    back.addEventListener("click", () => {
+      index -= 1;
+      showTrial();
+      if (mode === "ab") {
+        const selected = answers[index]?.choice;
+        document.querySelector(`[data-choice="${selected}"]`)?.focus();
+      } else {
+        const selected = answers[index]?.score;
+        document.querySelector(`[data-score="${selected}"]`)?.focus();
+      }
+    });
+
+    document.querySelector("#copy").addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(result.value);
+        shareStatus.textContent = "コピーしました";
+      } catch {
+        result.focus();
+        result.select();
+        shareStatus.textContent = "結果を選択しました。Ctrl+C または ⌘C でコピーしてください。";
+      }
+    });
+
+    document.querySelector("#download").addEventListener("click", () => {
+      const response = { mode, session_id: session.id, answers };
+      const blob = new Blob([JSON.stringify(response, null, 2) + "\n"], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `${mode}-${session.id.slice(0, 8)}-answers.json`;
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
     });
   }
 
-  for (const button of document.querySelectorAll("[data-score]")) {
-    button.addEventListener("click", () => {
-      answers[index] = {
-        trial: session.trials[index],
-        score: Number(button.dataset.score),
-        note: note.value.trim(),
-      };
-      advance();
-    });
-  }
-
-  back.addEventListener("click", () => {
-    index -= 1;
-    showTrial();
-    if (mode === "ab") {
-      const selected = answers[index]?.choice;
-      document.querySelector(`[data-choice=${selected}]`)?.focus();
-    } else {
-      const selected = answers[index]?.score;
-      document.querySelector(`[data-score="${selected}"]`)?.focus();
-    }
-  });
-
-  document.querySelector("#copy").addEventListener("click", async () => {
-    try {
-      await navigator.clipboard.writeText(result.value);
-      shareStatus.textContent = "コピーしました";
-    } catch {
-      result.focus();
-      result.select();
-      shareStatus.textContent = "結果を選択しました。Ctrl+C または ⌘C でコピーしてください。";
-    }
-  });
-
-  document.querySelector("#download").addEventListener("click", () => {
-    const response = { mode, session_id: session.id, answers };
-    const blob = new Blob([JSON.stringify(response, null, 2) + "\n"], { type: "application/json" });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = `${mode}-${session.id.slice(0, 8)}-answers.json`;
-    link.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-  });
-
+  setupModeUi();
+  const playButtons = document.querySelectorAll("[data-play]");
+  bindEvents();
   showTrial();
 </script>
 </html>
