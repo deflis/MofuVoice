@@ -98,6 +98,10 @@ def main():
     rng = random.Random(args.seed)
     rng.shuffle(order)
     key = {}
+    session_id = secrets.token_hex(16) if args.candidate else None
+    playback_dir = output / "player" if args.candidate else output
+    if args.candidate:
+        playback_dir.mkdir()
     scores = [
         "# ブラインド試聴票", "",
         "自然さは 1（非常に不自然）〜5（自然）。摩擦・破裂、有声／無声の接続、金属音、母音のゆらぎを聴く。",
@@ -109,7 +113,7 @@ def main():
     for index, (clip, shift) in enumerate(order, 1):
         source = clip.source
         trial = f"{index:03d}"
-        trial_dir = output / trial
+        trial_dir = playback_dir / trial
         trial_dir.mkdir()
         positions = list(range(len(runs)))
         rng.shuffle(positions)
@@ -119,14 +123,20 @@ def main():
         labels = []
         for label, (audio, gain), pos in zip("AB", pair, positions):
             write(trial_dir / f"{label}.wav", RATE, audio)
-            labels.append(f"[{label}]({trial}/{label}.wav)")
+            labels.append(f"[{label}]({trial_dir.relative_to(output).as_posix()}/{label}.wav)")
             key[trial]["labels"][label] = {"run_index": pos, "playback_gain_db": float(20 * np.log10(gain))}
         scores.append(f"| {trial} | {' / '.join(labels)} | | | | |")
     (output / "試聴票.md").write_text("\n".join(scores) + "\n", encoding="utf-8")
-    (output / "key.json").write_text(
-        json.dumps({"seed": args.seed, "shifts": shifts, "runs": [meta for _, meta in runs], "trials": key},
-                   ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    metadata = {"seed": args.seed, "shifts": shifts, "runs": [meta for _, meta in runs], "trials": key}
+    if session_id is not None:
+        metadata["session_id"] = session_id
+        template = Path(__file__).with_name("listening_player.html").read_text(encoding="utf-8")
+        session = json.dumps({"id": session_id, "trials": list(key)})
+        (playback_dir / "index.html").write_text(template.replace("__SESSION__", session), encoding="utf-8")
+    (output / "key.json").write_text(json.dumps(metadata, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(f"Wrote {len(order)} trials in {output}. Keep key.json hidden until scoring is complete.")
+    if session_id is not None:
+        print(f"Open {playback_dir / 'index.html'} to listen and share answers.")
 
 
 if __name__ == "__main__":

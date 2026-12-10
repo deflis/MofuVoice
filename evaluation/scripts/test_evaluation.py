@@ -725,6 +725,26 @@ class EvaluationCliTests(unittest.TestCase):
                 self.assertEqual(key["shifts"], expected)
                 self.assertEqual(sorted({trial["semitones"] for trial in key["trials"].values()}), sorted(expected))
 
+    def test_ab_player_can_be_shared_separately_from_the_key(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            corpus_dir, samples, metadata = listening_corpus(root)
+            reference = listening_run(root, "reference", samples, metadata)
+            candidate = listening_run(root, "candidate", samples, metadata)
+            output = root / "ab"
+            self.assertEqual(run_listening(reference, "--candidate", candidate, "--corpus-dir", corpus_dir,
+                                           "--shift", 4, "--output", output)[0], 0)
+            player = output / "player"
+            key = json.loads((output / "key.json").read_text(encoding="utf-8"))
+            page = (player / "index.html").read_text(encoding="utf-8")
+            session = {"id": key["session_id"], "trials": ["001"]}
+            self.assertIn(json.dumps(session), page)
+            self.assertNotIn(str(reference), page)
+            self.assertNotIn(str(candidate), page)
+            self.assertFalse((player / "key.json").exists())
+            for label in "AB":
+                self.assertTrue((player / "001" / f"{label}.wav").is_file())
+
     def test_listening_rejects_formant_shift_and_corpus_mismatches(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)

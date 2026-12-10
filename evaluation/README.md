@@ -118,8 +118,9 @@ python -X utf8 evaluation/scripts/listening.py evaluation/out/phase-locked --shi
 python -X utf8 evaluation/scripts/listening.py evaluation/out/phase-locked --candidate evaluation/out/candidate --shift 4 --output evaluation/out/listening-ab-plus4
 ```
 
-1. 生成された `試聴票.md` の順に試聴して採点します（確定まで `key.json` は開かない）。
-2. 採点確定後に `key.json` を開票し、固定コーパスの場合は [MANIFEST.md](MANIFEST.md) の選定理由と照合します。
+A/B 比較では、出力先の `player/index.html` をブラウザで開きます。A と B を試聴し、「A」「B」「差がわからない」から選ぶと次の試行に進みます。最後に「結果をコピー」でチャットに貼り付けるか、「JSONを保存」で回答ファイルを共有できます。他の人に試聴を依頼する場合は、WAV を含む `player/` フォルダーをそのまま渡してください。
+
+単独評価や自然さを個別に採点する場合は、`試聴票.md` を使います。回答確定後は `key.json` の `trials` で、試行ごとの A/B と評価設定の対応を確認できます。固定コーパスでは [MANIFEST.md](MANIFEST.md) の選定理由と照合できます。
 
 ## 主な出力ファイル
 
