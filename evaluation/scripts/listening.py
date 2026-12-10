@@ -99,26 +99,16 @@ def main():
     if len(runs) == 2 and runs[0][1]["scenarios"] != runs[1][1]["scenarios"]:
         parser.error("A/B requires the same evaluation scenario set")
 
+    mode = "ab" if args.candidate else "single"
+    session_id = secrets.token_hex(16)
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
+    playback_dir = output / "player"
+    playback_dir.mkdir()
     order = [(clip, scenario) for clip in corpus for scenario in scenarios]
     rng = random.Random(args.seed)
     rng.shuffle(order)
     key = {}
-    session_id = secrets.token_hex(16) if args.candidate else None
-    playback_dir = output / "player" if args.candidate else output
-    if args.candidate:
-        playback_dir.mkdir()
-    scores = [
-        "# ブラインド試聴票", "",
-        "採点は DSP 起因の劣化（金属音・ガビつき・歯擦音崩れ・母音のゆらぎ・有声／無声の接続不良）の少なさで行う。",
-        "地声のまま高シフトしたときの声質そのものの違和感や好みは採点基準に含めない。",
-        "自然さは 1（非常に不自然）〜5（自然）。A/B では A・B を個別に採点し、総合の好みは A／B／同等で記録する。",
-        "再生条件と試聴者 ID を記録してから始める。",
-        "", "- 試聴者 ID", "- 日付・再生機器・音量", "",
-        "| 試行 | 音声 | 自然さ A | 自然さ B | 好み | 気づいた箇所／時刻・症状 |",
-        "|---|---|---|---|---|---|",
-    ]
     for index, (clip, scenario_id) in enumerate(order, 1):
         source = clip.source
         trial = f"{index:03d}"
@@ -131,23 +121,23 @@ def main():
         scenario = ALL_KNOWN_SCENARIOS[scenario_id]
         key[trial] = {"source": source.name, "scenario": scenario_id, "semitones": scenario.pitch,
                       "formant_shift": scenario.formant, "labels": {}}
-        labels = []
         for label, (audio, gain), pos in zip("AB", pair, positions):
             write(trial_dir / f"{label}.wav", RATE, audio)
-            labels.append(f"[{label}]({trial_dir.relative_to(output).as_posix()}/{label}.wav)")
             key[trial]["labels"][label] = {"run_index": pos, "playback_gain_db": float(20 * np.log10(gain))}
-        scores.append(f"| {trial} | {' / '.join(labels)} | | | | |")
-    (output / "試聴票.md").write_text("\n".join(scores) + "\n", encoding="utf-8")
-    metadata = {"seed": args.seed, "scenarios": scenarios, "runs": [meta for _, meta in runs], "trials": key}
-    if session_id is not None:
-        metadata["session_id"] = session_id
-        template = Path(__file__).with_name("listening_player.html").read_text(encoding="utf-8")
-        session = json.dumps({"id": session_id, "trials": list(key)})
-        (playback_dir / "index.html").write_text(template.replace("__SESSION__", session), encoding="utf-8")
+    template = Path(__file__).with_name("listening_player.html").read_text(encoding="utf-8")
+    session = json.dumps({"mode": mode, "id": session_id, "trials": list(key)})
+    (playback_dir / "index.html").write_text(template.replace("__SESSION__", session), encoding="utf-8")
+    metadata = {
+        "mode": mode,
+        "session_id": session_id,
+        "seed": args.seed,
+        "scenarios": scenarios,
+        "runs": [meta for _, meta in runs],
+        "trials": key,
+    }
     (output / "key.json").write_text(json.dumps(metadata, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(f"Wrote {len(order)} trials in {output}. Keep key.json hidden until scoring is complete.")
-    if session_id is not None:
-        print(f"Open {playback_dir / 'index.html'} to listen and share answers.")
+    print(f"Open {playback_dir / 'index.html'} to listen and share answers.")
 
 
 if __name__ == "__main__":

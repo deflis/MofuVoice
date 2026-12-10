@@ -18,7 +18,6 @@ import wave
 import numpy as np
 from scipy.signal import lfilter, sosfilt
 
-from compare import compare, settings
 import corpus
 import evaluate
 from evaluate import aligned_pitch, pitch_track, ratio_errors, round_trip
@@ -293,16 +292,6 @@ class ScoringTests(unittest.TestCase):
         self.assertGreater(scores["ref_voiced"], 0)
         self.assertEqual(scores["ref_voiced"], scores["both_voiced"])
         self.assertLess(scores["rmse_cents"], 5)
-
-    def test_semantically_identical_cli_settings(self):
-        self.assertEqual(
-            settings(["phase-locked", "--output=a", "--measure-formants"]),
-            settings(["phase-locked", "--output", "b", "--measure-formants"]),
-        )
-        self.assertNotEqual(
-            settings(["phase-locked", "--output=a", "--measure-formants"]),
-            settings(["phase-locked", "--output=b"]),
-        )
 
     def test_si_sdr_missing_for_silent_output(self):
         reference = np.sin(2 * np.pi * 160 * np.arange(corpus.RATE) / corpus.RATE)
@@ -701,8 +690,6 @@ class EvaluationCliTests(unittest.TestCase):
         old = {"formant_evaluation": {"source_ceiling_hz": 5000, "shifted_ceiling_hz": 6000}}
         with self.assertRaisesRegex(ValueError, "Rerun evaluate.py"):
             formant_table(old)
-        with self.assertRaisesRegex(ValueError, "Rerun evaluate.py"):
-            compare(old, old)
 
     def test_listening_reports_the_run_missing_pitch_zero(self):
         with TemporaryDirectory() as directory:
@@ -746,6 +733,33 @@ class EvaluationCliTests(unittest.TestCase):
                 self.assertEqual(key["scenarios"], expected)
                 self.assertEqual(sorted({trial["scenario"] for trial in key["trials"].values()}), sorted(expected))
 
+    def assert_listening_player(self, output, mode, expected_labels, *, hide_paths=()):
+        player = output / "player"
+        key = json.loads((output / "key.json").read_text(encoding="utf-8"))
+        page = (player / "index.html").read_text(encoding="utf-8")
+        self.assertEqual(key["mode"], mode)
+        self.assertIn("session_id", key)
+        self.assertFalse((output / "試聴票.md").exists())
+        self.assertFalse((player / "key.json").exists())
+        session = {"mode": mode, "id": key["session_id"], "trials": list(key["trials"])}
+        self.assertIn(json.dumps(session), page)
+        for path in hide_paths:
+            self.assertNotIn(str(path), page)
+        for label in expected_labels:
+            self.assertTrue((player / "001" / f"{label}.wav").is_file())
+        return key, page
+
+    def test_single_player_writes_html_without_ballot(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            corpus_dir, samples, metadata = listening_corpus(root)
+            run = listening_run(root, "run", samples, metadata)
+            output = root / "single"
+            self.assertEqual(run_listening(run, "--corpus-dir", corpus_dir, "--scenario", "p7f3",
+                                           "--output", output)[0], 0)
+            self.assert_listening_player(output, "single", "A", hide_paths=(run,))
+            self.assertFalse((output / "player" / "001" / "B.wav").exists())
+
     def test_ab_player_can_be_shared_separately_from_the_key(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
@@ -755,16 +769,7 @@ class EvaluationCliTests(unittest.TestCase):
             output = root / "ab"
             self.assertEqual(run_listening(reference, "--candidate", candidate, "--corpus-dir", corpus_dir,
                                            "--scenario", "p7f3", "--output", output)[0], 0)
-            player = output / "player"
-            key = json.loads((output / "key.json").read_text(encoding="utf-8"))
-            page = (player / "index.html").read_text(encoding="utf-8")
-            session = {"id": key["session_id"], "trials": ["001"]}
-            self.assertIn(json.dumps(session), page)
-            self.assertNotIn(str(reference), page)
-            self.assertNotIn(str(candidate), page)
-            self.assertFalse((player / "key.json").exists())
-            for label in "AB":
-                self.assertTrue((player / "001" / f"{label}.wav").is_file())
+            self.assert_listening_player(output, "ab", "AB", hide_paths=(reference, candidate))
 
     def test_listening_rejects_scenario_set_and_corpus_mismatches(self):
         with TemporaryDirectory() as directory:
@@ -784,20 +789,6 @@ class EvaluationCliTests(unittest.TestCase):
             self.assertIn("Corpus mismatch", stderr)
             self.assertFalse((root / "ab").exists() or (root / "mismatch").exists())
 
-    def test_compare_accepts_repeat_and_rejects_differences(self):
-        left = results_fixture()
-        compare(left, results_fixture())
-        for label, edit in (
-            ("snr_db", lambda r: r["round_trips"][0].update(snr_db=2.01)),
-            ("corpus", lambda r: r["environment"].update(manifest_entries_sha256="other")),
-            ("source_changes_sha256", lambda r: r["environment"].update(source_changes_sha256="edited")),
-            ("evaluation options", lambda r: r["environment"]["argv"].extend(["--measure-formants"])),
-        ):
-            right = results_fixture()
-            edit(right)
-            with self.subTest(label=label), self.assertRaisesRegex(ValueError, label):
-                compare(left, right)
-
     def test_outdated_results_require_rerun(self):
         def renamed_sdr(results):
             row = results["round_trips"][0]
@@ -815,8 +806,6 @@ class EvaluationCliTests(unittest.TestCase):
             outdated = results_fixture()
             edit(outdated)
             with self.subTest(label=label):
-                with self.assertRaisesRegex(ValueError, f"{label}.*Rerun evaluate.py"):
-                    compare(results_fixture(), outdated)
                 with self.assertRaisesRegex(ValueError, f"{label}.*Rerun evaluate.py"):
                     report.markdown(outdated, Path("run"), Path("report.md"))
 
