@@ -21,7 +21,8 @@ def collect_inputs(paths):
 def pair_by_name(left, right):
     left_files = list_wavs(left)
     right_list = list_wavs(right)
-    if len(left_files) == 1 and len(right_list) == 1:
+    # Explicit file paths may differ in name; directories always pair by filename.
+    if left.is_file() and right.is_file() and len(left_files) == 1 and len(right_list) == 1:
         return [(left_files[0], right_list[0])]
     right_files = {path.name: path for path in right_list}
     if len(right_files) != len(right_list):
@@ -110,10 +111,11 @@ def plan_trials(args, parser):
 def write_ab_trial(trial, trial_dir, pair_paths, ref_index, rng):
     left, right = pair_paths
     candidates = [wave_float(left), wave_float(right)]
+    # Normalize against a stable source before label shuffle so seed only blinds order.
+    reference = resolve_reference(ref_index, left, candidates[0])
     positions = [0, 1]
     rng.shuffle(positions)
     ordered = [candidates[pos] for pos in positions]
-    reference = resolve_reference(ref_index, left, ordered[0])
     rendered = playback_pair(reference, ordered)
 
     sources = [left, right]

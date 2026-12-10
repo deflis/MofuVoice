@@ -57,7 +57,8 @@ def dump_json(payload, output):
 def pair_wavs(reference, processed):
     refs = list_wavs(reference)
     outs = list_wavs(processed)
-    if len(refs) == 1 and len(outs) == 1:
+    # Explicit file paths may differ in name; directories always pair by filename.
+    if reference.is_file() and processed.is_file() and len(refs) == 1 and len(outs) == 1:
         return [(refs[0], outs[0])]
     by_name = {path.name: path for path in outs}
     if len(by_name) != len(outs):
@@ -111,7 +112,7 @@ def exclusive_lock(path):
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a+b") as handle:
         if not try_lock(handle):
-            print(f"Waiting for another process to release {path}", flush=True)
+            print(f"Waiting for another process to release {path}", file=sys.stderr, flush=True)
             while not try_lock(handle):
                 time.sleep(0.5)
         try:

@@ -326,6 +326,25 @@ class ScoringTests(unittest.TestCase):
             self.assertEqual([(a.name, b.name) for a, b in pairs], [("a.wav", "a.wav"), ("b.wav", "b.wav")])
             with self.assertRaisesRegex(ValueError, "Missing processed WAV"):
                 score.pair_wavs(left, right / "a.wav")
+            only_left = root / "only-left"
+            only_right = root / "only-right"
+            only_left.mkdir()
+            only_right.mkdir()
+            sine_wav(only_left / "utterance1.wav")
+            sine_wav(only_right / "utterance2.wav")
+            with self.assertRaisesRegex(ValueError, "Missing processed WAV for utterance1.wav"):
+                score.pair_wavs(only_left, only_right)
+            # Explicit files may still differ in name.
+            pairs = score.pair_wavs(only_left / "utterance1.wav", only_right / "utterance2.wav")
+            self.assertEqual([(a.name, b.name) for a, b in pairs], [("utterance1.wav", "utterance2.wav")])
+
+    def test_lock_wait_message_goes_to_stderr(self):
+        with TemporaryDirectory() as directory, \
+                patch.object(score.sys, "stderr", io.StringIO()) as stderr, \
+                patch.object(score, "try_lock", side_effect=[False, True]):
+            with score.exclusive_lock(Path(directory) / ".lock"):
+                pass
+            self.assertIn("Waiting for another process to release", stderr.getvalue())
 
     def test_bad_formant_ceiling_is_rejected(self):
         with TemporaryDirectory() as directory:
@@ -424,6 +443,38 @@ class ListeningTests(unittest.TestCase):
             key = self.assert_player(ab_files, "ab", "AB")
             self.assertEqual({key["trials"]["001"]["labels"][label]["source"] for label in "AB"},
                              {str((left / "a.wav").resolve()), str((right / "other.wav").resolve())})
+
+            mismatched = root / "mismatched"
+            mismatched.mkdir()
+            sine_wav(mismatched / "utterance2.wav")
+            code, _, stderr = run_module(listening, "--a", left, "--b", mismatched, "--output", root / "bad-dirs")
+            self.assertEqual(code, 2)
+            self.assertIn("Missing matching WAV for a.wav on the B side", stderr)
+
+    def test_ab_normalization_is_stable_across_seeds_without_ref(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            left = root / "left"
+            right = root / "right"
+            left.mkdir()
+            right.mkdir()
+            # Left has continuous energy; right is mostly silent then a burst.
+            frames = corpus.MIN_EVALUATION_FRAMES
+            active = np.rint(8000 * np.sin(2 * np.pi * 220 * np.arange(frames) / corpus.RATE))
+            quiet = np.zeros(frames)
+            quiet[-frames // 10:] = active[-frames // 10:]
+            write_wav(left / "a.wav", active)
+            write_wav(right / "a.wav", quiet)
+            gains = []
+            for seed, name in ((1, "seed-1"), (2, "seed-2")):
+                code, _, _ = run_module(listening, "--a", left, "--b", right, "--seed", str(seed),
+                                        "--output", root / name)
+                self.assertEqual(code, 0)
+                key = json.loads((root / name / "key.json").read_text(encoding="utf-8"))
+                by_source = {row["source"]: row["playback_gain_db"]
+                             for row in key["trials"]["001"]["labels"].values()}
+                gains.append(by_source)
+            self.assertEqual(gains[0], gains[1])
 
     def test_listening_rejects_incomplete_ab_and_missing_pairs(self):
         with TemporaryDirectory() as directory:
