@@ -90,6 +90,9 @@ struct AlignedSample {
     tract: VocalTract,
     dry: f64,
     aperiodic: f64,
+    period: f64,
+    pitch: f64,
+    cycle_sample: f64,
     voicing: f64,
     gci_confidence: f64,
     transient: f64,
@@ -98,6 +101,13 @@ struct AlignedSample {
 pub(crate) struct AwSbLppsola {
     config: AwSbLppsolaConfig,
     low_rate: f64,
+    cycle_low: f64,
+    cycle_low_alpha: f64,
+    periodic_power: [f64; 2],
+    periodic_power_alpha: f64,
+    source_tone_phase: f64,
+    source_tone: [f64; 2],
+    source_tone_alpha: f64,
     high_time: u64,
     splitter: SubbandSplitter,
     recombiner: SubbandRecombiner,
@@ -119,6 +129,8 @@ pub(crate) struct AwSbLppsola {
     gci: GciDetector,
     latest_gci: Option<(f64, f64)>,
     separator: CausalPeriodicSeparator,
+    low_band_mix: f64,
+    low_band_mix_step: f64,
     voicing: f64,
     voicing_attack: f64,
     voicing_release: f64,
@@ -166,12 +178,19 @@ impl AwSbLppsola {
         Ok(Self {
             config,
             low_rate,
+            cycle_low: 0.0,
+            cycle_low_alpha: 1.0 - (-std::f64::consts::TAU * 650.0 / low_rate).exp(),
+            periodic_power: [0.0; 2],
+            periodic_power_alpha: 1.0 - (-1.0 / (0.012 * low_rate)).exp(),
+            source_tone_phase: 0.0,
+            source_tone: [0.0; 2],
+            source_tone_alpha: 1.0 - (-std::f64::consts::TAU * 25.0 / low_rate).exp(),
             high_time: 0,
             splitter,
             recombiner: SubbandRecombiner::new(0),
             pre_emphasis: PreEmphasis::new(0.97)?,
             de_emphasis: DeEmphasis::new(0.97)?,
-            analyzer: LpcAnalyzer::new(low_rate, config.lpc_method, 0.996)?,
+            analyzer: LpcAnalyzer::new(low_rate, config.lpc_method, 0.993)?,
             analysis_history: [0.0; LPC_WINDOW_LEN],
             analysis_scratch: [0.0; LPC_WINDOW_LEN],
             analysis_cursor: 0,
@@ -187,6 +206,8 @@ impl AwSbLppsola {
             gci: GciDetector::new(low_rate)?,
             latest_gci: None,
             separator: CausalPeriodicSeparator::new(low_rate)?,
+            low_band_mix: 0.0,
+            low_band_mix_step: (0.0025 * low_rate).ceil().recip(),
             voicing: 0.0,
             voicing_attack: 1.0 - (-1.0 / (0.005 * low_rate)).exp(),
             voicing_release: 1.0 - (-1.0 / (0.003 * low_rate)).exp(),
@@ -206,6 +227,9 @@ impl AwSbLppsola {
                     tract: initial_tract,
                     dry: 0.0,
                     aperiodic: 0.0,
+                    period: 0.0,
+                    pitch: 1.0,
+                    cycle_sample: 0.0,
                     voicing: 0.0,
                     gci_confidence: 0.0,
                     transient: 0.0,
@@ -331,9 +355,25 @@ impl AwSbLppsola {
             });
         }
 
+        // Require periodicity in the input at the tracked F0 before routing observed
+        // low-band excitation. The F0 confidence may also come from this input channel.
+        let acoustic_strength = if f0.voiced && self.config.enable_periodic_separation {
+            (f0.voicing_confidence.min(self.f0.acoustic_periodicity()) - 0.25).max(0.0)
+        } else {
+            0.0
+        };
+        let low_band_target = if f0.voiced && self.config.enable_periodic_separation {
+            ((self.f0.acoustic_periodicity() - 0.15) / 0.15).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        // Slew across an F0 analysis interval and reach zero within that interval
+        // when input periodicity disappears.
+        self.low_band_mix += (low_band_target - self.low_band_mix)
+            .clamp(-self.low_band_mix_step, self.low_band_mix_step);
         let separated = if self.config.enable_periodic_separation {
             self.separator
-                .process_sample(time, dry, f0.voicing_confidence)
+                .process_sample(time, dry, f0.voicing_confidence, self.low_band_mix)
         } else {
             SeparatedResidual {
                 periodic: dry,
@@ -343,8 +383,11 @@ impl AwSbLppsola {
             }
         };
         self.psola.push_periodic_sample(time, separated.periodic);
+        // Crossfade across voicing boundaries. The aligned transient gate also shields
+        // the output from grains synthesized with excitation from other input times.
         let voicing_target = if f0.voiced {
             f0.voicing_confidence
+                .max((acoustic_strength / 0.30).min(1.0))
         } else {
             0.0
         };
@@ -356,12 +399,15 @@ impl AwSbLppsola {
         self.voicing += voicing_alpha * (voicing_target - self.voicing);
         let gci_confidence = self
             .latest_gci
-            .filter(|(mark, _)| time as f64 - mark <= 2.0 * f0.period_low)
+            .filter(|(mark, _)| time as f64 - mark <= 3.0 * f0.period_low)
             .map_or(0.0, |(_, confidence)| confidence);
         self.aligned[time as usize & ALIGN_MASK] = AlignedSample {
             tract: self.inverse_tract,
             dry,
             aperiodic: separated.aperiodic,
+            period: if f0.voiced { f0.period_low } else { 0.0 },
+            pitch,
+            cycle_sample: 0.0,
             voicing: self.voicing,
             gci_confidence,
             transient: separated.transient,
@@ -375,10 +421,54 @@ impl AwSbLppsola {
         let aligned = self.aligned[source_time as usize & ALIGN_MASK];
         // At unity the same residual and exact coefficient sequence enter the inverse pair
         // even when the dry output bypass is disabled.
-        let use_wet = covered && aligned.voicing > 0.0 && !is_unity(pitch);
+        let mix = aligned.voicing * (1.0 - aligned.transient);
+        let use_wet = covered && mix > 0.0 && !is_unity(pitch);
+        let source_periodic = aligned.dry - aligned.aperiodic;
+        for (power, sample) in self
+            .periodic_power
+            .iter_mut()
+            .zip([source_periodic, periodic])
+        {
+            let observed = if use_wet { sample * sample * mix } else { 0.0 };
+            *power += self.periodic_power_alpha * (observed - *power);
+        }
         let residual = if use_wet {
-            let mix = aligned.voicing * (1.0 - 0.5 * aligned.transient);
-            (1.0 - mix) * aligned.dry + mix * (periodic + aligned.aperiodic)
+            let original = (1.0 - mix) * aligned.dry + mix * aligned.aperiodic;
+            // Fade out residual corrections when pitch changes across the synthesis delay.
+            let pitch_stability = (1.0 - (pitch / aligned.pitch - 1.0).abs() / 0.05).max(0.0);
+            let lag = aligned.period.floor() as u64;
+            let mut leakage = 0.0;
+            // Cancel some source-period energy left in the unshifted feed.
+            // Use historical samples only while the voiced period is stable.
+            let has_history =
+                pitch > 1.0 && lag > 0 && time - source_time + lag + 1 < ALIGN_RING as u64;
+            if let (true, Some(previous_time)) = (has_history, source_time.checked_sub(lag + 1)) {
+                let older = self.aligned[previous_time as usize & ALIGN_MASK];
+                let newer = self.aligned[(previous_time + 1) as usize & ALIGN_MASK];
+                if (older.period - aligned.period).abs() <= 0.1 * aligned.period
+                    && (newer.period - aligned.period).abs() <= 0.1 * aligned.period
+                {
+                    let fraction = aligned.period.fract();
+                    let previous = |sample: AlignedSample| {
+                        ((1.0 - mix) * sample.dry + mix * sample.aperiodic)
+                            * (1.0 - sample.transient)
+                    };
+                    leakage = 0.5
+                        * (pitch - 1.0).min(1.0)
+                        * mix
+                        * pitch_stability
+                        * ((1.0 - fraction) * previous(newer) + fraction * previous(older));
+                }
+            }
+            // Restore energy lost when a downshift stretches the excitation
+            // between synthesis marks. Limit recovery when coverage is weak.
+            let level_ratio = ((self.periodic_power[0] + 1e-12) / (self.periodic_power[1] + 1e-12))
+                .sqrt()
+                .clamp(1.0, 1.6);
+            let gain =
+                1.0 + (5.0 * (1.0 - pitch)).clamp(0.0, 1.0) * pitch_stability * (level_ratio - 1.0);
+            let aperiodic_reduction = 0.8 * (gain - 1.0) * mix * aligned.aperiodic;
+            original + mix * periodic * gain - aperiodic_reduction - leakage
         } else {
             aligned.dry
         };
@@ -389,8 +479,57 @@ impl AwSbLppsola {
             self.last_synthesis = lpc;
             self.last_excitation = residual;
         }
-        self.de_emphasis
-            .process(self.synthesis.process_sample(residual, &lpc))
+        let mut output = self
+            .de_emphasis
+            .process(self.synthesis.process_sample(residual, &lpc));
+        // Near an octave up, the source fundamental sits below the shifted
+        // harmonics. Track its complex amplitude and remove part of the leak.
+        let octave_mix = (2.0 * (pitch - 1.5)).clamp(0.0, 1.0);
+        if octave_mix > 0.0 && aligned.period > 0.0 {
+            self.source_tone_phase = (self.source_tone_phase + aligned.period.recip()).fract();
+            let (sin, cos) = (std::f64::consts::TAU * self.source_tone_phase).sin_cos();
+            let transient_gate = 1.0 - aligned.transient;
+            let observed = output * transient_gate;
+            self.source_tone[0] += self.source_tone_alpha * (observed * cos - self.source_tone[0]);
+            self.source_tone[1] += self.source_tone_alpha * (observed * sin - self.source_tone[1]);
+            if use_wet {
+                let source_tone = 2.0 * (self.source_tone[0] * cos + self.source_tone[1] * sin);
+                output -= 0.6 * octave_mix * transient_gate * source_tone;
+            }
+        } else {
+            self.source_tone_phase = 0.0;
+            self.source_tone = [0.0; 2];
+        }
+        self.cycle_low +=
+            self.cycle_low_alpha * (output * (1.0 - aligned.transient) - self.cycle_low);
+        // Broaden cycle averaging when a downshift stretches output cycles or
+        // a large upshift leaves alternating cycles from the source period.
+        let broadband_mix = (4.0 * (1.0 - pitch))
+            .max(1.3 * (pitch - 1.5))
+            .clamp(0.0, 0.65);
+        let cycle_sample = self.cycle_low + broadband_mix * (output - self.cycle_low);
+        self.aligned[source_time as usize & ALIGN_MASK].cycle_sample = cycle_sample;
+
+        // Average the selected bands across consecutive output cycles.
+        let output_period = aligned.period / pitch;
+        let lag = output_period.floor() as u64;
+        let has_history = use_wet && lag > 0 && time - source_time + lag + 1 < ALIGN_RING as u64;
+        if let (true, Some(previous_time)) = (has_history, source_time.checked_sub(lag + 1)) {
+            let older = self.aligned[previous_time as usize & ALIGN_MASK];
+            let newer = self.aligned[(previous_time + 1) as usize & ALIGN_MASK];
+            if (older.period - aligned.period).abs() <= 0.1 * aligned.period
+                && (newer.period - aligned.period).abs() <= 0.1 * aligned.period
+            {
+                let fraction = output_period.fract();
+                let previous =
+                    (1.0 - fraction) * newer.cycle_sample + fraction * older.cycle_sample;
+                let weight = 0.5
+                    * aligned.voicing.sqrt()
+                    * (1.0 - aligned.transient.max(older.transient).max(newer.transient));
+                return output + weight * (previous - cycle_sample);
+            }
+        }
+        output
     }
 
     fn update_vocal_tract(&mut self, time: u64, emphasized: f64) {
@@ -592,6 +731,11 @@ impl AwSbLppsola {
         self.gci.reset();
         self.latest_gci = None;
         self.separator.reset();
+        self.low_band_mix = 0.0;
+        self.cycle_low = 0.0;
+        self.periodic_power = [0.0; 2];
+        self.source_tone_phase = 0.0;
+        self.source_tone = [0.0; 2];
         self.voicing = 0.0;
         self.clock = ContinuousPitchClock::new();
         self.clock_marks.fill(0.0);
@@ -603,6 +747,9 @@ impl AwSbLppsola {
             tract: self.initial_tract,
             dry: 0.0,
             aperiodic: 0.0,
+            period: 0.0,
+            pitch: 1.0,
+            cycle_sample: 0.0,
             voicing: 0.0,
             gci_confidence: 0.0,
             transient: 0.0,
@@ -1683,6 +1830,57 @@ mod tests {
         assert_eq!(blends[0], 0.0);
         assert_eq!(blends[1], 1.0);
         assert!((0.01..0.99).contains(&blends[2]), "{blends:?}");
+    }
+
+    #[test]
+    fn low_band_mix_smooths_voicing_changes_per_sample_and_resets() {
+        let rate = 48_000;
+        let mut dsp = AwSbLppsola::new(rate, AwSbLppsolaConfig::default()).unwrap();
+        let voiced_len = 12_000;
+        let mut input = vowel(rate, voiced_len, F0);
+        input.resize(2 * voiced_len, 0.0);
+        let mut peak_mix = 0.0_f64;
+        for (time, sample) in input.into_iter().enumerate() {
+            let before = dsp.low_band_mix;
+            dsp.push(sample, 1.5, true, 1.0);
+            let change = dsp.low_band_mix - before;
+            assert!(
+                change.abs() <= dsp.low_band_mix_step + 1e-12,
+                "routing coefficient stepped by {change} at {time}"
+            );
+            peak_mix = peak_mix.max(dsp.low_band_mix);
+        }
+        assert!(peak_mix > 0.99);
+        assert_eq!(dsp.low_band_mix, 0.0);
+        dsp.reset();
+        assert_eq!(dsp.low_band_mix, 0.0);
+    }
+
+    #[test]
+    fn strong_aligned_transient_uses_dry_excitation_during_voiced_synthesis() {
+        let burst_time = 6_000;
+        let mut input = vowel(24_000, burst_time + FIXED_DELAY_LOW + 1, F0);
+        input[burst_time] = 1.0;
+        let config = AwSbLppsolaConfig {
+            enable_highband_processing: false,
+            synthesis_mode: SynthesisMode::WindowedPsola,
+            ..AwSbLppsolaConfig::default()
+        };
+        let mut dsp = AwSbLppsola::new(48_000, config).unwrap();
+        // Drive the low-rate path directly so the burst's input timestamp is exact.
+        for (time, sample) in input.into_iter().enumerate() {
+            dsp.high_time = 2 * time as u64 + 1;
+            dsp.process_low(sample, 1.5, 1.0);
+            if time == burst_time - 1 {
+                assert!(dsp.low_band_mix > 0.99);
+                assert!(dsp.low_covered);
+            }
+        }
+        let aligned = dsp.aligned[burst_time & ALIGN_MASK];
+        assert_eq!(aligned.transient, 1.0);
+        assert!(aligned.voicing > 0.99);
+        assert_eq!(dsp.last_excitation.to_bits(), aligned.dry.to_bits());
+        assert!(!dsp.low_covered);
     }
 
     #[test]

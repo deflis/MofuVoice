@@ -355,6 +355,7 @@ pub(crate) struct F0Estimator {
     candidates: Vec<F0Candidate>,
 
     latest: F0Estimate,
+    acoustic_periodicity: f64,
     prev_period_f0: f64,
     prev_voiced: bool,
     unvoiced_hops: usize,
@@ -413,6 +414,7 @@ impl F0Estimator {
             curve_scratch: Vec::with_capacity(max_lag_eval),
             candidates: Vec::with_capacity(max_lag_eval * 2 + 16),
             latest: F0Estimate::default(),
+            acoustic_periodicity: 0.0,
             prev_period_f0: 0.0,
             prev_voiced: false,
             unvoiced_hops: 0,
@@ -444,6 +446,7 @@ impl F0Estimator {
         self.candidates.clear();
 
         self.latest = F0Estimate::default();
+        self.acoustic_periodicity = 0.0;
         self.prev_period_f0 = 0.0;
         self.prev_voiced = false;
         self.unvoiced_hops = 0;
@@ -454,6 +457,12 @@ impl F0Estimator {
     /// Returns the most recent F0 estimate.
     pub(crate) fn latest(&self) -> F0Estimate {
         self.latest
+    }
+
+    /// Low-band input evidence at the tracked period, before inverse filtering.
+    /// The voicing estimate can itself use this same input channel as its sole evidence.
+    pub(crate) fn acoustic_periodicity(&self) -> f64 {
+        self.acoustic_periodicity
     }
 
     /// Pushes one low-rate sample pair `(low_audio, lpc_residual)`, internally decimates by 2,
@@ -1200,6 +1209,7 @@ impl F0Estimator {
         const MIN_RMS: f64 = 1e-5;
         const FULL_RMS: f64 = 1e-4;
         const UNVOICED_CMNDF: f64 = 0.55;
+        self.acoustic_periodicity = 0.0;
 
         let rms_audio = Self::prepare_zero_mean_window(
             &self.ring_audio,
@@ -1772,6 +1782,17 @@ impl F0Estimator {
 
             let period_low = 2.0 * lag_f0;
             let f0_hz = (self.low_sample_rate / period_low).clamp(MIN_F0_HZ, MAX_F0_HZ);
+            if audio_active {
+                let acoustic_diff = Self::eval_frac_diff(
+                    &self.work_audio,
+                    &self.cubic_audio,
+                    self.ref_base,
+                    self.window_len,
+                    lag_f0,
+                );
+                self.acoustic_periodicity =
+                    ((MAX_VOICING_DIFF - acoustic_diff) / MAX_VOICING_DIFF).clamp(0.0, 1.0);
+            }
 
             if self.prev_voiced && self.prev_period_f0 > 0.0 {
                 let prev_period_low = 2.0 * self.prev_period_f0;
@@ -3256,6 +3277,32 @@ mod tests {
         assert!(F0Estimator::new(24_000.0).is_ok());
         assert!(GciDetector::new(22_050.0).is_ok());
         assert!(GciDetector::new(24_000.0).is_ok());
+    }
+
+    #[test]
+    fn input_periodicity_uses_only_audio_even_when_either_channel_can_track_f0() {
+        let rate = 24_000.0;
+        let mut estimator = F0Estimator::new(rate).unwrap();
+        for input_has_tone in [true, false] {
+            estimator.reset();
+            for time in 0..4800 {
+                let tone = (2.0 * PI * 150.0 * f64::from(time) / rate).sin();
+                let (audio, residual) = if input_has_tone {
+                    (tone, 0.0)
+                } else {
+                    (0.0, tone)
+                };
+                estimator.push_low_pair(audio, residual);
+            }
+            let f0 = estimator.latest();
+            assert!(f0.voiced && f0.voicing_confidence > 0.9);
+            assert!((f0.f0_hz - 150.0).abs() < 1.0);
+            if input_has_tone {
+                assert!(estimator.acoustic_periodicity() > 0.9);
+            } else {
+                assert_eq!(estimator.acoustic_periodicity(), 0.0);
+            }
+        }
     }
 
     #[test]

@@ -333,12 +333,15 @@ impl CausalPeriodicSeparator {
     ///
     /// Out-of-order/duplicate timestamps are rejected without mutating internal state.
     /// Forward timestamp gaps cleanly reset filter, correlation, and template state.
+    /// `low_band_mix` is the smoothed weight for routing observed low-band residual,
+    /// based on input periodicity at the tracked F0.
     /// Guarantees `out.periodic + out.aperiodic == residual` for all finite inputs.
     pub(crate) fn process_sample(
         &mut self,
         time: u64,
         residual: f64,
         voicing_confidence: f64,
+        low_band_mix: f64,
     ) -> SeparatedResidual {
         let residual_finite = residual.is_finite();
         let clean_residual = if residual_finite { residual } else { 0.0 };
@@ -449,6 +452,15 @@ impl CausalPeriodicSeparator {
             self.q_smooth_hi = 0.0;
         }
 
+        // Commit the deferred GCI after projecting the previous template, so the
+        // cycle-level transient can protect this sample without reprojecting it.
+        if let Some(pending) = self.pending_gci {
+            if self.latest_time >= pending.gci_ceil {
+                self.pending_gci = None;
+                self.apply_gci(pending);
+            }
+        }
+
         let tr_gate = 1.0 - self.transient;
         let q_lo = (self.q_smooth_lo * stale_factor * tr_gate).clamp(0.0, 1.0);
         let q_hi = (self.q_smooth_hi * stale_factor * tr_gate).clamp(0.0, 1.0);
@@ -460,17 +472,20 @@ impl CausalPeriodicSeparator {
         }
 
         let emit_periodic = self.has_full_template && stale_factor > 0.0 && !silence_unvoiced;
+        let low_band_mix = sanitize_unit(low_band_mix);
+        let observed_low = low_band_mix * tr_gate * e_lo;
         let raw_e_per = if emit_periodic {
-            combine_bands_safe(q_lo, p_lo, q_hi, p_hi)
+            let template_low = (1.0 - low_band_mix) * q_lo * p_lo;
+            combine_bands_safe(1.0, observed_low + template_low, q_hi, p_hi)
         } else {
-            Some(0.0)
+            Some(observed_low)
         };
 
         // Bound projected periodic energy against local input amplitude. Scaling historical
         // envelope by `voicing` ensures zero-input unvoiced frames never synthesize
         // opposite-polarity periodic/aperiodic pairs even after broad steady waveforms.
         let hist_amp = 0.5 * self.fast_input_amp * voicing;
-        let avail_amp = raw_abs.max(hist_amp);
+        let avail_amp = raw_abs.max(hist_amp).max(observed_low.abs());
         let max_per_amp = if avail_amp > f64::MAX / 1.5 {
             f64::MAX
         } else {
@@ -511,14 +526,6 @@ impl CausalPeriodicSeparator {
         } else {
             0.0
         };
-
-        // Finalize any deferred GCI whose coordinate is now causally resident in the ring.
-        if let Some(pending) = self.pending_gci {
-            if self.latest_time >= pending.gci_ceil {
-                self.pending_gci = None;
-                self.apply_gci(pending);
-            }
-        }
 
         let out_transient = if residual_finite && self.transient.is_finite() {
             self.transient.clamp(0.0, 1.0)
@@ -1549,6 +1556,29 @@ mod tests {
     }
 
     #[test]
+    fn confident_f0_routes_low_band_before_the_gci_template_is_ready() {
+        let mut sep = CausalPeriodicSeparator::new(24_000.0).unwrap();
+        let mut fundamental_leak = 0.0;
+        let mut high_band_retained = 0.0;
+        let mut frames = 0;
+        for t in 0..2400 {
+            let fundamental = (2.0 * PI * t as f64 / 160.0).sin();
+            let high = if t % 2 == 0 { 1.0 } else { -1.0 };
+            let residual = 0.2 * fundamental + 0.03 * high;
+            let out = sep.process_sample(t, residual, 0.8, 1.0);
+            assert!((out.periodic + out.aperiodic - residual).abs() < 1e-15);
+            if t >= 800 {
+                fundamental_leak += out.aperiodic * fundamental;
+                high_band_retained += out.aperiodic * high;
+                frames += 1;
+            }
+        }
+        assert!(fundamental_leak.abs() * 2.0 / f64::from(frames) < 0.01);
+        assert!((high_band_retained / f64::from(frames) - 0.03).abs() < 1e-6);
+        assert_eq!(sep.pulse_localization(), 0.0);
+    }
+
+    #[test]
     fn exact_reconstruction_invariant() {
         let fs = 24_000.0;
         let period = 200usize;
@@ -1558,7 +1588,7 @@ mod tests {
         let mut sep = CausalPeriodicSeparator::new(fs).unwrap();
         for t in 0..total_samples {
             let r = glottal_pulse_sample(t % period, period);
-            let out = sep.process_sample(t as u64, r, 1.0);
+            let out = sep.process_sample(t as u64, r, 1.0, 0.0);
             if t % period == 0 {
                 sep.notify_gci(t as f64, period as f64, 1.0, 1.0);
             }
@@ -1575,7 +1605,7 @@ mod tests {
         let mut rng = TestRng::new(0x1234_5678_9abc_def0);
         for t in 0..total_samples {
             let r = rng.next_unit_signed();
-            let out = sep.process_sample(t as u64, r, 0.8);
+            let out = sep.process_sample(t as u64, r, 0.8, 0.0);
             if t % period == 0 {
                 sep.notify_gci(t as f64, period as f64, 0.8, 0.9);
             }
@@ -1589,7 +1619,7 @@ mod tests {
         sep.reset();
         for t in 0..total_samples {
             let r = glottal_pulse_sample(t % period, period) + 0.05 * rng.next_unit_signed();
-            let out = sep.process_sample(t as u64, r, 0.95);
+            let out = sep.process_sample(t as u64, r, 0.95, 0.0);
             if t % period == 0 {
                 sep.notify_gci(t as f64, period as f64, 0.95, 0.95);
             }
@@ -1606,7 +1636,7 @@ mod tests {
             if (1060..1072).contains(&t) {
                 r += 4.0 * rng.next_unit_signed();
             }
-            let out = sep.process_sample(t as u64, r, 1.0);
+            let out = sep.process_sample(t as u64, r, 1.0, 0.0);
             if t % period == 0 {
                 sep.notify_gci(t as f64, period as f64, 1.0, 1.0);
             }
@@ -1633,7 +1663,7 @@ mod tests {
             } else {
                 (pulse, 1.0, is_gci)
             };
-            let out = sep.process_sample(t as u64, r, v);
+            let out = sep.process_sample(t as u64, r, v, 0.0);
             if send_gci {
                 sep.notify_gci(t as f64, period as f64, v, 0.95);
             }
@@ -1666,7 +1696,7 @@ mod tests {
 
             for t in 0..(period * total_cycles) {
                 let r = glottal_pulse_sample(t % period, period);
-                let out = sep.process_sample(t as u64, r, 1.0);
+                let out = sep.process_sample(t as u64, r, 1.0, 0.0);
                 if t % period == 0 {
                     sep.notify_gci(t as f64, period as f64, 1.0, 1.0);
                 }
@@ -1744,7 +1774,7 @@ mod tests {
 
         for t in 0..total_samples {
             let r = rng.next_unit_signed();
-            let out = sep.process_sample(t as u64, r, 0.0);
+            let out = sep.process_sample(t as u64, r, 0.0, 0.0);
             if t % 200 == 0 {
                 sep.notify_gci(t as f64, 200.0, 0.0, 0.5);
             }
@@ -1766,7 +1796,7 @@ mod tests {
 
             for t in 0..total_samples {
                 let r = rng.next_unit_signed();
-                let out = sep.process_sample(t as u64, r, 0.8);
+                let out = sep.process_sample(t as u64, r, 0.8, 0.0);
                 if t % period == 0 {
                     sep.notify_gci(t as f64, period as f64, 0.8, 0.9);
                 }
@@ -1813,7 +1843,7 @@ mod tests {
                 rng.next_unit_signed()
             };
             let v = if in_voiced { 1.0 } else { 0.8 };
-            let out = sep.process_sample(t as u64, r, v);
+            let out = sep.process_sample(t as u64, r, v, 0.0);
             if t % period == 0 {
                 sep.notify_gci(t as f64, period as f64, v, 0.95);
             }
@@ -1864,7 +1894,7 @@ mod tests {
             let noise = 0.07 * rng.next_unit_signed();
             let r = pulse + noise;
 
-            let out = sep.process_sample(t as u64, r, 0.95);
+            let out = sep.process_sample(t as u64, r, 0.95, 0.0);
             if t % period == 0 {
                 sep.notify_gci(t as f64, period as f64, 0.95, 0.95);
             }
@@ -1913,9 +1943,9 @@ mod tests {
         let mut delayed30 = CausalPeriodicSeparator::new(fs).unwrap();
         for t in 0..=230 {
             let r = (t as f64) / (period as f64);
-            let _ = imm.process_sample(t as u64, r, 1.0);
-            let _ = delayed4.process_sample(t as u64, r, 1.0);
-            let _ = delayed30.process_sample(t as u64, r, 1.0);
+            let _ = imm.process_sample(t as u64, r, 1.0, 0.0);
+            let _ = delayed4.process_sample(t as u64, r, 1.0, 0.0);
+            let _ = delayed30.process_sample(t as u64, r, 1.0, 0.0);
             if t == 200 {
                 imm.notify_gci(200.0, 200.0, 1.0, 1.0);
             }
@@ -1951,9 +1981,9 @@ mod tests {
             let phase = (t as f64) / 200.6;
             let r = (2.0 * PI * phase).sin() + 0.4 * (6.0 * PI * phase).cos();
             let r_pert = if t == 202 { 50.0 } else { r };
-            let _ = frac_early.process_sample(t as u64, r, 1.0);
-            let _ = frac_late.process_sample(t as u64, r, 1.0);
-            let _ = frac_perturbed.process_sample(t as u64, r_pert, 1.0);
+            let _ = frac_early.process_sample(t as u64, r, 1.0, 0.0);
+            let _ = frac_late.process_sample(t as u64, r, 1.0, 0.0);
+            let _ = frac_perturbed.process_sample(t as u64, r_pert, 1.0, 0.0);
             if t == 201 {
                 frac_early.notify_gci(200.999, 200.6, 1.0, 1.0);
             }
@@ -2010,7 +2040,7 @@ mod tests {
             }
             let (g_start, p_cur) = gcis[seg];
             let r = continuous_glottal_pulse((tf - g_start) / p_cur);
-            let out = glide_sep.process_sample(t as u64, r, 1.0);
+            let out = glide_sep.process_sample(t as u64, r, 1.0, 0.0);
             assert!((out.periodic + out.aperiodic - r).abs() < 1e-12);
 
             while next_notify < gcis.len() && (t as f64) >= gcis[next_notify].0 + 6.0 {
@@ -2036,6 +2066,63 @@ mod tests {
             "glide capture too low: {:.4}",
             eval_per / eval_tot
         );
+    }
+
+    #[test]
+    fn deferred_gci_transient_blocks_observed_low_band_on_the_confirming_sample() {
+        let period = 160;
+        let burst_start = 4 * period;
+        let confirmation_time = burst_start + period;
+        let mut deferred = CausalPeriodicSeparator::new(24_000.0).unwrap();
+        let mut control = CausalPeriodicSeparator::new(24_000.0).unwrap();
+
+        for time in 0..confirmation_time {
+            let phase = 2.0 * PI * (time % period) as f64 / period as f64;
+            // A louder, inverted cycle raises the cycle-level transient on confirmation.
+            let amplitude = if time <= burst_start { 0.2 } else { -0.8 };
+            let residual = amplitude * phase.cos();
+            for separator in [&mut deferred, &mut control] {
+                separator.process_sample(time as u64, residual, 1.0, 1.0);
+                if time % period == 0 {
+                    separator.notify_gci(time as f64, period as f64, 1.0, 1.0);
+                }
+            }
+        }
+        assert!(deferred.has_full_template);
+
+        deferred.notify_gci(confirmation_time as f64 - 0.25, period as f64, 1.0, 1.0);
+        assert!(deferred.pending_gci.is_some());
+        let residual = 0.2;
+        let control_out = control.process_sample(confirmation_time as u64, residual, 1.0, 1.0);
+        assert!(control_out.transient < 1.0);
+        assert!(control_out.periodic.abs() > 0.01);
+
+        let out = deferred.process_sample(confirmation_time as u64, residual, 1.0, 1.0);
+        assert!(deferred.pending_gci.is_none());
+        assert_eq!(out.transient, 1.0);
+        assert_eq!(out.periodic, 0.0);
+        assert_eq!(out.aperiodic, residual);
+    }
+
+    #[test]
+    fn strong_transient_stays_aperiodic_with_full_observed_low_band_mix() {
+        let period = 160;
+        let burst_time = 8 * period + 36;
+        let mut sep = CausalPeriodicSeparator::new(24_000.0).unwrap();
+        for time in 0..burst_time {
+            let residual = 0.2 * glottal_pulse_sample(time % period, period);
+            sep.process_sample(time as u64, residual, 1.0, 1.0);
+            if time % period == 0 {
+                sep.notify_gci(time as f64, period as f64, 1.0, 1.0);
+            }
+        }
+        assert!(sep.has_full_template);
+
+        let burst = 1.0;
+        let out = sep.process_sample(burst_time as u64, burst, 1.0, 1.0);
+        assert_eq!(out.transient, 1.0);
+        assert_eq!(out.periodic, 0.0);
+        assert_eq!(out.aperiodic, burst);
     }
 
     #[test]
@@ -2077,8 +2164,8 @@ mod tests {
                     r_burst += 3.5 * sign;
                 }
 
-                let out_b = burst_sep.process_sample(t as u64, r_burst, 1.0);
-                let out_c = ctrl_sep.process_sample(t as u64, clean, 1.0);
+                let out_b = burst_sep.process_sample(t as u64, r_burst, 1.0, 0.0);
+                let out_c = ctrl_sep.process_sample(t as u64, clean, 1.0, 0.0);
                 if t >= delay && (t - delay) % period == 0 {
                     let gci_t = (t - delay) as f64;
                     burst_sep.notify_gci(gci_t, period as f64, 1.0, 1.0);
@@ -2138,7 +2225,7 @@ mod tests {
                 };
                 r += 3.5 * sign;
             }
-            let out = onset_sep.process_sample(t as u64, r, 1.0);
+            let out = onset_sep.process_sample(t as u64, r, 1.0, 0.0);
             if t % period == 0 {
                 onset_sep.notify_gci(t as f64, period as f64, 1.0, 1.0);
                 if t == period {
@@ -2180,7 +2267,7 @@ mod tests {
             } else {
                 0.5 * glottal_pulse_sample(t % period, period)
             };
-            let out = cold_sep.process_sample(t as u64, r, 1.0);
+            let out = cold_sep.process_sample(t as u64, r, 1.0, 0.0);
             if t % period == 0 {
                 cold_sep.notify_gci(t as f64, period as f64, 1.0, 1.0);
             }
@@ -2203,7 +2290,7 @@ mod tests {
         // Lock onto steady periodic signal for 6 cycles (last GCI at t = 1000).
         for t in 0..(period * 6) {
             let r = glottal_pulse_sample(t % period, period);
-            let _ = sep.process_sample(t as u64, r, 1.0);
+            let _ = sep.process_sample(t as u64, r, 1.0, 0.0);
             if t % period == 0 {
                 sep.notify_gci(t as f64, period as f64, 1.0, 1.0);
             }
@@ -2217,7 +2304,7 @@ mod tests {
         let mut max_step = 0.0_f64;
 
         for t in (period * 6)..(period * 9) {
-            let out = sep.process_sample(t as u64, 0.0, 1.0);
+            let out = sep.process_sample(t as u64, 0.0, 1.0, 0.0);
             assert!(out.periodic.abs() < 0.05);
             assert!(out.aperiodic.abs() < 0.05);
             if t >= stale_start {
@@ -2251,12 +2338,12 @@ mod tests {
         sep.reset();
         for t in 0..(period * 6) {
             let r = glottal_pulse_sample(t % period, period);
-            let _ = sep.process_sample(t as u64, r, 1.0);
+            let _ = sep.process_sample(t as u64, r, 1.0, 0.0);
             if t % period == 0 {
                 sep.notify_gci(t as f64, period as f64, 1.0, 1.0);
             }
         }
-        let first_unvoiced = sep.process_sample((period * 6) as u64, 0.0, 0.0);
+        let first_unvoiced = sep.process_sample((period * 6) as u64, 0.0, 0.0, 0.0);
         assert_eq!(first_unvoiced.periodic, 0.0);
         assert_eq!(first_unvoiced.aperiodic, 0.0);
         assert_eq!(first_unvoiced.periodicity, 0.0);
@@ -2267,12 +2354,12 @@ mod tests {
         sep.reset();
         for t in 0..(period * 6) {
             let r = (2.0 * PI * (t as f64) / (period as f64)).cos();
-            let _ = sep.process_sample(t as u64, r, 1.0);
+            let _ = sep.process_sample(t as u64, r, 1.0, 0.0);
             if t % period == 0 {
                 sep.notify_gci(t as f64, period as f64, 1.0, 1.0);
             }
         }
-        let cos_drop = sep.process_sample((period * 6) as u64, 0.0, 0.0);
+        let cos_drop = sep.process_sample((period * 6) as u64, 0.0, 0.0, 0.0);
         assert_eq!(cos_drop.periodic, 0.0);
         assert_eq!(cos_drop.aperiodic, 0.0);
         assert_eq!(cos_drop.periodicity, 0.0);
@@ -2283,9 +2370,9 @@ mod tests {
 
         // Allow smooth release (5 ms = 120 samples), then verify exact passthrough.
         for k in 1..=120 {
-            let _ = sep.process_sample((period * 6 + k) as u64, 0.0, 0.0);
+            let _ = sep.process_sample((period * 6 + k) as u64, 0.0, 0.0, 0.0);
         }
-        let after_release = sep.process_sample((period * 6 + 121) as u64, 0.35, 0.0);
+        let after_release = sep.process_sample((period * 6 + 121) as u64, 0.35, 0.0, 0.0);
         assert_eq!(after_release.periodic, 0.0);
         assert_eq!(after_release.aperiodic, 0.35);
         assert_eq!(after_release.periodicity, 0.0);
@@ -2298,7 +2385,7 @@ mod tests {
             let mut last_q = 0.0;
             for t in 0..(period * 7) {
                 let r = glottal_pulse_sample(t % period, period);
-                let out = sep.process_sample(t as u64, r, conf);
+                let out = sep.process_sample(t as u64, r, conf, 0.0);
                 if t % period == 0 {
                     sep.notify_gci(t as f64, period as f64, conf, conf);
                 }
@@ -2316,8 +2403,8 @@ mod tests {
         let mut fresh = CausalPeriodicSeparator::new(fs).unwrap();
         for t in 0..(period * 6) {
             let r = glottal_pulse_sample(t % period, period);
-            let a = sep.process_sample(t as u64, r, 1.0);
-            let b = fresh.process_sample(t as u64, r, 1.0);
+            let a = sep.process_sample(t as u64, r, 1.0, 0.0);
+            let b = fresh.process_sample(t as u64, r, 1.0, 0.0);
             if t % period == 0 {
                 sep.notify_gci(t as f64, period as f64, 1.0, 1.0);
                 fresh.notify_gci(t as f64, period as f64, 1.0, 1.0);
@@ -2339,7 +2426,7 @@ mod tests {
         let mut sep = CausalPeriodicSeparator::new(fs).unwrap();
         for t in 0..=4096u64 {
             let r = glottal_pulse_sample((t as usize) % period, period);
-            let _ = sep.process_sample(t, r, 1.0);
+            let _ = sep.process_sample(t, r, 1.0, 0.0);
             if t % (period as u64) == 0 {
                 sep.notify_gci(t as f64, period as f64, 1.0, 1.0);
             }
@@ -2347,7 +2434,7 @@ mod tests {
         let slot0_lo = sep.ring_lo[0];
         let slot0_hi = sep.ring_hi[0];
         for (bad_t, bad_r) in [(0u64, 999.0), (4096u64, 888.0), (2000u64, 777.0)] {
-            let out = sep.process_sample(bad_t, bad_r, 1.0);
+            let out = sep.process_sample(bad_t, bad_r, 1.0, 0.0);
             assert_eq!(out.periodic, 0.0);
             assert_eq!(out.aperiodic, bad_r);
             assert_eq!(out.periodicity, 0.0);
@@ -2358,7 +2445,7 @@ mod tests {
 
         // 2. Forward timestamp gaps cleanly reset crossover, correlation, and template state.
         for gap_target in [4150u64, 15_000u64] {
-            let out = sep.process_sample(gap_target, 0.5, 1.0);
+            let out = sep.process_sample(gap_target, 0.5, 1.0, 0.0);
             assert!(!sep.has_seed_template && !sep.has_full_template);
             assert_eq!(out.periodic, 0.0);
             assert_eq!(out.aperiodic, 0.5);
@@ -2374,7 +2461,7 @@ mod tests {
         let short_p = 60usize;
         for t in 1000..1240u64 {
             let r = glottal_pulse_sample(((t - 1000) as usize) % short_p, short_p);
-            let _ = stale_sep.process_sample(t, r, 1.0);
+            let _ = stale_sep.process_sample(t, r, 1.0, 0.0);
             if (t - 1000) % (short_p as u64) == 0 {
                 stale_sep.notify_gci(t as f64, short_p as f64, 1.0, 1.0);
             }
@@ -2382,7 +2469,7 @@ mod tests {
         assert!(stale_sep.has_full_template);
         assert_eq!(stale_sep.last_gci_int, 1180);
         for t in 1240..=1330u64 {
-            let _ = stale_sep.process_sample(t, 0.0, 1.0);
+            let _ = stale_sep.process_sample(t, 0.0, 1.0, 0.0);
         }
         // 1330 - 450 = 880 < first_time (1000), so extraction fails; watermark still advances.
         stale_sep.notify_gci(1330.0, 450.0, 1.0, 1.0);
@@ -2393,7 +2480,7 @@ mod tests {
         stale_sep.notify_gci(1300.0, short_p as f64, 1.0, 1.0);
         assert_eq!(stale_sep.last_gci_int, 1180);
         assert_eq!(stale_sep.current_period, short_p as f64);
-        let after_fail = stale_sep.process_sample(1331, 0.25, 1.0);
+        let after_fail = stale_sep.process_sample(1331, 0.25, 1.0, 0.0);
         assert_eq!(after_fail.periodic, 0.0);
         assert_eq!(after_fail.periodicity, 0.0);
 
@@ -2401,7 +2488,7 @@ mod tests {
         let mut ord_sep = CausalPeriodicSeparator::new(fs).unwrap();
         for t in 0..600u64 {
             let r = glottal_pulse_sample((t as usize) % period, period);
-            let _ = ord_sep.process_sample(t, r, 1.0);
+            let _ = ord_sep.process_sample(t, r, 1.0, 0.0);
             if t % (period as u64) == 0 {
                 ord_sep.notify_gci(t as f64, period as f64, 1.0, 1.0);
             }
@@ -2424,7 +2511,7 @@ mod tests {
             let t = origin + (dt as u64);
             let phase = ((dt as f64) - 0.25) / (period as f64);
             let r = continuous_glottal_pulse(phase);
-            let out = big_sep.process_sample(t, r, 1.0);
+            let out = big_sep.process_sample(t, r, 1.0, 0.0);
             if dt >= 1 && (dt - 1) % period == 0 {
                 let gci = ((origin + (dt - 1) as u64) as f64) + 0.25;
                 big_sep.notify_gci(gci, period as f64, 1.0, 1.0);
@@ -2445,7 +2532,7 @@ mod tests {
         let start = u64::MAX - 250;
         for t in start..=u64::MAX {
             let r = glottal_pulse_sample(((t - start) as usize) % period, period);
-            let out = max_sep.process_sample(t, r, 1.0);
+            let out = max_sep.process_sample(t, r, 1.0, 0.0);
             max_sep.notify_gci(t as f64, period as f64, 1.0, 1.0);
             assert!(out.periodic.is_finite());
             assert!(out.aperiodic.is_finite());
@@ -2462,7 +2549,7 @@ mod tests {
         let mut aligned = CausalPeriodicSeparator::new(fs).unwrap();
         for t in 0..(period * 7) {
             let r = glottal_pulse_sample(t % period, period);
-            let _ = aligned.process_sample(t as u64, r, 1.0);
+            let _ = aligned.process_sample(t as u64, r, 1.0, 0.0);
             if t % period == 0 {
                 aligned.notify_gci(t as f64, period as f64, 1.0, 1.0);
             }
@@ -2477,7 +2564,7 @@ mod tests {
         let mut off_gci = CausalPeriodicSeparator::new(fs).unwrap();
         for t in 0..(period * 7) {
             let r = glottal_pulse_sample((t + period / 2) % period, period);
-            let _ = off_gci.process_sample(t as u64, r, 1.0);
+            let _ = off_gci.process_sample(t as u64, r, 1.0, 0.0);
             if t % period == 0 {
                 off_gci.notify_gci(t as f64, period as f64, 1.0, 1.0);
             }
@@ -2493,7 +2580,7 @@ mod tests {
         let mut rng = TestRng::new(0xabcd_ef01_2345_6789);
         for t in 0..(period * 10) {
             let r = rng.next_unit_signed();
-            let _ = noisy.process_sample(t as u64, r, 0.8);
+            let _ = noisy.process_sample(t as u64, r, 0.8, 0.0);
             if t % period == 0 {
                 noisy.notify_gci(t as f64, period as f64, 0.8, 0.9);
             }
@@ -2508,7 +2595,7 @@ mod tests {
         let mut silent = CausalPeriodicSeparator::new(fs).unwrap();
         assert_eq!(silent.pulse_localization(), 0.0);
         for t in 0..(period * 6) {
-            let _ = silent.process_sample(t as u64, 0.0, 1.0);
+            let _ = silent.process_sample(t as u64, 0.0, 1.0, 0.0);
             if t % period == 0 {
                 silent.notify_gci(t as f64, period as f64, 1.0, 1.0);
             }
@@ -2520,7 +2607,7 @@ mod tests {
         let stale_end = period * 6 + (period * 9) / 4;
         let mut prev_loc = aligned.pulse_localization();
         for t in (period * 7)..(period * 10) {
-            let _ = aligned.process_sample(t as u64, 0.0, 1.0);
+            let _ = aligned.process_sample(t as u64, 0.0, 1.0, 0.0);
             let loc = aligned.pulse_localization();
             if t >= stale_start {
                 if t > stale_start {
@@ -2551,7 +2638,7 @@ mod tests {
 
             for t in 0..(period * 8) {
                 let r = scale * glottal_pulse_sample(t % period, period);
-                let out = sep.process_sample(t as u64, r, 1.0);
+                let out = sep.process_sample(t as u64, r, 1.0, 0.0);
                 if t % period == 0 {
                     sep.notify_gci(t as f64, period as f64, 1.0, 1.0);
                 }
@@ -2600,7 +2687,7 @@ mod tests {
                 1007 => (f64::NEG_INFINITY, f64::INFINITY),
                 _ => (glottal_pulse_sample(t % period, period), 1.0),
             };
-            let out = sep.process_sample(t as u64, r, v);
+            let out = sep.process_sample(t as u64, r, v, 0.0);
             assert!(out.periodic.is_finite());
             assert!(out.aperiodic.is_finite());
             assert!(out.periodicity.is_finite());
@@ -2629,7 +2716,7 @@ mod tests {
         let mut extreme_sep = CausalPeriodicSeparator::new(fs).unwrap();
         for t in 0..(period * 4) {
             let r = if t % 2 == 0 { 1e307 } else { -1e307 };
-            let out = extreme_sep.process_sample(t as u64, r, 1.0);
+            let out = extreme_sep.process_sample(t as u64, r, 1.0, 0.0);
             if t % period == 0 {
                 extreme_sep.notify_gci(t as f64, period as f64, 1.0, 1.0);
             }
@@ -2650,7 +2737,7 @@ mod tests {
         let mut sep = CausalPeriodicSeparator::new(fs).unwrap();
         for t in 0..(period * 4) {
             let r = if t == 0 { 1.0 } else { 0.0 };
-            let out = sep.process_sample(t as u64, r, 1.0);
+            let out = sep.process_sample(t as u64, r, 1.0, 0.0);
             if t == 0 || t == period {
                 sep.notify_gci(t as f64, period as f64, 1.0, 1.0);
             }
@@ -2665,7 +2752,7 @@ mod tests {
         sep.reset();
         for t in 0..(period * 5) {
             let r = if t == 0 { 1.0 } else { 0.0 };
-            let out = sep.process_sample(t as u64, r, 1.0);
+            let out = sep.process_sample(t as u64, r, 1.0, 0.0);
             if t % period == 0 {
                 sep.notify_gci(t as f64, period as f64, 1.0, 1.0);
             }
@@ -2706,7 +2793,7 @@ mod tests {
             }
             let (g_start, p_cur) = gcis[seg];
             let r = continuous_glottal_pulse((tf - g_start) / p_cur);
-            let out = vib_sep.process_sample(t as u64, r, 1.0);
+            let out = vib_sep.process_sample(t as u64, r, 1.0, 0.0);
             assert!((out.periodic + out.aperiodic - r).abs() < 1e-12);
 
             while next_gci < gcis.len() && (t as f64) >= gcis[next_gci].0 {
@@ -2733,7 +2820,7 @@ mod tests {
         for t in 0..(period * 12) {
             let amp = if t < period * 6 { 1.0 } else { 1.8 };
             let r = amp * glottal_pulse_sample(t % period, period);
-            let out = amp_sep.process_sample(t as u64, r, 1.0);
+            let out = amp_sep.process_sample(t as u64, r, 1.0, 0.0);
             if t % period == 0 {
                 amp_sep.notify_gci(t as f64, period as f64, 1.0, 1.0);
             }
@@ -2756,7 +2843,7 @@ mod tests {
         for t in 0..(period * 14) {
             let sign = if t < period * 6 { 1.0 } else { -1.0 };
             let r = sign * glottal_pulse_sample(t % period, period);
-            let out = tim_sep.process_sample(t as u64, r, 1.0);
+            let out = tim_sep.process_sample(t as u64, r, 1.0, 0.0);
             if t % period == 0 {
                 tim_sep.notify_gci(t as f64, period as f64, 1.0, 1.0);
             }
@@ -2788,7 +2875,7 @@ mod tests {
             for t in 0..total_t {
                 let tf = t as f64;
                 let r = continuous_glottal_pulse(tf / period_exact);
-                let out = rate_sep.process_sample(t as u64, r, 1.0);
+                let out = rate_sep.process_sample(t as u64, r, 1.0, 0.0);
                 while next_gci_k < total_cycles {
                     let gci_t = (next_gci_k as f64) * period_exact;
                     if tf >= gci_t {
@@ -2837,7 +2924,7 @@ mod tests {
             if t % period == 0 {
                 sep.notify_gci(t as f64, period as f64, 1.0, 1.0);
             }
-            let out = sep.process_sample(t as u64, r, 1.0);
+            let out = sep.process_sample(t as u64, r, 1.0, 0.0);
             assert!((out.periodic + out.aperiodic - r).abs() < 1e-12);
             if t >= eval_start {
                 total_energy += r * r;
