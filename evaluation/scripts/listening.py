@@ -78,16 +78,21 @@ def listening_parser():
 def build_reference_index(ref_path):
     if ref_path is None:
         return None
-    return {path.name: path for path in list_wavs(ref_path)}
+    # Explicit files may differ in name; directories always match by filename.
+    return {
+        "by_name": {path.name: path for path in list_wavs(ref_path)},
+        "explicit_file": ref_path.is_file(),
+    }
 
 
 def resolve_reference(ref_index, primary, fallback_samples):
     if ref_index is None:
         return fallback_samples
-    if primary.name in ref_index:
-        return wave_float(ref_index[primary.name])
-    if len(ref_index) == 1:
-        return wave_float(next(iter(ref_index.values())))
+    by_name = ref_index["by_name"]
+    if primary.name in by_name:
+        return wave_float(by_name[primary.name])
+    if ref_index["explicit_file"] and len(by_name) == 1:
+        return wave_float(next(iter(by_name.values())))
     raise ValueError(f"No reference WAV matching {primary.name}")
 
 

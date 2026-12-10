@@ -493,6 +493,21 @@ class ListeningTests(unittest.TestCase):
             self.assertEqual(code, 2)
             self.assertIn("Missing matching WAV for b.wav on the B side", stderr)
 
+    def test_ref_directory_requires_filename_match(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            clip, _ = sine_wav(root / "utterance.wav")
+            refs = root / "refs"
+            refs.mkdir()
+            sine_wav(refs / "unrelated.wav")
+            code, _, stderr = run_module(listening, clip, "--ref", refs, "--output", root / "bad-ref-dir")
+            self.assertEqual(code, 2)
+            self.assertIn("No reference WAV matching utterance.wav", stderr)
+            code, _, _ = run_module(listening, clip, "--ref", refs / "unrelated.wav",
+                                    "--output", root / "ok-ref-file")
+            self.assertEqual(code, 0)
+            self.assert_player(root / "ok-ref-file", "single", "A")
+
 
 if __name__ == "__main__":
     unittest.main()
