@@ -16,7 +16,7 @@
 - **GUI**: `gpui-kit` `=0.11.0`（Rust ネイティブ GUI。WebView・Node.js 不要）
 - **音声 I/O バックエンド**:
   - `cpal` `0.18`（クロスプラットフォーム: Windows WASAPI / macOS CoreAudio / Linux ALSA。`asio` フィーチャー有効時は Windows で CPAL の ASIO ホストも利用）
-  - `asio-sys` `=0.4.0`（`vendor/asio-sys`。Windows 向け直接 ASIO duplex と、CPAL `asio` フィーチャー共用。`[patch.crates-io]` で一本化）
+  - `asio-sys` `=0.4.0`（Cargo 上は crates.io を参照して Dependabot が upstream を監視。実行時は `[patch.crates-io]` でパッチ済み `vendor/asio-sys` に差し替え、直接 ASIO duplex と CPAL `asio` で共用）
 - **ホットキー**: `global-hotkey` `0.7`（`Ctrl+Shift+M` のグローバルミュート。Linux は X11 のみ対応）
 - **DSP 実装方針**: ピッチ・フォルマント変換、FFT、EQ、ゲート、コンプレッサー、リミッター、ディエッサー、反響低減、リバーブ、リサンプリングはすべて外部 DSP ライブラリを使わず本リポジトリ内で実装・検証しています。
 
