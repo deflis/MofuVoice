@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import random
 import secrets
+import shutil
 
 import numpy as np
 from scipy.io.wavfile import write
@@ -33,6 +34,9 @@ def pair_by_name(left, right):
         if other is None:
             raise ValueError(f"Missing matching WAV for {path.name} on the B side")
         pairs.append((path, other))
+    extra = sorted(set(right_files) - {path.name for path in left_files})
+    if extra:
+        raise ValueError(f"Extra WAV on the B side without a match: {', '.join(extra)}")
     return pairs
 
 
@@ -178,18 +182,19 @@ def main():
                 entry, record = write_single_trial(trial, trial_dir, item[0], ref_index)
             trials[trial] = entry
             inputs.append(record)
+        write_player(playback_dir, mode, session_id, list(trials))
+        metadata = {
+            "mode": mode,
+            "session_id": session_id,
+            "seed": args.seed,
+            "inputs": inputs,
+            "trials": trials,
+        }
+        (output / "key.json").write_text(json.dumps(metadata, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     except ValueError as error:
+        shutil.rmtree(output, ignore_errors=True)
         parser.error(str(error))
 
-    write_player(playback_dir, mode, session_id, list(trials))
-    metadata = {
-        "mode": mode,
-        "session_id": session_id,
-        "seed": args.seed,
-        "inputs": inputs,
-        "trials": trials,
-    }
-    (output / "key.json").write_text(json.dumps(metadata, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(f"Wrote {len(order)} trials in {output}. Keep key.json hidden until scoring is complete.")
     print(f"Open {playback_dir / 'index.html'} to listen and share answers.")
 

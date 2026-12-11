@@ -50,7 +50,7 @@ cargo build --locked --release --no-default-features --bin mofu-eval
 
 ## 3. 客観指標（score.py）
 
-いずれも 48 kHz mono PCM16 WAV を対象に、標準出力または `--output` へ JSON を書き出します。ディレクトリを渡すと**直下の `.wav` のみ**を非再帰で列挙し、同名ファイル同士を自動ペアリングします（`mofu-eval render` の出力 `processed.wav` を一括処理する場合は、元 WAV と同じファイル名で 1 ディレクトリへフラットに並べて渡してください）。
+いずれも 48 kHz mono PCM16 WAV を対象に、標準出力または `--output` へ JSON を書き出します。`--output` は親ディレクトリを作成し、既存ファイルがある場合は処理前に拒否します。ディレクトリを渡すと**直下の `.wav` のみ**を非再帰で列挙し、同名ファイル同士を自動ペアリングします（余剰ファイルはエラー）。ディレクトリ入力の JSON は 1 件でも `{"pairs": [...]}` です（両方とも明示ファイルのときだけ単一オブジェクト）。`mofu-eval render` の出力 `processed.wav` を一括処理する場合は、元 WAV と同じファイル名で 1 ディレクトリへフラットに並べて渡してください。
 
 ```sh
 # F0

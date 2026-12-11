@@ -337,6 +337,38 @@ class ScoringTests(unittest.TestCase):
             # Explicit files may still differ in name.
             pairs = score.pair_wavs(only_left / "utterance1.wav", only_right / "utterance2.wav")
             self.assertEqual([(a.name, b.name) for a, b in pairs], [("utterance1.wav", "utterance2.wav")])
+            sine_wav(right / "extra.wav")
+            with self.assertRaisesRegex(ValueError, "Extra processed WAV without reference"):
+                score.pair_wavs(left, right)
+
+    def test_score_pairs_directory_shape_and_json_output(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            left = root / "left"
+            right = root / "right"
+            left.mkdir()
+            right.mkdir()
+            ref, _ = sine_wav(left / "a.wav", frequency=160)
+            out, _ = sine_wav(right / "a.wav", frequency=160 * 2 ** (7 / 12))
+            payload = score.score_pairs(left, right, lambda a, b: score.score_f0(a, b, 7))
+            self.assertIn("pairs", payload)
+            self.assertEqual(len(payload["pairs"]), 1)
+            single = score.score_pairs(ref, out, lambda a, b: score.score_f0(a, b, 7))
+            self.assertNotIn("pairs", single)
+            self.assertEqual(single["target_pitch"], 7)
+
+            nested = root / "out" / "scores" / "f0.json"
+            score.prepare_json_output(nested)
+            self.assertTrue(nested.parent.is_dir())
+            score.dump_json(single, nested)
+            self.assertTrue(nested.is_file())
+            with self.assertRaisesRegex(FileExistsError, "Refusing to overwrite"):
+                score.prepare_json_output(nested)
+
+    def test_round_trip_rejects_short_wav(self):
+        short = np.zeros(corpus.MIN_EVALUATION_FRAMES - 1)
+        with self.assertRaisesRegex(ValueError, f"Expected at least {corpus.MIN_EVALUATION_FRAMES} frames"):
+            round_trip(short, short)
 
     def test_lock_wait_message_goes_to_stderr(self):
         with TemporaryDirectory() as directory, \
@@ -451,6 +483,11 @@ class ListeningTests(unittest.TestCase):
             self.assertEqual(code, 2)
             self.assertIn("Missing matching WAV for a.wav on the B side", stderr)
 
+            sine_wav(right / "extra.wav")
+            code, _, stderr = run_module(listening, "--a", left, "--b", right, "--output", root / "extra-b")
+            self.assertEqual(code, 2)
+            self.assertIn("Extra WAV on the B side without a match", stderr)
+
     def test_ab_normalization_is_stable_across_seeds_without_ref(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
@@ -500,13 +537,19 @@ class ListeningTests(unittest.TestCase):
             refs = root / "refs"
             refs.mkdir()
             sine_wav(refs / "unrelated.wav")
-            code, _, stderr = run_module(listening, clip, "--ref", refs, "--output", root / "bad-ref-dir")
+            bad_ref = root / "bad-ref-dir"
+            code, _, stderr = run_module(listening, clip, "--ref", refs, "--output", bad_ref)
             self.assertEqual(code, 2)
             self.assertIn("No reference WAV matching utterance.wav", stderr)
+            self.assertFalse(bad_ref.exists())
             code, _, _ = run_module(listening, clip, "--ref", refs / "unrelated.wav",
                                     "--output", root / "ok-ref-file")
             self.assertEqual(code, 0)
             self.assert_player(root / "ok-ref-file", "single", "A")
+            # Same path can be reused after a failed partial run was cleaned up.
+            code, _, stderr = run_module(listening, clip, "--ref", refs, "--output", bad_ref)
+            self.assertEqual(code, 2)
+            self.assertFalse(bad_ref.exists())
 
 
 if __name__ == "__main__":

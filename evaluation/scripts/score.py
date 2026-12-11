@@ -22,7 +22,7 @@ from pystoi import stoi
 from scipy.io.wavfile import write as write_wav
 from scipy.signal import resample_poly
 
-from corpus import EVALUATION, RATE, list_wavs, read_pcm, wave_float
+from corpus import EVALUATION, MIN_EVALUATION_FRAMES, RATE, list_wavs, read_pcm, wave_float
 
 if sys.platform == "win32":
     import msvcrt
@@ -45,11 +45,20 @@ UTMOS_CHECKPOINT = "utmos22_strong_step7459_v1.pt"
 UTMOS_SHA256 = "38aa51ab79e2a4e09a1449758a4b37e9cbb2e8235a49662a732d33a9ba1e9bff"
 
 
+def prepare_json_output(output):
+    if output is None:
+        return
+    if output.exists():
+        raise FileExistsError(f"Refusing to overwrite existing output: {output}")
+    output.parent.mkdir(parents=True, exist_ok=True)
+
+
 def dump_json(payload, output):
     text = json.dumps(payload, ensure_ascii=False, allow_nan=False, indent=2) + "\n"
     if output is None:
         sys.stdout.write(text)
     else:
+        prepare_json_output(output)
         with output.open("x", encoding="utf-8") as handle:
             handle.write(text)
 
@@ -69,6 +78,9 @@ def pair_wavs(reference, processed):
         if out is None:
             raise ValueError(f"Missing processed WAV for {ref.name} under {processed}")
         pairs.append((ref, out))
+    extra = sorted(set(by_name) - {ref.name for ref in refs})
+    if extra:
+        raise ValueError(f"Extra processed WAV without reference under {processed}: {', '.join(extra)}")
     return pairs
 
 
@@ -82,7 +94,10 @@ def load_wav_pair(reference, processed):
 
 def score_pairs(reference, processed, scorer):
     rows = [scorer(ref, out) for ref, out in pair_wavs(reference, processed)]
-    return rows[0] if len(rows) == 1 else {"pairs": rows}
+    # Keep a stable {"pairs": ...} shape for directory inputs, even with one WAV.
+    if reference.is_file() and processed.is_file():
+        return rows[0]
+    return {"pairs": rows}
 
 
 def try_lock(handle):
@@ -183,6 +198,8 @@ def score_f0(reference, processed, target_pitch):
 
 
 def round_trip(reference, result):
+    if len(reference) < MIN_EVALUATION_FRAMES:
+        raise ValueError(f"Expected at least {MIN_EVALUATION_FRAMES} frames, got {len(reference)}")
     ref, out = reference[EDGE:-EDGE], result[EDGE:-EDGE]
     window = np.hanning(2049)[:-1]  # Periodic Hann.
     frames = np.lib.stride_tricks.sliding_window_view(ref, len(window))[::480]
@@ -509,6 +526,8 @@ def run_command(args):
 def main():
     parser = build_parser()
     args = parser.parse_args()
+    # Fail before long work (utmos / probe / Praat) if --output already exists.
+    prepare_json_output(args.output)
     dump_json(run_command(args), args.output)
 
 
