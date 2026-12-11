@@ -1,4 +1,8 @@
 //! CPAL owns platform device access. DSP, channel mapping and bounded transport are ours.
+//!
+//! On Windows with the `asio` feature, device discovery also includes CPAL's ASIO host so
+//! ASIO drivers can be selected under the standard backend (separate input/output streams).
+//! Dedicated duplex ASIO remains available via [`crate::backend::BackendKind::Asio`].
 use crate::live_dsp::{NativePath, Route, RunControl, RunSignals};
 #[cfg(test)]
 use crate::RATE;
@@ -39,13 +43,39 @@ impl CpalBackend {
     }
 }
 
+/// Default host first; Windows ASIO host is appended when the `asio` feature is enabled.
+fn audio_hosts() -> Vec<cpal::Host> {
+    #[cfg(all(windows, feature = "asio"))]
+    {
+        let mut hosts = vec![cpal::default_host()];
+        if let Ok(host) = cpal::host_from_id(cpal::HostId::Asio) {
+            if host.id() != hosts[0].id() {
+                hosts.push(host);
+            }
+        }
+        return hosts;
+    }
+    #[cfg(not(all(windows, feature = "asio")))]
+    {
+        vec![cpal::default_host()]
+    }
+}
+
 fn devices(input: bool) -> Result<Vec<cpal::Device>> {
-    let host = cpal::default_host();
-    Ok(if input {
-        host.input_devices()?.collect()
-    } else {
-        host.output_devices()?.collect()
-    })
+    let mut devices = Vec::new();
+    for host in audio_hosts() {
+        let listed = if input {
+            host.input_devices()
+        } else {
+            host.output_devices()
+        };
+        match listed {
+            Ok(iter) => devices.extend(iter),
+            // Skip hosts that cannot list devices (e.g. ASIO with no registered drivers).
+            Err(_) => continue,
+        }
+    }
+    Ok(devices)
 }
 fn device_label(device: &cpal::Device) -> Result<String> {
     Ok(format!(
@@ -89,6 +119,32 @@ fn select_device(input: bool, name: &str) -> Result<cpal::Device> {
             Err(format!("Ambiguous device '{name}'; use the full label from --list-devices").into())
         }
     }
+}
+
+/// ASIO allows only one loaded driver process-wide; reject mixed ASIO driver selections early.
+fn ensure_asio_driver_compatible(devices: &[(&cpal::Device, &str)]) -> Result<()> {
+    #[cfg(all(windows, feature = "asio"))]
+    {
+        let mut asio = Vec::new();
+        for &(device, role) in devices {
+            let id = device.id()?;
+            if id.host() == cpal::HostId::Asio {
+                asio.push((id, role, device.description()?.name().to_string()));
+            }
+        }
+        if let Some((first_id, first_role, first_name)) = asio.first() {
+            for (id, role, name) in &asio[1..] {
+                if id != first_id {
+                    return Err(format!(
+                        "CPAL ASIO allows only one driver at a time; {first_role} '{first_name}' and {role} '{name}' differ. Use the same ASIO device for every ASIO role, mix with WASAPI, or choose the dedicated ASIO backend"
+                    )
+                    .into());
+                }
+            }
+        }
+    }
+    let _ = devices;
+    Ok(())
 }
 
 fn usable(
@@ -303,6 +359,7 @@ impl CpalBackend {
     ) -> Result<Prepared> {
         let input = select_device(true, input_name)?;
         let output = select_device(false, &self.output_device)?;
+        ensure_asio_driver_compatible(&[(&input, "input"), (&output, "output")])?;
         let input_ranges: Vec<_> = input.supported_input_configs()?.collect();
         let output_ranges: Vec<_> = output.supported_output_configs()?.collect();
         let (input_format, output_format, input_config, output_config) = negotiate_routing_at_rate(
@@ -315,11 +372,19 @@ impl CpalBackend {
         let input_channel = routing.input_channel;
         let output_channels = &routing.output_channels;
         let rate = self.sample_rate;
-        let details = format!("CPAL {:?}: input '{}' / {} channels / {:?}; output '{}' / {} channels / {:?}; {rate} Hz; input format {input_format:?}, output format {output_format:?}. Selected input {input_channel} -> outputs {output_channels:?}, other outputs silent. Default periods are chosen by the host and observed during playback.",
-            cpal::default_host().id(), input.description()?.name(), input_config.channels, input_config.buffer_size,
-            output.description()?.name(), output_config.channels, output_config.buffer_size);
+        let input_host = input.id()?.host();
+        let output_host = output.id()?.host();
+        let details = format!("CPAL: input {:?} '{}' / {} channels / {:?}; output {:?} '{}' / {} channels / {:?}; {rate} Hz; input format {input_format:?}, output format {output_format:?}. Selected input {input_channel} -> outputs {output_channels:?}, other outputs silent. Default periods are chosen by the host and observed during playback.",
+            input_host, input.description()?.name(), input_config.channels, input_config.buffer_size,
+            output_host, output.description()?.name(), output_config.channels, output_config.buffer_size);
         let details = format!("{details} Native input={} Hz, DSP={rate} Hz, native output={} Hz; resampling FIR delay={:.3} ms.", input_config.sample_rate, output_config.sample_rate,
             crate::dsp::resample::RateConverter::delay_ms(input_config.sample_rate, rate) + crate::dsp::resample::RateConverter::delay_ms(rate, output_config.sample_rate));
+        #[cfg(all(windows, feature = "asio"))]
+        let details = if input_host == cpal::HostId::Asio || output_host == cpal::HostId::Asio {
+            format!("{details} ASIO via CPAL uses separate input/output callbacks; prefer the dedicated ASIO backend for lowest duplex latency.")
+        } else {
+            details
+        };
         let configuration = crate::backend::AudioConfiguration {
             device: input.description()?.name().to_string(),
             output_device: output.description()?.name().to_string(),
@@ -335,6 +400,11 @@ impl CpalBackend {
             if device.id()? == output.id()? {
                 return Err("Preview device must differ from the main output device".into());
             }
+            ensure_asio_driver_compatible(&[
+                (&input, "input"),
+                (&output, "output"),
+                (&device, "preview"),
+            ])?;
             let ranges: Vec<_> = device.supported_output_configs()?.collect();
             let (format, config, monitor_frames) =
                 negotiate_monitor_output(&ranges, frames, self.sample_rate)?;
@@ -347,8 +417,8 @@ impl CpalBackend {
                     output_config.sample_rate,
                     config.sample_rate,
                 );
-                let details = format!("{details} Preview '{name}' / {} Hz / {format:?} / {:?}, mono to all {} channels; additional converter delay={delay:.3} ms. Preview queue and hardware delay are separate.",
-                    config.sample_rate, config.buffer_size, config.channels);
+                let details = format!("{details} Preview {:?} '{name}' / {} Hz / {format:?} / {:?}, mono to all {} channels; additional converter delay={delay:.3} ms. Preview queue and hardware delay are separate.",
+                    device.id()?.host(), config.sample_rate, config.buffer_size, config.channels);
                 (Some((device, format, config, monitor_frames)), details)
             }
             Ok(None) => (None, details),
@@ -443,6 +513,7 @@ impl AudioBackend for CpalBackend {
     ) -> Result<crate::backend::DeviceSampleRates> {
         let input = select_device(true, name)?;
         let output = select_device(false, &self.output_device)?;
+        ensure_asio_driver_compatible(&[(&input, "input"), (&output, "output")])?;
         let input_ranges: Vec<_> = input.supported_input_configs()?.collect();
         let output_ranges: Vec<_> = output.supported_output_configs()?.collect();
         Ok(supported_rates(&input_ranges, &output_ranges))
@@ -1958,6 +2029,29 @@ pub(crate) fn render_profile(
 mod tests {
     use super::*;
     use crate::cli::Options;
+
+    #[test]
+    fn audio_hosts_always_include_the_default_host() {
+        let hosts = audio_hosts();
+        assert!(!hosts.is_empty());
+        assert_eq!(hosts[0].id(), cpal::default_host().id());
+        #[cfg(all(windows, feature = "asio"))]
+        {
+            assert!(
+                hosts.iter().any(|host| host.id() == cpal::HostId::Asio),
+                "Windows ASIO feature should expose CPAL's ASIO host"
+            );
+        }
+        #[cfg(not(all(windows, feature = "asio")))]
+        {
+            assert_eq!(hosts.len(), 1);
+        }
+    }
+
+    #[test]
+    fn asio_driver_compatibility_accepts_empty_selection() {
+        assert!(ensure_asio_driver_compatible(&[]).is_ok());
+    }
 
     fn sample_tick(metrics: &Metrics, tick: usize) -> Instant {
         metrics.origin
