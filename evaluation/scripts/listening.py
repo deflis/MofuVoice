@@ -1,54 +1,51 @@
-"""Prepare replayable single-run or blind A/B listening trials from evaluation WAVs."""
+"""Prepare replayable single-run or blind A/B listening trials from WAV files."""
 import argparse
 import json
 from pathlib import Path
 import random
 import secrets
+import shutil
 
 import numpy as np
 from scipy.io.wavfile import write
 
-from corpus import RATE, corpus_identity, load_corpus, read_scored_pcm
-from evaluate import ALL_KNOWN_SCENARIOS, FORMANT_ONLY_SCENARIOS, SCENARIOS, pcm_float, require_current_results
-
-DEFAULT_LISTENING = tuple(scenario.id for scenario in SCENARIOS)
-FORMANT_LISTENING = tuple(scenario.id for scenario in FORMANT_ONLY_SCENARIOS)
-KNOWN_LISTENING = (*DEFAULT_LISTENING, *FORMANT_LISTENING)
+from corpus import RATE, list_wavs, wave_float
 
 
-def read_run(directory, paths, scenarios, corpus_metadata):
-    results = json.loads((directory / "results.json").read_text(encoding="utf-8"))
-    require_current_results(results, str(directory))
-    expected = corpus_identity(corpus_metadata, "Selected corpus")
-    if corpus_identity(results["environment"], str(directory)) != expected:
-        raise ValueError(f"Corpus mismatch: {directory} was evaluated on a different corpus than the one selected "
-                         "here. Pass the --corpus-dir used for that run, or rerun evaluate.py on this corpus.")
-    outputs = {(row["name"], row["scenario"]): row for row in results["clips"]}
-    settings = results["environment"]["argv"]
-    sounds = {}
-    for path in paths:
-        for scenario in scenarios:
-            key = path.name, scenario
-            row = outputs.get(key)
-            if row is None:
-                hint = ""
-                if scenario in FORMANT_LISTENING:
-                    hint = " Run evaluate.py with --measure-formants to include pitch-0 formant scenarios."
-                raise ValueError(f"{directory}: missing scenario {scenario} audio for {path.name}.{hint}")
-            result = directory / row["audio"]
-            if not result.is_file():
-                raise FileNotFoundError(result)
-            sounds[key] = result, row
-    return sounds, {"algorithm": results["algorithm"], "scenarios": [
-                        {"id": row["id"], "pitch": row["pitch"], "formant": row["formant"]}
-                        for row in results.get("scenarios", [])
-                    ], "git": results["environment"]["git"], "argv": settings, "run": str(directory)}
+def collect_inputs(paths):
+    files = [wav for path in paths for wav in list_wavs(path)]
+    if not files:
+        raise ValueError("No WAV inputs provided")
+    return files
+
+
+def pair_by_name(left, right):
+    left_files = list_wavs(left)
+    right_list = list_wavs(right)
+    # Explicit file paths may differ in name; directories always pair by filename.
+    if left.is_file() and right.is_file() and len(left_files) == 1 and len(right_list) == 1:
+        return [(left_files[0], right_list[0])]
+    right_files = {path.name: path for path in right_list}
+    if len(right_files) != len(right_list):
+        raise ValueError("Duplicate WAV names on the B side")
+    pairs = []
+    for path in left_files:
+        other = right_files.get(path.name)
+        if other is None:
+            raise ValueError(f"Missing matching WAV for {path.name} on the B side")
+        pairs.append((path, other))
+    extra = sorted(set(right_files) - {path.name for path in left_files})
+    if extra:
+        raise ValueError(f"Extra WAV on the B side without a match: {', '.join(extra)}")
+    return pairs
 
 
 def playback_pair(reference, candidates):
     # Estimate speech level from the same 20 ms reference blocks for all candidates.
     size = RATE // 50
     blocks = len(reference) // size
+    if blocks == 0:
+        raise ValueError("Listening reference is shorter than one analysis block")
     ref_frames = reference[:blocks * size].reshape(blocks, size)
     rms = np.sqrt(np.mean(ref_frames ** 2, axis=1))
     if not np.any(rms):
@@ -70,84 +67,136 @@ def playback_pair(reference, candidates):
 
 def listening_parser():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("reference_run", type=Path)
-    parser.add_argument("--candidate", type=Path, help="A second completed run for same-scenario A/B")
+    parser.add_argument("inputs", nargs="*", type=Path,
+                        help="WAV files or directories for single-mode listening")
+    parser.add_argument("--a", type=Path, help="A side WAV/directory for A/B listening")
+    parser.add_argument("--b", type=Path, help="B side WAV/directory for A/B listening")
+    parser.add_argument("--ref", type=Path,
+                        help="Optional reference WAV/directory for loudness matching")
     parser.add_argument("--output", type=Path, required=True, help="A new output directory")
-    parser.add_argument("--corpus-dir", type=Path, help="Directory of mono 48 kHz PCM16 WAV files")
-    parser.add_argument("--scenario", choices=KNOWN_LISTENING, action="append",
-                        help="Repeat to select scenarios; pitch-0 IDs require --measure-formants")
     parser.add_argument("--seed", type=int, default=secrets.randbits(64),
                         help="Trial order seed; defaults to a fresh random value. Pass the seed from key.json to replay.")
     return parser
 
 
+def build_reference_index(ref_path):
+    if ref_path is None:
+        return None
+    # Explicit files may differ in name; directories always match by filename.
+    return {
+        "by_name": {path.name: path for path in list_wavs(ref_path)},
+        "explicit_file": ref_path.is_file(),
+    }
+
+
+def resolve_reference(ref_index, primary, fallback_samples):
+    if ref_index is None:
+        return fallback_samples
+    by_name = ref_index["by_name"]
+    if primary.name in by_name:
+        return wave_float(by_name[primary.name])
+    if ref_index["explicit_file"] and len(by_name) == 1:
+        return wave_float(next(iter(by_name.values())))
+    raise ValueError(f"No reference WAV matching {primary.name}")
+
+
+def plan_trials(args, parser):
+    if bool(args.a) != bool(args.b):
+        parser.error("Provide both --a and --b for A/B listening")
+    if args.a and args.inputs:
+        parser.error("Do not combine positional inputs with --a/--b")
+    if not args.a and not args.inputs:
+        parser.error("Provide WAV inputs, or both --a and --b")
+
+    mode = "ab" if args.a else "single"
+    try:
+        order = list(pair_by_name(args.a, args.b)) if mode == "ab" else [(path,) for path in collect_inputs(args.inputs)]
+        ref_index = build_reference_index(args.ref)
+    except ValueError as error:
+        parser.error(str(error))
+    return mode, order, ref_index
+
+
+def write_ab_trial(trial, trial_dir, pair_paths, ref_index, rng):
+    left, right = pair_paths
+    candidates = [wave_float(left), wave_float(right)]
+    # Normalize against a stable source before label shuffle so seed only blinds order.
+    reference = resolve_reference(ref_index, left, candidates[0])
+    positions = [0, 1]
+    rng.shuffle(positions)
+    ordered = [candidates[pos] for pos in positions]
+    rendered = playback_pair(reference, ordered)
+
+    sources = [left, right]
+    labels = {}
+    for label, (audio, gain), pos in zip("AB", rendered, positions):
+        write(trial_dir / f"{label}.wav", RATE, audio)
+        labels[label] = {
+            "source": str(sources[pos]),
+            "playback_gain_db": float(20 * np.log10(gain)),
+        }
+    return {"sources": [str(left), str(right)], "labels": labels}, {"trial": trial, "a": str(left), "b": str(right)}
+
+
+def write_single_trial(trial, trial_dir, path, ref_index):
+    samples = wave_float(path)
+    reference = resolve_reference(ref_index, path, samples)
+    (audio, gain), = playback_pair(reference, [samples])
+    write(trial_dir / "A.wav", RATE, audio)
+    entry = {
+        "sources": [str(path)],
+        "labels": {"A": {"source": str(path), "playback_gain_db": float(20 * np.log10(gain))}},
+    }
+    return entry, {"trial": trial, "source": str(path)}
+
+
+def write_player(playback_dir, mode, session_id, trial_ids):
+    template = Path(__file__).with_name("listening_player.html").read_text(encoding="utf-8")
+    session = json.dumps({"mode": mode, "id": session_id, "trials": trial_ids})
+    (playback_dir / "index.html").write_text(template.replace("__SESSION__", session), encoding="utf-8")
+
+
 def main():
     parser = listening_parser()
     args = parser.parse_args()
-    scenarios = tuple(dict.fromkeys(args.scenario or DEFAULT_LISTENING))
-    corpus, corpus_metadata = load_corpus(args.corpus_dir)
-    paths = [clip.source for clip in corpus]
-    directories = [args.reference_run.resolve()]
-    if args.candidate:
-        directories.append(args.candidate.resolve())
-        if directories[0] == directories[1]:
-            parser.error("Provide distinct runs for A/B")
-    try:
-        runs = [read_run(directory, paths, scenarios, corpus_metadata) for directory in directories]
-    except ValueError as error:
-        parser.error(str(error))
-    if len(runs) == 2 and runs[0][1]["scenarios"] != runs[1][1]["scenarios"]:
-        parser.error("A/B requires the same evaluation scenario set")
+    mode, order, ref_index = plan_trials(args, parser)
 
+    session_id = secrets.token_hex(16)
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
-    order = [(clip, scenario) for clip in corpus for scenario in scenarios]
+    playback_dir = output / "player"
+    playback_dir.mkdir()
+
     rng = random.Random(args.seed)
     rng.shuffle(order)
-    key = {}
-    session_id = secrets.token_hex(16) if args.candidate else None
-    playback_dir = output / "player" if args.candidate else output
-    if args.candidate:
-        playback_dir.mkdir()
-    scores = [
-        "# ブラインド試聴票", "",
-        "採点は DSP 起因の劣化（金属音・ガビつき・歯擦音崩れ・母音のゆらぎ・有声／無声の接続不良）の少なさで行う。",
-        "地声のまま高シフトしたときの声質そのものの違和感や好みは採点基準に含めない。",
-        "自然さは 1（非常に不自然）〜5（自然）。A/B では A・B を個別に採点し、総合の好みは A／B／同等で記録する。",
-        "再生条件と試聴者 ID を記録してから始める。",
-        "", "- 試聴者 ID", "- 日付・再生機器・音量", "",
-        "| 試行 | 音声 | 自然さ A | 自然さ B | 好み | 気づいた箇所／時刻・症状 |",
-        "|---|---|---|---|---|---|",
-    ]
-    for index, (clip, scenario_id) in enumerate(order, 1):
-        source = clip.source
-        trial = f"{index:03d}"
-        trial_dir = playback_dir / trial
-        trial_dir.mkdir()
-        positions = list(range(len(runs)))
-        rng.shuffle(positions)
-        candidates = [pcm_float(read_scored_pcm(*runs[pos][0][source.name, scenario_id])) for pos in positions]
-        pair = playback_pair(pcm_float(clip.read()), candidates)
-        scenario = ALL_KNOWN_SCENARIOS[scenario_id]
-        key[trial] = {"source": source.name, "scenario": scenario_id, "semitones": scenario.pitch,
-                      "formant_shift": scenario.formant, "labels": {}}
-        labels = []
-        for label, (audio, gain), pos in zip("AB", pair, positions):
-            write(trial_dir / f"{label}.wav", RATE, audio)
-            labels.append(f"[{label}]({trial_dir.relative_to(output).as_posix()}/{label}.wav)")
-            key[trial]["labels"][label] = {"run_index": pos, "playback_gain_db": float(20 * np.log10(gain))}
-        scores.append(f"| {trial} | {' / '.join(labels)} | | | | |")
-    (output / "試聴票.md").write_text("\n".join(scores) + "\n", encoding="utf-8")
-    metadata = {"seed": args.seed, "scenarios": scenarios, "runs": [meta for _, meta in runs], "trials": key}
-    if session_id is not None:
-        metadata["session_id"] = session_id
-        template = Path(__file__).with_name("listening_player.html").read_text(encoding="utf-8")
-        session = json.dumps({"id": session_id, "trials": list(key)})
-        (playback_dir / "index.html").write_text(template.replace("__SESSION__", session), encoding="utf-8")
-    (output / "key.json").write_text(json.dumps(metadata, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    trials = {}
+    inputs = []
+    try:
+        for index, item in enumerate(order, 1):
+            trial = f"{index:03d}"
+            trial_dir = playback_dir / trial
+            trial_dir.mkdir()
+            if mode == "ab":
+                entry, record = write_ab_trial(trial, trial_dir, item, ref_index, rng)
+            else:
+                entry, record = write_single_trial(trial, trial_dir, item[0], ref_index)
+            trials[trial] = entry
+            inputs.append(record)
+        write_player(playback_dir, mode, session_id, list(trials))
+        metadata = {
+            "mode": mode,
+            "session_id": session_id,
+            "seed": args.seed,
+            "inputs": inputs,
+            "trials": trials,
+        }
+        (output / "key.json").write_text(json.dumps(metadata, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    except ValueError as error:
+        shutil.rmtree(output, ignore_errors=True)
+        parser.error(str(error))
+
     print(f"Wrote {len(order)} trials in {output}. Keep key.json hidden until scoring is complete.")
-    if session_id is not None:
-        print(f"Open {playback_dir / 'index.html'} to listen and share answers.")
+    print(f"Open {playback_dir / 'index.html'} to listen and share answers.")
 
 
 if __name__ == "__main__":

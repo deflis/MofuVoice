@@ -29,8 +29,6 @@ ARCHIVES = {
 }
 RATE = 48000
 MIN_EVALUATION_FRAMES = RATE // 5 + 2048
-CORPUS_HASH_KEYS = ("manifest_entries_sha256", "corpus_sha256")
-RERUN = "Rerun evaluate.py with the current scripts."
 
 
 def parse_entries(text):
@@ -108,23 +106,27 @@ def read_pcm(path):
     return read_pcm_bytes(path.read_bytes(), path)
 
 
-def read_scored_pcm(path, row):
-    if "output_pcm_sha256" not in row:
-        raise ValueError(f"Result row for {path} lacks output_pcm_sha256. {RERUN}")
-    pcm = read_pcm(path)
-    if len(pcm) != row["samples"] * 2:
-        raise ValueError(f"Scored WAV length mismatch: {path}")
-    actual = hashlib.sha256(pcm).hexdigest()
-    if actual != row["output_pcm_sha256"]:
-        raise ValueError(f"Scored WAV PCM hash mismatch: {path} has {actual}, results expect {row['output_pcm_sha256']}")
-    return pcm
+def pcm_float(pcm):
+    return np.frombuffer(pcm, dtype="<i2").astype(np.float64) / 32768
 
 
-def corpus_identity(environment, label):
-    present = [key for key in CORPUS_HASH_KEYS if key in environment]
-    if len(present) != 1:
-        raise ValueError(f"{label} lacks a corpus fingerprint ({' or '.join(CORPUS_HASH_KEYS)}). {RERUN}")
-    return present[0], environment[present[0]]
+def wave_float(path):
+    return pcm_float(read_pcm(path))
+
+
+def list_wavs(path):
+    path = path.resolve(strict=True)
+    if path.is_file():
+        if path.suffix.lower() != ".wav":
+            raise ValueError(f"Expected a .wav file: {path}")
+        return [path]
+    paths = sorted(
+        (item for item in path.iterdir() if item.is_file() and item.suffix.lower() == ".wav"),
+        key=lambda item: item.name,
+    )
+    if not paths:
+        raise ValueError(f"No WAV files in {path}")
+    return paths
 
 
 def fingerprint(rows):

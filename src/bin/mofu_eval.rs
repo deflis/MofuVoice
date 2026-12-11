@@ -637,7 +637,7 @@ mod tests {
         }
 
         // Live-only flags must fail fast even with values Options::parse rejects,
-        // including the argv shape evaluate.py sends.
+        // including the argv shape score.py / offline scripts send.
         for live_args in LIVE_ARGS {
             for prefix in [
                 &["probe", "128"][..],

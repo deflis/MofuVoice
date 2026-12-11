@@ -26,7 +26,7 @@
 | :--- | :--- |
 | `MofuVoice`（`src/bin/gui.rs`） | デスクトップ GUI アプリ（`required-features = ["desktop"]`、`default-run`） |
 | `mofu-voice-cli`（`src/bin/cli.rs`） | ヘッドレス実行・デバイス検査・計測用 CLI |
-| `mofu-eval`（`src/bin/mofu_eval.rs`） | オフライン評価用レンダリング・計測 CLI（`evaluation/scripts/evaluate.py` から使用） |
+| `mofu-eval`（`src/bin/mofu_eval.rs`） | オフライン評価用レンダリング・計測 CLI（`evaluation/scripts/score.py` などと組み合わせて使用） |
 | `default` | `["cpal-backend", "asio"]` |
 | `cpal-backend` | CPAL 音声バックエンドを有効化 |
 | `asio` | Windows 向け ASIO 音声バックエンドを有効化（`cfg(windows)`） |
