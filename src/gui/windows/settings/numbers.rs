@@ -38,7 +38,9 @@ impl NumberSpec {
 
 pub(super) fn spec(field: NumberField, unit: PitchUnit) -> NumberSpec {
     let (min, max, step) = match field {
-        NumberField::Pitch if unit == PitchUnit::Percent => (50., Some(200.), None),
+        NumberField::Pitch | NumberField::FormantShift if unit == PitchUnit::Percent => {
+            (50., Some(200.), None)
+        }
         NumberField::Pitch | NumberField::FormantShift => (-12., Some(12.), Some(0.01)),
         NumberField::StftFormantStrength => (0., Some(1.), Some(0.01)),
         NumberField::Frames => (1., Some(8192.), Some(1.)),
@@ -103,6 +105,9 @@ pub(super) fn slider(field: NumberField, unit: PitchUnit) -> Option<SliderSpec> 
             (50., 200., 0.1, 100., ["低く", "元の声（100%）", "高く"])
         }
         NumberField::Pitch => (-12., 12., 0.01, 0., ["低く", "元の声", "高く"]),
+        NumberField::FormantShift if unit == PitchUnit::Percent => {
+            (50., 200., 0.1, 100., ["太く", "元の声（100%）", "明るく"])
+        }
         NumberField::FormantShift => (-12., 12., 0.01, 0., ["太く", "元の声", "明るく"]),
         NumberField::DeesserRangeDb => (0., 12., 0.5, 6., ["弱く", "標準", "強く"]),
         NumberField::EqBand(_, index, EqBandField::GainDb) => (
@@ -154,6 +159,13 @@ mod tests {
             (
                 NumberField::FormantShift,
                 PitchUnit::Percent,
+                50.,
+                200.,
+                0.1,
+            ),
+            (
+                NumberField::FormantShift,
+                PitchUnit::Semitones,
                 -12.,
                 12.,
                 0.01,
