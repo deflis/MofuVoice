@@ -593,9 +593,10 @@ impl SettingsView {
         let prefs = self.model(cx).preferences;
         let used = slot == DeviceSlot::Input || kind == BackendKind::Cpal;
         let select = self.selects.device_mut(slot);
-        select.missing =
-            (used && !value.is_empty() && !model::device_listed(&value, &select.discovered, kind))
-                .then(|| value.clone());
+        select.missing = (used
+            && !value.is_empty()
+            && !crate::gui::model::device_listed(&value, &select.discovered, kind))
+        .then(|| value.clone());
         select.items = device_display_items(&select.discovered, &value);
         let items = select.items.clone();
         let missing = select.missing.clone();
@@ -620,8 +621,8 @@ impl SettingsView {
             .any(|slot| self.selects.device(*slot).missing.is_some());
         self.vm.update(cx, |m, _| {
             if has_missing {
-                m.device_error = model::DeviceWarning::Missing.message().into();
-            } else if m.device_error == model::DeviceWarning::Missing.message() {
+                m.device_error = crate::gui::model::DeviceWarning::Missing.message().into();
+            } else if m.device_error == crate::gui::model::DeviceWarning::Missing.message() {
                 m.device_error.clear();
             }
         });

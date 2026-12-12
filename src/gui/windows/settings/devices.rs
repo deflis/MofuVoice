@@ -20,11 +20,11 @@ impl SettingsView {
                 let used = slot == DeviceSlot::Input || choices.resolved == BackendKind::Cpal;
                 let missing = (used
                     && !current.is_empty()
-                    && !model::device_listed(&current, &discovered, choices.resolved))
+                    && !crate::gui::model::device_listed(&current, &discovered, choices.resolved))
                 .then(|| current.clone());
                 if missing.is_some() {
                     self.vm.update(cx, |m, _| {
-                        m.device_error = model::DeviceWarning::Missing.message().into();
+                        m.device_error = crate::gui::model::DeviceWarning::Missing.message().into();
                     });
                 }
                 let items = super::controls::device_display_items(&discovered, &current);

@@ -4,15 +4,15 @@ mod details;
 mod devices;
 mod eq;
 mod fields;
+mod model;
 mod numbers;
 mod overview;
 mod presentation;
 #[cfg(all(test, feature = "desktop-tests"))]
 mod tests;
-mod view_model;
 mod voice;
 
-pub use view_model::{Operation, SettingsModel};
+pub use model::{Operation, SettingsModel};
 
 use crate::gui::{
     draft::{
@@ -20,7 +20,7 @@ use crate::gui::{
         ResetTarget, SelectField, SettingsDraft, ToggleField, UiMode,
     },
     layout,
-    model::{self, AppModel},
+    model::AppModel,
     plots,
     preferences::Section,
 };
@@ -42,8 +42,8 @@ use gpui_kit::{
     prelude::FluentBuilder,
     *,
 };
+use model::{DiscoveryResult, ObservedModel};
 use std::collections::BTreeMap;
-use view_model::{DiscoveryResult, ObservedModel};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum CloseTarget {
