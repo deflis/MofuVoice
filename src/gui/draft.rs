@@ -453,7 +453,10 @@ impl NumberField {
                 PitchUnit::Semitones => "声の高さ（半音）".into(),
                 PitchUnit::Percent => "声の高さ（%）".into(),
             },
-            Self::FormantShift => "フォルマント（半音）".into(),
+            Self::FormantShift => match pitch_unit {
+                PitchUnit::Semitones => "フォルマント（半音）".into(),
+                PitchUnit::Percent => "フォルマント（%）".into(),
+            },
             Self::StftFormantStrength => "フォルマント補正の強さ".into(),
             Self::GateThresholdDb | Self::DeesserThresholdDb | Self::CompressorThresholdDb => {
                 "しきい値（dBFS）".into()
@@ -677,6 +680,9 @@ pub struct SettingsDraft {
     /// avoiding powf/log2 ULP drift on unmodified open/close.
     pub pitch_exact_semitones: Option<f64>,
     pub formant_shift: String,
+    /// Retains exact formant semitones when percent mode has not been manually edited,
+    /// avoiding powf/log2 ULP drift on unmodified open/close.
+    pub formant_exact_semitones: Option<f64>,
     pub preserve_formants: bool,
     pub rumble_filter: bool,
     pub gate_enabled: bool,
@@ -731,6 +737,13 @@ impl SettingsDraft {
                 Some(options.pitch.semitones),
             ),
         };
+        let (formant_shift, formant_exact_semitones) = match pitch_unit {
+            PitchUnit::Semitones => (options.pitch.formant_shift.to_string(), None),
+            PitchUnit::Percent => (
+                semitones_to_percent(options.pitch.formant_shift).to_string(),
+                Some(options.pitch.formant_shift),
+            ),
+        };
         let (gate_threshold_mode, gate_threshold_db) = match options.gate_threshold {
             GateThreshold::Auto => (GateThresholdMode::Auto, (-50.0_f64).to_string()),
             GateThreshold::Db(db) => (GateThresholdMode::Manual, db.to_string()),
@@ -757,7 +770,8 @@ impl SettingsDraft {
             psola_synthesis_window: options.pitch.psola_windows.synthesis,
             pitch,
             pitch_exact_semitones,
-            formant_shift: options.pitch.formant_shift.to_string(),
+            formant_shift,
+            formant_exact_semitones,
             preserve_formants: options.pitch.preserve_formants,
             rumble_filter: options.rumble_filter,
             gate_enabled: options.gate,
@@ -958,6 +972,9 @@ impl SettingsDraft {
         if field == NumberField::Pitch {
             self.pitch_exact_semitones = None;
         }
+        if field == NumberField::FormantShift {
+            self.formant_exact_semitones = None;
+        }
         let slot = match field {
             NumberField::Frames => &mut self.frames,
             NumberField::Pitch => &mut self.pitch,
@@ -1027,21 +1044,57 @@ impl SettingsDraft {
     }
 
     fn parse_pitch_semitones(&self) -> Result<f64, DraftError> {
-        match self.pitch_unit {
-            PitchUnit::Semitones => parse_f64(&self.pitch, NumberField::Pitch),
+        Self::parse_unit_semitones(
+            self.pitch_unit,
+            &self.pitch,
+            self.pitch_exact_semitones,
+            NumberField::Pitch,
+        )
+    }
+
+    pub fn parse_formant_semitones(&self) -> Result<f64, DraftError> {
+        Self::parse_unit_semitones(
+            self.pitch_unit,
+            &self.formant_shift,
+            self.formant_exact_semitones,
+            NumberField::FormantShift,
+        )
+    }
+
+    fn parse_unit_semitones(
+        unit: PitchUnit,
+        text: &str,
+        exact: Option<f64>,
+        field: NumberField,
+    ) -> Result<f64, DraftError> {
+        match unit {
+            PitchUnit::Semitones => parse_f64(text, field),
             PitchUnit::Percent => {
-                if let Some(exact) = self.pitch_exact_semitones {
+                if let Some(exact) = exact {
                     return Ok(exact);
                 }
-                let percentage = self.pitch.parse::<f64>().map_err(|_| {
+                let percentage = text.parse::<f64>().map_err(|_| {
                     DraftError::for_field(
-                        ErrorField::Number(NumberField::Pitch),
+                        ErrorField::Number(field),
                         "50〜200の数値を入力してください。",
                     )
                 })?;
-                percent_to_semitones(percentage).map_err(|message| {
-                    DraftError::for_field(ErrorField::Number(NumberField::Pitch), message)
-                })
+                percent_to_semitones(percentage)
+                    .map_err(|message| DraftError::for_field(ErrorField::Number(field), message))
+            }
+        }
+    }
+
+    /// Store a formant value that is already expressed in semitones, matching the active display unit.
+    pub fn set_formant_shift_semitones(&mut self, semitones: f64) {
+        match self.pitch_unit {
+            PitchUnit::Percent => {
+                self.formant_shift = semitones_to_percent(semitones).to_string();
+                self.formant_exact_semitones = Some(semitones);
+            }
+            PitchUnit::Semitones => {
+                self.formant_shift = semitones.to_string();
+                self.formant_exact_semitones = None;
             }
         }
     }
@@ -1065,7 +1118,7 @@ impl SettingsDraft {
                 NumberField::StftFormantStrength,
             )?,
             semitones: self.parse_pitch_semitones()?,
-            formant_shift: parse_f64(&self.formant_shift, NumberField::FormantShift)?,
+            formant_shift: self.parse_formant_semitones()?,
             preserve_formants: self.preserve_formants,
         })
     }
@@ -1357,11 +1410,19 @@ mod tests {
             assert!((percent_to_semitones(percent).unwrap() - semitones).abs() < 1e-10);
             assert!((semitones_to_percent(semitones) - percent).abs() < 1e-10);
         }
-        for semitones in [-7.5, -3.0, 3.0, 7.0, 7.5, 9.0] {
+        for (semitones, formant_shift) in [
+            (-7.5, 3.0),
+            (-3.0, -3.0),
+            (3.0, 0.0),
+            (7.0, 7.5),
+            (7.5, -7.5),
+            (9.0, 12.0),
+        ] {
             let options = Options {
                 pitch_unit: "percent".into(),
                 pitch: PitchSettings {
                     semitones,
+                    formant_shift,
                     ..Default::default()
                 },
                 ..Default::default()
@@ -1375,7 +1436,7 @@ mod tests {
     }
 
     #[test]
-    fn numeric_editing_accepts_float_syntax_and_keeps_formants_in_semitones() {
+    fn numeric_editing_accepts_float_syntax_and_converts_formants_in_percent() {
         let mut draft = SettingsDraft::from_options(&Options::default());
         for text in ["+7.5", "7.50", "7.5e0"] {
             draft.set_number_text(NumberField::Pitch, text.into());
@@ -1386,10 +1447,12 @@ mod tests {
         }
         draft.pitch_unit = PitchUnit::Percent;
         draft.set_number_text(NumberField::Pitch, "200".into());
-        draft.set_number_text(NumberField::FormantShift, "3".into());
+        draft.set_number_text(NumberField::FormantShift, "200".into());
         let options = draft.to_options().unwrap();
         assert_eq!(options.pitch.semitones, 12.);
-        assert_eq!(options.pitch.formant_shift, 3.);
+        assert_eq!(options.pitch.formant_shift, 12.);
+        draft.set_number_text(NumberField::FormantShift, "3".into());
+        assert!(draft.to_options().is_err());
     }
 
     #[test]
