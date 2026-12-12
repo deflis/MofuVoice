@@ -45,7 +45,7 @@ pub(super) fn render(
         };
         let mut switches = div().flex().gap_2();
         for (field, label) in toggles {
-            let enabled = view.draft.toggle(field);
+            let enabled = view.draft(cx).toggle(field);
             switches = switches.child(
                 Button::new(SharedString::from(format!("overview:{}", field.id())))
                     .label(t(label))
@@ -59,7 +59,7 @@ pub(super) fn render(
         card = card.child(switches);
         // Validate each stage independently so an unfinished field in another
         // page does not hide otherwise valid configured responses.
-        match view.draft.to_stage_options(stage) {
+        match view.draft(cx).to_stage_options(stage) {
             Ok(options) => {
                 card = card.child(t(if preview::enabled(stage, &options) {
                     "有効"
