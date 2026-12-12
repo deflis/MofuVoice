@@ -128,7 +128,7 @@ impl Render for MainView {
         let m = self.model.read(cx);
         let t = |s: &str| m.text(s);
         let can_start = m.can_start(cx);
-        let unsaved_draft = m.has_unsaved_audio_draft(cx);
+        let unsaved_draft = m.has_unsaved_audio_draft();
         let start_guidance = m.start_blocked_message(cx);
         let audio_on = m.active;
         // Keep Stop clickable during opening so Session::stop can cancel a blocked driver open.
@@ -243,13 +243,8 @@ impl Render for MainView {
                                 .on_click(cx.listener(
                                     |v, _, _, cx| {
                                         v.model.update(cx, |m, cx| {
-                                            if m.dsp_locked() {
-                                                return;
-                                            }
-                                            m.preferences.language =
-                                                m.preferences.language.toggle();
-                                            m.quit_save_failed = false;
-                                            cx.notify();
+                                            let language = m.preferences.language.toggle();
+                                            m.set_language(language, cx);
                                         })
                                     },
                                 )),
@@ -604,7 +599,7 @@ mod tests {
         cx.run_until_parked();
         let settings = model.read_with(cx, |m, _| {
             assert_eq!(m.preferences.section, super::Section::InputEq);
-            m.settings.as_ref().unwrap().0
+            m.settings.as_ref().copied().unwrap()
         });
 
         main.update(cx, |_, window, cx| window.click("voice-settings", cx))
@@ -620,7 +615,7 @@ mod tests {
         cx.run_until_parked();
         model.update(cx, |m, _| {
             assert_eq!(m.preferences.section, super::Section::Devices);
-            assert_eq!(m.settings.take().unwrap().0, settings);
+            assert_eq!(m.settings.take().unwrap(), settings);
         });
         settings
             .update(cx, |_, window, _| window.remove_window())

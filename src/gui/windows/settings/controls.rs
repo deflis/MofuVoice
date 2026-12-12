@@ -253,13 +253,15 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> NumberControl {
-        let text = self.draft.number_text(field);
-        let displayed =
-            if field == NumberField::Pitch && self.draft.pitch_unit == PitchUnit::Percent {
-                voice::display_percent(text)
-            } else {
-                text.to_string()
-            };
+        let (text, pitch_unit) = {
+            let draft = self.draft(cx);
+            (draft.number_text(field).to_string(), draft.pitch_unit)
+        };
+        let displayed = if field == NumberField::Pitch && pitch_unit == PitchUnit::Percent {
+            voice::display_percent(&text)
+        } else {
+            text.clone()
+        };
         let input = cx.new(|cx| {
             let mut state = InputState::new(window, cx);
             state.set_step(None, window, cx);
@@ -282,19 +284,20 @@ impl SettingsView {
                     return;
                 }
                 let NumberInputEvent::Step(action) = event;
-                let spec = numbers::spec(field, this.draft.pitch_unit);
+                let draft = this.draft(cx);
+                let spec = numbers::spec(field, draft.pitch_unit);
                 let next = spec.step_value(
-                    this.draft.number_text(field),
+                    draft.number_text(field),
                     matches!(action, StepAction::Increment),
                 );
                 this.set_number(field, next, window, cx);
             }),
         );
-        let slider = numbers::slider(field, self.draft.pitch_unit).map(|spec| {
+        let slider = numbers::slider(field, pitch_unit).map(|spec| {
             let value = text
                 .parse::<f32>()
                 .ok()
-                .filter(|_| spec.valid(text))
+                .filter(|_| spec.valid(&text))
                 .unwrap_or(spec.neutral);
             let state = cx.new(|_| {
                 SliderState::new()
@@ -311,9 +314,10 @@ impl SettingsView {
                         if !this.editable_number(field, cx) {
                             return;
                         }
-                        let spec = numbers::slider(field, this.draft.pitch_unit)
-                            .expect("slider specification");
-                        if !spec.valid(this.draft.number_text(field)) {
+                        let draft = this.draft(cx);
+                        let spec =
+                            numbers::slider(field, draft.pitch_unit).expect("slider specification");
+                        if !spec.valid(draft.number_text(field)) {
                             return;
                         }
                         let next = spec.text(*value);
@@ -331,79 +335,30 @@ impl SettingsView {
         }
     }
 
-    pub(super) fn options(&self) -> Result<Options, DraftError> {
-        let options = self.draft.to_options()?;
-        self.validate_discovered_rates(&options)?;
-        Ok(options)
-    }
-
-    pub fn audio_start_block_reason(&self, saved: &Options) -> Option<&'static str> {
-        match self.options() {
-            Ok(options) if options != *saved => {
-                Some("未保存の変更があります。設定を保存してから音声を開始してください。")
-            }
-            Ok(_) => None,
-            Err(error) if error.field == Some(ErrorField::SampleRate) => {
-                Some("選択中のサンプルレートには対応していません。")
-            }
-            Err(_) => Some("未保存の変更があります。設定を保存してから音声を開始してください。"),
-        }
-    }
-
-    pub fn blocks_audio_start(&self, saved: &Options) -> bool {
-        self.audio_start_block_reason(saved).is_some()
-    }
-
-    pub(super) fn notify_host(&self, cx: &mut Context<Self>) {
-        self.model.update(cx, |_, cx| cx.notify());
-    }
-
-    pub(super) fn validate_discovered_rates(&self, options: &Options) -> Result<(), DraftError> {
-        let Some(rates) = &self.rates else {
-            return Ok(());
-        };
-        let resolved = match self.draft.backend {
-            BackendKind::Auto => self.observed.auto_backend,
-            explicit => explicit,
-        };
-        if resolved == BackendKind::Asio && !rates.common.contains(&options.sample_rate) {
-            return Err(DraftError::for_field(
-                ErrorField::SampleRate,
-                "選択中のサンプルレートには対応していません。",
-            ));
-        }
-        Ok(())
-    }
-
-    pub(super) fn error_text(&self, cx: &App) -> String {
-        self.error
-            .as_ref()
-            .map(|error| error.format(&self.model.read(cx).preferences, self.draft.pitch_unit))
-            .unwrap_or_default()
-    }
-
     pub(super) fn editable_toggle(&self, field: ToggleField, cx: &App) -> bool {
-        if self.model.read(cx).dsp_locked() {
+        let s = self.vm.read(cx);
+        if s.model.read(cx).dsp_locked() {
             return false;
         }
         match field {
             ToggleField::PreserveFormants => {
-                self.draft.voice_enabled && !self.draft.pitch_algorithm.uses_td_psola()
+                s.draft.voice_enabled && !s.draft.pitch_algorithm.uses_td_psola()
             }
             _ => true,
         }
     }
 
     pub(super) fn editable_select(&self, field: SelectField, cx: &App) -> bool {
-        if self.model.read(cx).dsp_locked() {
+        let s = self.vm.read(cx);
+        if s.model.read(cx).dsp_locked() {
             return false;
         }
         match field {
             SelectField::Backend | SelectField::Device(_) | SelectField::SampleRate => {
-                !self.model.read(cx).transport_locked()
+                !s.model.read(cx).transport_locked()
             }
             SelectField::StftMode => {
-                self.draft.voice_enabled && self.draft.pitch_algorithm == PitchAlgorithm::StftAsym
+                s.draft.voice_enabled && s.draft.pitch_algorithm == PitchAlgorithm::StftAsym
             }
             SelectField::PitchUnit
             | SelectField::MathPrecision
@@ -412,70 +367,62 @@ impl SettingsView {
             | SelectField::AnalysisWindow
             | SelectField::SynthesisWindow
             | SelectField::PsolaAnalysisWindow
-            | SelectField::PsolaSynthesisWindow => self.draft.voice_enabled,
-            SelectField::GateThresholdMode => self.draft.gate_enabled,
+            | SelectField::PsolaSynthesisWindow => s.draft.voice_enabled,
+            SelectField::GateThresholdMode => s.draft.gate_enabled,
         }
     }
 
     pub(super) fn editable_number(&self, field: NumberField, cx: &App) -> bool {
-        if self.model.read(cx).dsp_locked() {
+        let s = self.vm.read(cx);
+        if s.model.read(cx).dsp_locked() {
             return false;
         }
         match field {
-            NumberField::Frames => !self.model.read(cx).transport_locked(),
-            NumberField::Pitch => self.draft.voice_enabled,
-            NumberField::FormantShift => self.draft.voice_enabled && self.draft.preserve_formants,
+            NumberField::Frames => !s.model.read(cx).transport_locked(),
+            NumberField::Pitch => s.draft.voice_enabled,
+            NumberField::FormantShift => s.draft.voice_enabled && s.draft.preserve_formants,
             NumberField::StftFormantStrength => {
-                self.draft.voice_enabled
-                    && self.draft.preserve_formants
-                    && self.draft.pitch_algorithm == PitchAlgorithm::StftAsym
+                s.draft.voice_enabled
+                    && s.draft.preserve_formants
+                    && s.draft.pitch_algorithm == PitchAlgorithm::StftAsym
             }
             NumberField::GateThresholdDb => {
-                self.draft.gate_enabled
-                    && self.draft.gate_threshold_mode == GateThresholdMode::Manual
+                s.draft.gate_enabled && s.draft.gate_threshold_mode == GateThresholdMode::Manual
             }
-            NumberField::GateAttackMs | NumberField::GateReleaseMs => self.draft.gate_enabled,
+            NumberField::GateAttackMs | NumberField::GateReleaseMs => s.draft.gate_enabled,
             NumberField::DeesserFrequencyHz
             | NumberField::DeesserThresholdDb
             | NumberField::DeesserRangeDb
             | NumberField::DeesserAttackMs
-            | NumberField::DeesserReleaseMs => self.draft.deesser_enabled,
+            | NumberField::DeesserReleaseMs => s.draft.deesser_enabled,
             NumberField::CompressorThresholdDb
             | NumberField::CompressorRatio
             | NumberField::CompressorAttackMs
-            | NumberField::CompressorReleaseMs => self.draft.compressor_enabled,
+            | NumberField::CompressorReleaseMs => s.draft.compressor_enabled,
             NumberField::LimiterCeilingDb | NumberField::LimiterReleaseMs => {
-                self.draft.limiter_enabled
+                s.draft.limiter_enabled
             }
-            NumberField::DereverbAmount | NumberField::DereverbDecayMs => {
-                self.draft.dereverb_enabled
-            }
+            NumberField::DereverbAmount | NumberField::DereverbDecayMs => s.draft.dereverb_enabled,
             NumberField::ReverbMix | NumberField::ReverbPreDelayMs | NumberField::ReverbDecayMs => {
-                self.draft.reverb_enabled
+                s.draft.reverb_enabled
             }
             NumberField::LevelTargetDb
             | NumberField::LevelMaxGainDb
             | NumberField::LevelFloorDb
-            | NumberField::LevelResponseMs => self.draft.level_enabled,
+            | NumberField::LevelResponseMs => s.draft.level_enabled,
             NumberField::PostCompressorThresholdDb
             | NumberField::PostCompressorRatio
             | NumberField::PostCompressorAttackMs
-            | NumberField::PostCompressorReleaseMs => self.draft.post_compressor_enabled,
+            | NumberField::PostCompressorReleaseMs => s.draft.post_compressor_enabled,
             NumberField::EqBand(kind, _, _) | NumberField::EqOutputDb(kind) => {
-                self.draft.eq(kind).enabled
+                s.draft.eq(kind).enabled
             }
         }
     }
 
-    fn clear_feedback(&mut self) {
-        self.error = None;
-        self.notice.clear();
-        self.discard_target = CloseTarget::None;
-    }
-
     fn finish_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         window.refresh();
-        self.notify_host(cx);
+        self.vm.update(cx, |m, cx| m.publish_host(cx));
         cx.notify();
     }
 
@@ -488,13 +435,15 @@ impl SettingsView {
         let Some(control) = self.numbers.get(&field) else {
             return;
         };
-        let text = self.draft.number_text(field);
-        let displayed =
-            if field == NumberField::Pitch && self.draft.pitch_unit == PitchUnit::Percent {
-                voice::display_percent(text)
-            } else {
-                text.to_string()
-            };
+        let (text, pitch_unit) = {
+            let draft = self.draft(cx);
+            (draft.number_text(field).to_string(), draft.pitch_unit)
+        };
+        let displayed = if field == NumberField::Pitch && pitch_unit == PitchUnit::Percent {
+            voice::display_percent(&text)
+        } else {
+            text
+        };
         control
             .input
             .update(cx, |state, cx| state.set_value(displayed, window, cx));
@@ -505,17 +454,18 @@ impl SettingsView {
         let Some(control) = self.numbers.get(&field) else {
             return;
         };
-        let (Some(slider), Some(spec)) = (
-            &control.slider,
-            numbers::slider(field, self.draft.pitch_unit),
-        ) else {
+        let (text, pitch_unit) = {
+            let draft = self.draft(cx);
+            (draft.number_text(field).to_string(), draft.pitch_unit)
+        };
+        let (Some(slider), Some(spec)) = (&control.slider, numbers::slider(field, pitch_unit))
+        else {
             return;
         };
-        let text = self.draft.number_text(field);
         let value = text
             .parse::<f32>()
             .ok()
-            .filter(|_| spec.valid(text))
+            .filter(|_| spec.valid(&text))
             .unwrap_or(spec.neutral);
         slider.update(cx, |state, cx| state.set_value(value, window, cx));
     }
@@ -531,17 +481,20 @@ impl SettingsView {
             return;
         }
         // Ignore programmatic display rounding echoing back unchanged percent pitch text.
+        let draft = self.draft(cx);
         if field == NumberField::Pitch
-            && self.draft.pitch_unit == PitchUnit::Percent
-            && self.draft.pitch_exact_semitones.is_some()
-            && text == voice::display_percent(&self.draft.pitch)
+            && draft.pitch_unit == PitchUnit::Percent
+            && draft.pitch_exact_semitones.is_some()
+            && text == voice::display_percent(&draft.pitch)
         {
             return;
         }
         // Input events already own their text state; do not replace that state's cursor on each keystroke.
-        self.draft.set_number_text(field, text);
+        self.vm.update(cx, |m, _| {
+            m.draft.set_number_text(field, text);
+            m.clear_feedback();
+        });
         self.sync_slider(field, window, cx);
-        self.clear_feedback();
         self.finish_edit(window, cx);
     }
 
@@ -555,9 +508,11 @@ impl SettingsView {
         if !self.editable_number(field, cx) {
             return;
         }
-        self.draft.set_number_text(field, text);
+        self.vm.update(cx, |m, _| {
+            m.draft.set_number_text(field, text);
+            m.clear_feedback();
+        });
         self.sync_number_widgets(field, window, cx);
-        self.clear_feedback();
         self.finish_edit(window, cx);
     }
 
@@ -571,20 +526,27 @@ impl SettingsView {
         if !self.editable_toggle(field, cx) {
             return;
         }
-        self.draft.set_toggle(field, value);
-        if !value {
-            self.expanded_details
-                .retain(|&section| self.draft.section_enabled(section));
+        self.vm.update(cx, |m, _| {
+            m.draft.set_toggle(field, value);
+            if !value {
+                m.expanded_details
+                    .retain(|&section| m.draft.section_enabled(section));
+            }
+            if field == ToggleField::PreserveFormants
+                && !value
+                && m.draft.pitch_algorithm != PitchAlgorithm::StftAsym
+            {
+                m.draft
+                    .set_number_text(NumberField::FormantShift, "0".into());
+            }
+            m.clear_feedback();
+        });
+        if field == ToggleField::PreserveFormants && !value {
+            let algorithm = self.draft(cx).pitch_algorithm;
+            if algorithm != PitchAlgorithm::StftAsym {
+                self.sync_number_widgets(NumberField::FormantShift, window, cx);
+            }
         }
-        if field == ToggleField::PreserveFormants
-            && !value
-            && self.draft.pitch_algorithm != PitchAlgorithm::StftAsym
-        {
-            self.draft
-                .set_number_text(NumberField::FormantShift, "0".into());
-            self.sync_number_widgets(NumberField::FormantShift, window, cx);
-        }
-        self.clear_feedback();
         self.finish_edit(window, cx);
     }
 
@@ -597,12 +559,14 @@ impl SettingsView {
         if !self.editable_select(SelectField::Backend, cx) {
             return;
         }
-        let changed = self.draft.backend != backend;
-        self.draft.backend = backend;
+        let changed = self.draft(cx).backend != backend;
+        self.vm.update(cx, |m, _| {
+            m.draft.backend = backend;
+            m.clear_feedback();
+        });
         self.selects
             .backend
             .update(cx, |s, cx| s.set_selected_value(&backend, window, cx));
-        self.clear_feedback();
         if changed {
             self.reset_device_choices(window, cx);
             self.discover(cx);
@@ -620,16 +584,19 @@ impl SettingsView {
         if !self.editable_select(SelectField::Device(slot), cx) {
             return;
         }
-        let changed = self.draft.device(slot) != value;
-        self.draft.set_device(slot, value.clone());
+        let changed = self.draft(cx).device(slot) != value;
+        self.vm.update(cx, |m, _| {
+            m.draft.set_device(slot, value.clone());
+            m.clear_feedback();
+        });
         let kind = self.resolved_backend(cx);
+        let prefs = self.model(cx).preferences;
         let used = slot == DeviceSlot::Input || kind == BackendKind::Cpal;
         let select = self.selects.device_mut(slot);
         select.missing =
             (used && !value.is_empty() && !model::device_listed(&value, &select.discovered, kind))
                 .then(|| value.clone());
         select.items = device_display_items(&select.discovered, &value);
-        let prefs = self.model.read(cx).preferences;
         let items = select.items.clone();
         let missing = select.missing.clone();
         select.state.update(cx, |s, cx| {
@@ -640,23 +607,24 @@ impl SettingsView {
             );
             s.set_selected_value(&value, window, cx);
         });
-        self.sync_missing_device_error();
-        self.clear_feedback();
+        self.sync_missing_device_error(cx);
         if changed && matches!(slot, DeviceSlot::Input | DeviceSlot::Output) {
             self.discover(cx);
         }
         self.finish_edit(window, cx);
     }
 
-    fn sync_missing_device_error(&mut self) {
+    fn sync_missing_device_error(&mut self, cx: &mut Context<Self>) {
         let has_missing = DeviceSlot::ALL
             .iter()
             .any(|slot| self.selects.device(*slot).missing.is_some());
-        if has_missing {
-            self.device_error = model::DeviceWarning::Missing.message().into();
-        } else if self.device_error == model::DeviceWarning::Missing.message() {
-            self.device_error.clear();
-        }
+        self.vm.update(cx, |m, _| {
+            if has_missing {
+                m.device_error = model::DeviceWarning::Missing.message().into();
+            } else if m.device_error == model::DeviceWarning::Missing.message() {
+                m.device_error.clear();
+            }
+        });
     }
 
     pub(super) fn set_sample_rate(
@@ -668,11 +636,13 @@ impl SettingsView {
         if !self.editable_select(SelectField::SampleRate, cx) {
             return;
         }
-        self.draft.sample_rate = sample_rate;
+        self.vm.update(cx, |m, _| {
+            m.draft.sample_rate = sample_rate;
+            m.clear_feedback();
+        });
         self.selects
             .sample_rate
             .update(cx, |s, cx| s.set_selected_value(&sample_rate, window, cx));
-        self.clear_feedback();
         self.finish_edit(window, cx);
     }
 
@@ -682,11 +652,13 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.pending() || self.model.read(cx).transport_locked() {
+        if self.pending(cx) || self.model(cx).transport_locked() {
             return;
         }
-        self.draft.input_channel = channel;
-        self.clear_feedback();
+        self.vm.update(cx, |m, _| {
+            m.draft.input_channel = channel;
+            m.clear_feedback();
+        });
         self.finish_edit(window, cx);
     }
 
@@ -696,11 +668,13 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.pending() || self.model.read(cx).transport_locked() {
+        if self.pending(cx) || self.model(cx).transport_locked() {
             return;
         }
-        self.draft.output_channels = channels;
-        self.clear_feedback();
+        self.vm.update(cx, |m, _| {
+            m.draft.output_channels = channels;
+            m.clear_feedback();
+        });
         self.finish_edit(window, cx);
     }
 
@@ -713,14 +687,15 @@ impl SettingsView {
         if !self.editable_select(SelectField::PitchUnit, cx) {
             return;
         }
-        if unit == self.draft.pitch_unit {
+        if unit == self.draft(cx).pitch_unit {
             return;
         }
-        let converted = if self.draft.pitch_unit == PitchUnit::Percent {
-            if let Some(exact) = self.draft.pitch_exact_semitones {
+        let draft = self.draft(cx).clone();
+        let converted = if draft.pitch_unit == PitchUnit::Percent {
+            if let Some(exact) = draft.pitch_exact_semitones {
                 Ok(exact)
             } else {
-                self.draft
+                draft
                     .pitch
                     .parse::<f64>()
                     .ok()
@@ -729,7 +704,7 @@ impl SettingsView {
                     .and_then(crate::gui::draft::percent_to_semitones)
             }
         } else {
-            self.draft
+            draft
                 .pitch
                 .parse::<f64>()
                 .ok()
@@ -743,7 +718,6 @@ impl SettingsView {
         };
         match converted {
             Ok(semitones) => {
-                self.draft.pitch_unit = unit;
                 let (pitch_text, exact, slider_value) = match unit {
                     PitchUnit::Percent => {
                         let pct = crate::gui::draft::semitones_to_percent(semitones);
@@ -751,15 +725,19 @@ impl SettingsView {
                     }
                     PitchUnit::Semitones => (semitones.to_string(), None, semitones as f32),
                 };
-                self.draft.pitch = pitch_text;
-                self.draft.pitch_exact_semitones = exact;
+                self.vm.update(cx, |m, _| {
+                    m.draft.pitch_unit = unit;
+                    m.draft.pitch = pitch_text.clone();
+                    m.draft.pitch_exact_semitones = exact;
+                    m.clear_feedback();
+                });
                 self.selects
                     .pitch_unit
                     .update(cx, |s, cx| s.set_selected_value(&unit, window, cx));
                 if let Some(control) = self.numbers.get(&NumberField::Pitch) {
                     let displayed = match unit {
-                        PitchUnit::Percent => voice::display_percent(&self.draft.pitch),
-                        PitchUnit::Semitones => self.draft.pitch.clone(),
+                        PitchUnit::Percent => voice::display_percent(&pitch_text),
+                        PitchUnit::Semitones => pitch_text,
                     };
                     control
                         .input
@@ -776,14 +754,15 @@ impl SettingsView {
                         });
                     }
                 }
-                self.clear_feedback();
             }
             Err(message) => {
-                let previous = self.draft.pitch_unit;
+                let previous = self.draft(cx).pitch_unit;
                 self.selects
                     .pitch_unit
                     .update(cx, |s, cx| s.set_selected_value(&previous, window, cx));
-                self.error = Some(DraftError::plain(message));
+                self.vm.update(cx, |m, _| {
+                    m.error = Some(DraftError::plain(message));
+                });
             }
         }
         self.finish_edit(window, cx);
@@ -798,11 +777,13 @@ impl SettingsView {
         if !self.editable_select(SelectField::MathPrecision, cx) {
             return;
         }
-        self.draft.math_precision = precision;
+        self.vm.update(cx, |m, _| {
+            m.draft.math_precision = precision;
+            m.clear_feedback();
+        });
         self.selects
             .math_precision
             .update(cx, |s, cx| s.set_selected_value(&precision, window, cx));
-        self.clear_feedback();
         self.finish_edit(window, cx);
     }
 
@@ -815,19 +796,23 @@ impl SettingsView {
         if !self.editable_select(SelectField::PitchAlgorithm, cx) {
             return;
         }
-        self.draft.pitch_algorithm = algorithm;
+        self.vm.update(cx, |m, _| {
+            m.draft.pitch_algorithm = algorithm;
+            if algorithm.uses_td_psola() {
+                m.draft.preserve_formants = true;
+            }
+            if algorithm != PitchAlgorithm::StftAsym && !m.draft.preserve_formants {
+                m.draft
+                    .set_number_text(NumberField::FormantShift, "0".into());
+            }
+            m.clear_feedback();
+        });
         self.selects
             .pitch_algorithm
             .update(cx, |s, cx| s.set_selected_value(&algorithm, window, cx));
-        if algorithm.uses_td_psola() {
-            self.draft.preserve_formants = true;
-        }
-        if algorithm != PitchAlgorithm::StftAsym && !self.draft.preserve_formants {
-            self.draft
-                .set_number_text(NumberField::FormantShift, "0".into());
+        if algorithm != PitchAlgorithm::StftAsym && !self.draft(cx).preserve_formants {
             self.sync_number_widgets(NumberField::FormantShift, window, cx);
         }
-        self.clear_feedback();
         self.finish_edit(window, cx);
     }
 
@@ -840,11 +825,13 @@ impl SettingsView {
         if !self.editable_select(SelectField::StftMode, cx) {
             return;
         }
-        self.draft.stft_mode = mode;
+        self.vm.update(cx, |m, _| {
+            m.draft.stft_mode = mode;
+            m.clear_feedback();
+        });
         self.selects
             .stft_mode
             .update(cx, |s, cx| s.set_selected_value(&mode, window, cx));
-        self.clear_feedback();
         self.finish_edit(window, cx);
     }
 
@@ -857,11 +844,13 @@ impl SettingsView {
         if !self.editable_select(SelectField::PsolaPitchEstimator, cx) {
             return;
         }
-        self.draft.psola_pitch_estimator = estimator;
+        self.vm.update(cx, |m, _| {
+            m.draft.psola_pitch_estimator = estimator;
+            m.clear_feedback();
+        });
         self.selects
             .psola_pitch_estimator
             .update(cx, |s, cx| s.set_selected_value(&estimator, window, cx));
-        self.clear_feedback();
         self.finish_edit(window, cx);
     }
 
@@ -874,15 +863,17 @@ impl SettingsView {
         if !self.editable_select(SelectField::AnalysisWindow, cx) {
             return;
         }
-        self.draft.analysis_window = size;
-        if size == 1024 && self.draft.synthesis_window == 2048 {
-            self.draft.synthesis_window = 1024;
-        }
+        self.vm.update(cx, |m, _| {
+            m.draft.analysis_window = size;
+            if size == 1024 && m.draft.synthesis_window == 2048 {
+                m.draft.synthesis_window = 1024;
+            }
+            m.clear_feedback();
+        });
         self.selects
             .analysis_window
             .update(cx, |s, cx| s.set_selected_value(&size, window, cx));
         self.refresh_choices(window, cx);
-        self.clear_feedback();
         self.finish_edit(window, cx);
     }
 
@@ -895,11 +886,13 @@ impl SettingsView {
         if !self.editable_select(SelectField::SynthesisWindow, cx) {
             return;
         }
-        self.draft.synthesis_window = size;
+        self.vm.update(cx, |m, _| {
+            m.draft.synthesis_window = size;
+            m.clear_feedback();
+        });
         self.selects
             .synthesis_window
             .update(cx, |s, cx| s.set_selected_value(&size, window, cx));
-        self.clear_feedback();
         self.finish_edit(window, cx);
     }
 
@@ -912,15 +905,17 @@ impl SettingsView {
         if !self.editable_select(SelectField::PsolaAnalysisWindow, cx) {
             return;
         }
-        self.draft.psola_analysis_window = size;
-        if size == 1024 && self.draft.psola_synthesis_window == 2048 {
-            self.draft.psola_synthesis_window = 1024;
-        }
+        self.vm.update(cx, |m, _| {
+            m.draft.psola_analysis_window = size;
+            if size == 1024 && m.draft.psola_synthesis_window == 2048 {
+                m.draft.psola_synthesis_window = 1024;
+            }
+            m.clear_feedback();
+        });
         self.selects
             .psola_analysis_window
             .update(cx, |s, cx| s.set_selected_value(&size, window, cx));
         self.refresh_choices(window, cx);
-        self.clear_feedback();
         self.finish_edit(window, cx);
     }
 
@@ -933,11 +928,13 @@ impl SettingsView {
         if !self.editable_select(SelectField::PsolaSynthesisWindow, cx) {
             return;
         }
-        self.draft.psola_synthesis_window = size;
+        self.vm.update(cx, |m, _| {
+            m.draft.psola_synthesis_window = size;
+            m.clear_feedback();
+        });
         self.selects
             .psola_synthesis_window
             .update(cx, |s, cx| s.set_selected_value(&size, window, cx));
-        self.clear_feedback();
         self.finish_edit(window, cx);
     }
 
@@ -950,24 +947,27 @@ impl SettingsView {
         if !self.editable_select(SelectField::GateThresholdMode, cx) {
             return;
         }
-        self.draft.gate_threshold_mode = mode;
+        self.vm.update(cx, |m, _| {
+            m.draft.gate_threshold_mode = mode;
+            m.clear_feedback();
+        });
         self.selects
             .gate_threshold_mode
             .update(cx, |s, cx| s.set_selected_value(&mode, window, cx));
-        self.clear_feedback();
         self.finish_edit(window, cx);
     }
 
     pub(super) fn refresh_choices(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let prefs = self.model.read(cx).preferences;
+        let prefs = self.model(cx).preferences;
         let resolved_backend = self.resolved_backend(cx);
+        let draft = self.draft(cx).clone();
 
         self.selects.backend.update(cx, |s, cx| {
             s.set_items(fields::backend_choices(&prefs), window, cx);
-            s.set_selected_value(&self.draft.backend, window, cx);
+            s.set_selected_value(&draft.backend, window, cx);
         });
         for slot in DeviceSlot::ALL {
-            let current = self.draft.device(slot).to_string();
+            let current = draft.device(slot).to_string();
             let select = self.selects.device_mut(slot);
             select.items = device_display_items(&select.discovered, &current);
             let choices = fields::device_choices(
@@ -983,84 +983,85 @@ impl SettingsView {
             });
         }
         self.selects.sample_rate.update(cx, |s, cx| {
-            s.set_items(
-                fields::sample_rate_choices(self.draft.sample_rate),
-                window,
-                cx,
-            );
-            s.set_selected_value(&self.draft.sample_rate, window, cx);
+            s.set_items(fields::sample_rate_choices(draft.sample_rate), window, cx);
+            s.set_selected_value(&draft.sample_rate, window, cx);
         });
         self.selects.pitch_unit.update(cx, |s, cx| {
             s.set_items(fields::pitch_unit_choices(&prefs), window, cx);
-            s.set_selected_value(&self.draft.pitch_unit, window, cx);
+            s.set_selected_value(&draft.pitch_unit, window, cx);
         });
         self.selects.math_precision.update(cx, |s, cx| {
             s.set_items(fields::math_precision_choices(&prefs), window, cx);
-            s.set_selected_value(&self.draft.math_precision, window, cx);
+            s.set_selected_value(&draft.math_precision, window, cx);
         });
         self.selects.stft_mode.update(cx, |s, cx| {
-            s.set_selected_value(&self.draft.stft_mode, window, cx);
+            s.set_selected_value(&draft.stft_mode, window, cx);
         });
         self.selects.pitch_algorithm.update(cx, |s, cx| {
             s.set_items(fields::pitch_algorithm_choices(&prefs), window, cx);
-            s.set_selected_value(&self.draft.pitch_algorithm, window, cx);
+            s.set_selected_value(&draft.pitch_algorithm, window, cx);
         });
         self.selects.psola_pitch_estimator.update(cx, |s, cx| {
             s.set_items(fields::pitch_estimator_choices(&prefs), window, cx);
-            s.set_selected_value(&self.draft.psola_pitch_estimator, window, cx);
+            s.set_selected_value(&draft.psola_pitch_estimator, window, cx);
         });
         self.selects.analysis_window.update(cx, |s, cx| {
             s.set_items(
-                fields::analysis_window_choices(self.draft.analysis_window),
+                fields::analysis_window_choices(draft.analysis_window),
                 window,
                 cx,
             );
-            s.set_selected_value(&self.draft.analysis_window, window, cx);
+            s.set_selected_value(&draft.analysis_window, window, cx);
         });
         self.selects.synthesis_window.update(cx, |s, cx| {
             s.set_items(
-                fields::synthesis_window_choices(
-                    self.draft.analysis_window,
-                    self.draft.synthesis_window,
-                ),
+                fields::synthesis_window_choices(draft.analysis_window, draft.synthesis_window),
                 window,
                 cx,
             );
-            s.set_selected_value(&self.draft.synthesis_window, window, cx);
+            s.set_selected_value(&draft.synthesis_window, window, cx);
         });
         self.selects.psola_analysis_window.update(cx, |s, cx| {
             s.set_items(
-                fields::analysis_window_choices(self.draft.psola_analysis_window),
+                fields::analysis_window_choices(draft.psola_analysis_window),
                 window,
                 cx,
             );
-            s.set_selected_value(&self.draft.psola_analysis_window, window, cx);
+            s.set_selected_value(&draft.psola_analysis_window, window, cx);
         });
         self.selects.psola_synthesis_window.update(cx, |s, cx| {
             s.set_items(
                 fields::synthesis_window_choices(
-                    self.draft.psola_analysis_window,
-                    self.draft.psola_synthesis_window,
+                    draft.psola_analysis_window,
+                    draft.psola_synthesis_window,
                 ),
                 window,
                 cx,
             );
-            s.set_selected_value(&self.draft.psola_synthesis_window, window, cx);
+            s.set_selected_value(&draft.psola_synthesis_window, window, cx);
         });
         self.selects.gate_threshold_mode.update(cx, |s, cx| {
             s.set_items(fields::gate_threshold_mode_choices(&prefs), window, cx);
-            s.set_selected_value(&self.draft.gate_threshold_mode, window, cx);
+            s.set_selected_value(&draft.gate_threshold_mode, window, cx);
         });
     }
 
     pub(super) fn reset_device_choices(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.vm.update(cx, |m, _| {
+            for slot in DeviceSlot::ALL {
+                m.draft.set_device(slot, String::new());
+            }
+        });
         for slot in DeviceSlot::ALL {
-            self.draft.set_device(slot, String::new());
             let select = self.selects.device_mut(slot);
             select.discovered.clear();
             select.items = device_display_items(&select.discovered, "");
             select.missing = None;
         }
         self.refresh_choices(window, cx);
+    }
+
+    pub(super) fn resolved_backend(&self, cx: &App) -> BackendKind {
+        self.vm.read(cx).resolved_backend()
     }
 }

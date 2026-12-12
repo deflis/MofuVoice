@@ -17,9 +17,9 @@ impl SettingsView {
         owner: Entity<Self>,
         cx: &App,
     ) -> AnyElement {
-        let model = self.model.read(cx);
+        let model = self.model(cx);
         let t = |s: &str| model.text(s);
-        let value = self.draft.toggle(field);
+        let value = self.draft(cx).toggle(field);
         let disabled = !self.editable_toggle(field, cx);
         div()
             .id(SharedString::from(format!("field:{}", field.id())))
@@ -41,7 +41,7 @@ impl SettingsView {
     }
 
     pub(super) fn render_select(&self, field: SelectField, cx: &App) -> AnyElement {
-        let model = self.model.read(cx);
+        let model = self.model(cx);
         let t = |s: &str| model.text(s);
         let disabled = !self.editable_select(field, cx);
         let bg = crate::gui::theme::palette(cx).raised;
@@ -122,16 +122,16 @@ impl SettingsView {
             .numbers
             .get(&field)
             .expect("number settings control exists");
-        let model = self.model.read(cx);
+        let model = self.model(cx);
         let t = |s: &str| model.text(s);
         let disabled = !self.editable_number(field, cx);
-        let value = self.draft.number_text(field);
+        let value = self.draft(cx).number_text(field);
         let label = if style == FieldStyle::SimpleSlider {
             field
                 .simple_slider_label(&model.preferences)
-                .unwrap_or_else(|| field.label(self.draft.pitch_unit))
+                .unwrap_or_else(|| field.label(self.draft(cx).pitch_unit))
         } else {
-            field.label(self.draft.pitch_unit)
+            field.label(self.draft(cx).pitch_unit)
         };
         let visible_label = match (style, field) {
             (FieldStyle::Number, NumberField::EqBand(_, _, band_field)) => t(band_field.label()),
@@ -149,7 +149,7 @@ impl SettingsView {
             .gap_2()
             .child(visible_label);
         if style != FieldStyle::Number {
-            let spec = numbers::slider(field, self.draft.pitch_unit).expect("slider field");
+            let spec = numbers::slider(field, self.draft(cx).pitch_unit).expect("slider field");
             let valid = spec.valid(value);
             let slider = control.slider.as_ref().expect("retained slider");
             let accessible_label = t(&label);
@@ -276,8 +276,8 @@ impl SettingsView {
         window: &Window,
         cx: &App,
     ) -> AnyElement {
-        let model = self.model.read(cx);
-        let expanded = self.expanded_details.contains(&section);
+        let model = self.model(cx);
+        let expanded = self.vm.read(cx).expanded_details.contains(&section);
         let locked = if section == Section::Devices {
             model.transport_locked()
         } else {
@@ -296,7 +296,7 @@ impl SettingsView {
             .child(
                 Button::new(SharedString::from(format!("details:{}", section.id())))
                     .label(label)
-                    .disabled(locked || !self.draft.section_enabled(section))
+                    .disabled(locked || !self.draft(cx).section_enabled(section))
                     .on_click(move |_, w, cx| {
                         owner.update(cx, |v, cx| v.toggle_details(section, w, cx));
                     }),
@@ -334,25 +334,25 @@ impl SettingsView {
         cx: &App,
     ) -> Result<Preview, DraftError> {
         let stage = section.filter_stage().expect("expected a filter section");
-        let preferences = &self.model.read(cx).preferences;
+        let preferences = &self.model(cx).preferences;
         // The two level processors share a DSP stage. Validate the selected
         // controls with defaults for its sibling section.
         let options = if matches!(section, Section::AutoLevel | Section::PostCompressor) {
             let mut draft = SettingsDraft::from_options(&Options::default());
-            draft.sample_rate = self.draft.sample_rate;
+            draft.sample_rate = self.draft(cx).sample_rate;
             let field = primary_toggle(section);
-            draft.set_toggle(field, self.draft.toggle(field));
+            draft.set_toggle(field, self.draft(cx).toggle(field));
             let fields = if section == Section::AutoLevel {
                 AUTO_LEVEL_FIELDS
             } else {
                 POST_COMPRESSOR_FIELDS
             };
             for field in fields {
-                draft.set_number_text(field, self.draft.number_text(field).into());
+                draft.set_number_text(field, self.draft(cx).number_text(field).into());
             }
             draft.to_stage_options(stage)?
         } else {
-            self.draft.to_stage_options(stage)?
+            self.draft(cx).to_stage_options(stage)?
         };
         Ok(preview::build_section(section, &options, preferences))
     }
@@ -363,10 +363,10 @@ impl SettingsView {
         owner: Entity<Self>,
         cx: &App,
     ) -> Div {
-        let model = self.model.read(cx);
+        let model = self.model(cx);
         let p = crate::gui::theme::palette(cx);
-        let hpf = section == Section::InputEq && self.draft.rumble_filter;
-        let enabled = self.draft.section_enabled(section) || hpf;
+        let hpf = section == Section::InputEq && self.draft(cx).rumble_filter;
+        let enabled = self.draft(cx).section_enabled(section) || hpf;
         let status = model.text(if enabled { "有効" } else { "無効" });
         let card = div()
             .id(SharedString::from(format!(
@@ -464,13 +464,13 @@ impl SettingsView {
         window: &Window,
         cx: &App,
     ) -> AnyElement {
-        let model = self.model.read(cx);
+        let model = self.model(cx);
         let t = |s: &str| model.text(s);
         let mut body = div().flex().flex_col().flex_shrink_0().gap_3();
         match section {
             Section::Voice => {
                 body = body.child(self.render_select(SelectField::PitchUnit, cx));
-                if self.draft.pitch_unit == PitchUnit::Percent {
+                if self.draft(cx).pitch_unit == PitchUnit::Percent {
                     body = body.child(t(
                         "100%が元の高さ、50%で1オクターブ下、200%で1オクターブ上です。",
                     ));
@@ -507,8 +507,8 @@ impl SettingsView {
             }
             Section::InputEq | Section::PreConversionEq | Section::PostConversionEq => {
                 let kind = EqKind::from_section(section).expect("EQ section");
-                if self.draft.eq(kind).enabled {
-                    for index in 0..self.draft.eq(kind).bands.len() {
+                if self.draft(cx).eq(kind).enabled {
+                    for index in 0..self.draft(cx).eq(kind).bands.len() {
                         body = body.child(self.render_number(
                             NumberField::EqBand(kind, index, EqBandField::GainDb),
                             FieldStyle::SimpleSlider,
@@ -528,7 +528,7 @@ impl SettingsView {
                 body = body.child(self.details_disclosure(section, owner, window, cx));
             }
             Section::Deesser => {
-                if self.draft.deesser_enabled {
+                if self.draft(cx).deesser_enabled {
                     body = body
                         .child(self.render_number(
                             NumberField::DeesserRangeDb,
@@ -539,7 +539,7 @@ impl SettingsView {
                         .child(t(
                             "サ行が刺さるときは右へ、声がこもるときは左へ動かします。「さしすせそ」と話してオン・オフを聴き比べてみてください。",
                         ));
-                    if self.deesser_custom() {
+                    if self.deesser_custom(cx) {
                         body = body.child(t(
                             "詳細設定の調整値を使用中です（このスライダーでは最大減衰量だけが変わります）。",
                         ));
@@ -549,7 +549,7 @@ impl SettingsView {
             }
             Section::NoiseGate => {
                 body = body.child(self.render_select(SelectField::GateThresholdMode, cx));
-                if self.draft.gate_threshold_mode == GateThresholdMode::Manual {
+                if self.draft(cx).gate_threshold_mode == GateThresholdMode::Manual {
                     body = body.child(self.render_number(
                         NumberField::GateThresholdDb,
                         FieldStyle::Number,

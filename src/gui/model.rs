@@ -3,7 +3,6 @@ use super::{
     hotkey::MuteHotkey,
     preferences::{Preferences, Section},
     windows,
-    windows::settings::SettingsView,
 };
 use crate::{
     audio::{DspChain, DspSettings},
@@ -18,6 +17,21 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+
+/// Published by the settings ViewModel so AppModel never reads a View.
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+pub struct AudioStartGate {
+    pub blocks: bool,
+    pub message: Option<&'static str>,
+}
+
+/// Draft snapshot for quit validation while the settings window is open.
+#[derive(Clone)]
+pub(super) struct SettingsHostSnapshot {
+    pub gate: AudioStartGate,
+    pub quit_options: Result<Options, String>,
+    pub rates: Option<DiscoveredRates>,
+}
 
 #[derive(Clone)]
 pub(super) struct PersistedSnapshot {
@@ -256,7 +270,9 @@ pub struct AppModel {
     opening_settings: bool,
     opening_log: bool,
     opening_spectrum: bool,
-    pub settings: Option<(AnyWindowHandle, Entity<SettingsView>)>,
+    pub settings: Option<AnyWindowHandle>,
+    /// Live settings draft published by SettingsModel; cleared when the window closes.
+    settings_host: Option<SettingsHostSnapshot>,
     pub log_window: Option<AnyWindowHandle>,
     pub spectrum_window: Option<AnyWindowHandle>,
     pub generation: Generation,
@@ -370,6 +386,7 @@ impl AppModel {
             opening_log: false,
             opening_spectrum: false,
             settings: None,
+            settings_host: None,
             log_window: None,
             spectrum_window: None,
             generation: Generation::default(),
@@ -377,6 +394,31 @@ impl AppModel {
             _poll: poll,
         }
     }
+
+    pub fn publish_settings_host(
+        &mut self,
+        snapshot: SettingsHostSnapshot,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings_host = Some(snapshot);
+        cx.notify();
+    }
+
+    pub fn clear_settings_host(&mut self, cx: &mut Context<Self>) {
+        self.settings = None;
+        self.settings_host = None;
+        cx.notify();
+    }
+
+    pub fn set_language(&mut self, language: super::preferences::Language, cx: &mut Context<Self>) {
+        if self.dsp_locked() {
+            return;
+        }
+        self.preferences.language = language;
+        self.quit_save_failed = false;
+        cx.notify();
+    }
+
     pub fn toggle_mute(&mut self, cx: &mut Context<Self>) {
         if self.shutting_down() {
             return;
@@ -437,22 +479,24 @@ impl AppModel {
         self.saved.device.is_empty()
             && self.resolve_backend(self.saved.backend) == backend::BackendKind::Asio
     }
-    pub fn can_start(&self, cx: &App) -> bool {
+    pub fn can_start(&self, _cx: &App) -> bool {
         !self.transport_locked()
             && !self.needs_input_device()
             && self.device_warning.is_none()
-            && !self.has_unsaved_audio_draft(cx)
+            && !self.has_unsaved_audio_draft()
     }
-    pub fn has_unsaved_audio_draft(&self, cx: &App) -> bool {
-        self.settings
+    pub fn has_unsaved_audio_draft(&self) -> bool {
+        self.settings_host
             .as_ref()
-            .is_some_and(|(_, view)| view.read(cx).blocks_audio_start(&self.saved))
+            .is_some_and(|host| host.gate.blocks)
     }
-    pub fn start_blocked_message(&self, cx: &App) -> Option<&'static str> {
-        if let Some((_, view)) = &self.settings {
-            if let Some(message) = view.read(cx).audio_start_block_reason(&self.saved) {
-                return Some(message);
-            }
+    pub fn start_blocked_message(&self, _cx: &App) -> Option<&'static str> {
+        if let Some(message) = self
+            .settings_host
+            .as_ref()
+            .and_then(|host| host.gate.message)
+        {
+            return Some(message);
         }
         self.device_warning.map(DeviceWarning::message).or_else(|| {
             self.needs_input_device()
@@ -612,15 +656,14 @@ impl AppModel {
             }
         }
         let model = cx.entity();
-        if let Some((handle, _)) = &self.settings {
-            let handle = *handle;
+        if let Some(handle) = self.settings {
             cx.defer(move |cx| {
                 if model.read(cx).shutting_down() {
                     return;
                 }
                 if handle.update(cx, |_, w, _| w.activate_window()).is_err() {
                     model.update(cx, |m, cx| {
-                        m.settings = None;
+                        m.clear_settings_host(cx);
                         m.open_settings(None, cx);
                     });
                 }
@@ -636,31 +679,15 @@ impl AppModel {
                 model.update(cx, |m, _| m.opening_settings = false);
                 return;
             }
-            let result =
-                gpui_kit::open_window(windows::settings::window_options(), cx, |window, cx| {
-                    let view = cx.new(|cx| SettingsView::new(model.clone(), options, window, cx));
-                    let weak = view.downgrade();
-                    window.on_window_should_close(cx, move |_, cx| {
-                        _ = weak.update(cx, |v, cx| v.close_requested(cx));
-                        false
-                    });
-                    view
-                });
+            let result = windows::settings::open_settings_window(model.clone(), options, cx);
             let mut stale_window = None;
             model.update(cx, |m, cx| {
                 m.opening_settings = false;
                 match result {
-                    Ok((handle, view)) if !m.shutting_down() => {
-                        m.settings = Some((handle, view.clone()));
-                        let epoch = m.quit_epoch();
-                        let model = model.clone();
-                        cx.defer(move |cx| {
-                            if model.read(cx).quit_epoch() == epoch {
-                                view.update(cx, |v, cx| v.discover(cx));
-                            }
-                        });
+                    Ok(handle) if !m.shutting_down() => {
+                        m.settings = Some(handle);
                     }
-                    Ok((handle, _)) => stale_window = Some(handle),
+                    Ok(handle) => stale_window = Some(handle),
                     Err(e) => m.error = e.to_string(),
                 }
                 cx.notify();
@@ -941,10 +968,10 @@ impl AppModel {
         if let Some(op) = &mut self.device_operation {
             op.quit_generation.get_or_insert(generation);
         }
-        let options = self.settings.as_ref().map_or_else(
-            || Ok(self.saved.clone()),
-            |(_, view)| view.read(cx).quit_candidate(self.preferences),
-        );
+        let options = match &self.settings_host {
+            Some(host) => host.quit_options.clone(),
+            None => Ok(self.saved.clone()),
+        };
         let options = match options {
             Ok(options) => options,
             Err(error) => {
@@ -958,9 +985,9 @@ impl AppModel {
             .expect("session control lock")
             .snapshot();
         let rates = self
-            .settings
+            .settings_host
             .as_ref()
-            .and_then(|(_, view)| view.read(cx).quit_rates());
+            .and_then(|host| host.rates.clone());
         self.quit = Some(QuitRequest {
             generation,
             deadline,
@@ -1123,9 +1150,8 @@ impl AppModel {
         self.quit_writing = false;
         self.quit_save_failed = true;
         self.report(&error, cx);
-        if let Some((handle, view)) = self.settings.clone() {
+        if let Some(handle) = self.settings {
             cx.defer(move |cx| {
-                view.update(cx, |v, cx| v.report_quit_error(error, cx));
                 _ = handle.update(cx, |_, window, _| window.activate_window());
             });
         }
@@ -1210,6 +1236,7 @@ pub fn phase_label(phase: &str) -> &'static str {
     }
 }
 
+#[derive(Clone, Debug)]
 pub struct DeviceChoices {
     pub inputs: Vec<String>,
     pub outputs: Vec<String>,

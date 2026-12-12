@@ -1,8 +1,9 @@
 use super::SettingsView;
 use crate::gui::draft::NumberField;
+use gpui_kit::App;
 
 impl SettingsView {
-    pub(super) fn deesser_custom(&self) -> bool {
+    pub(super) fn deesser_custom(&self, cx: &App) -> bool {
         [
             (NumberField::DeesserFrequencyHz, 5000.),
             (NumberField::DeesserThresholdDb, -24.),
@@ -10,6 +11,8 @@ impl SettingsView {
             (NumberField::DeesserReleaseMs, 60.),
         ]
         .into_iter()
-        .any(|(field, default)| self.draft.number_text(field).parse::<f64>().ok() != Some(default))
+        .any(|(field, default)| {
+            self.draft(cx).number_text(field).parse::<f64>().ok() != Some(default)
+        })
     }
 }
