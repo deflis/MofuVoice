@@ -1,7 +1,7 @@
 use crate::gui::{
     hotkey::MUTE_HOTKEY_LABEL,
     layout,
-    model::AppModel,
+    model::{AppModel, TransportCommand},
     preferences::{Language, Section},
 };
 use gpui_kit::{
@@ -194,9 +194,9 @@ impl Render for MainView {
         .on_click(cx.listener(|v, _, _, cx| {
             v.model.update(cx, |m, cx| {
                 if m.active {
-                    m.stop(cx);
+                    m.dispatch(TransportCommand::Stop, cx);
                 } else {
-                    m.start(false, cx);
+                    m.dispatch(TransportCommand::Start { inspect: false }, cx);
                 }
             })
         }));
@@ -293,7 +293,9 @@ impl Render for MainView {
                                         .when(m.muted, |b| b.warning())
                                         .disabled(m.shutting_down())
                                         .on_click(cx.listener(|v, _, _, cx| {
-                                            v.model.update(cx, |m, cx| m.toggle_mute(cx))
+                                            v.model.update(cx, |m, cx| {
+                                                m.dispatch(TransportCommand::ToggleMute, cx)
+                                            })
                                         })),
                                 ),
                             ),
@@ -337,7 +339,9 @@ impl Render for MainView {
                         tool_button("inspect-audio", t("デバイス診断"), None)
                             .disabled(!can_start)
                             .on_click(cx.listener(|v, _, _, cx| {
-                                v.model.update(cx, |m, cx| m.start(true, cx))
+                                v.model.update(cx, |m, cx| {
+                                    m.dispatch(TransportCommand::Start { inspect: true }, cx)
+                                })
                             })),
                     ),
             )
