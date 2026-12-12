@@ -472,7 +472,7 @@ impl SettingsView {
                 body = body.child(self.render_select(SelectField::PitchUnit, cx));
                 if self.draft(cx).pitch_unit == PitchUnit::Percent {
                     body = body.child(t(
-                        "100%が元の高さ、50%で1オクターブ下、200%で1オクターブ上です。",
+                        "100%が元の声、50%で1オクターブ下、200%で1オクターブ上です（声の高さとフォルマントで共通）。",
                     ));
                 }
                 body = body.child(self.render_number(

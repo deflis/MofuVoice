@@ -81,7 +81,7 @@ impl SettingsView {
             Section::Voice => {
                 let algorithm = self.draft(cx).pitch_algorithm;
                 let vocoder =
-                    voice::uses_vocoder(algorithm, self.draft(cx).formant_shift.parse().ok());
+                    voice::uses_vocoder(algorithm, self.draft(cx).parse_formant_semitones().ok());
                 let psola = voice::uses_psola(algorithm);
                 if algorithm != PitchAlgorithm::StftAsym {
                     body = body.child(self.render_select(SelectField::MathPrecision, cx));
@@ -276,8 +276,7 @@ impl SettingsView {
                             m.draft.pitch_exact_semitones = None;
                         }
                     }
-                    m.draft
-                        .set_number_text(NumberField::FormantShift, "0".into());
+                    m.draft.set_formant_shift_semitones(0.0);
                     sync.extend([NumberField::Pitch, NumberField::FormantShift]);
                 }
                 ResetTarget::VoiceWindows => {

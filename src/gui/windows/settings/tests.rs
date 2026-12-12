@@ -1309,7 +1309,7 @@ fn deesser_simple_amount_preserves_custom_details_and_reset_preserves_mode(
 }
 
 #[gpui_kit::test]
-fn pitch_percent_does_not_change_formant_units_or_discard_an_unfinished_other_field(
+fn pitch_percent_converts_formant_units_and_keeps_an_unfinished_other_field(
     cx: &mut TestAppContext,
 ) {
     let dir = directory();
@@ -1331,13 +1331,13 @@ fn pitch_percent_does_not_change_formant_units_or_discard_an_unfinished_other_fi
             .unwrap()),
         200.
     );
-    assert_eq!(
-        view.read_with(cx, |v, cx| v
-            .draft(cx)
+    let formant_percent = view.read_with(cx, |v, cx| {
+        v.draft(cx)
             .number_text(NumberField::FormantShift)
-            .to_string()),
-        "3"
-    );
+            .parse::<f64>()
+            .unwrap()
+    });
+    assert!((formant_percent - crate::gui::draft::semitones_to_percent(3.)).abs() < 1e-10);
     assert_eq!(
         view.read_with(cx, |v, cx| v
             .draft(cx)
@@ -1353,7 +1353,7 @@ fn pitch_percent_does_not_change_formant_units_or_discard_an_unfinished_other_fi
             .read(cx);
         (slider.min_value(), slider.max_value())
     });
-    assert_eq!(range, (-12., 12.));
+    assert_eq!(range, (50., 200.));
     window
         .update(cx, |_, w, cx| w.click("reset:voice", cx))
         .unwrap();
@@ -1370,7 +1370,7 @@ fn pitch_percent_does_not_change_formant_units_or_discard_an_unfinished_other_fi
             .draft(cx)
             .number_text(NumberField::FormantShift)
             .to_string()),
-        "0"
+        "100"
     );
     cleanup(model, window, cx);
 }
@@ -1552,7 +1552,7 @@ fn voice_sliders_and_numeric_arrows_stay_synchronized(cx: &mut TestAppContext) {
             .parse::<f64>()
             .unwrap()
     });
-    assert!((4.5..=7.5).contains(&formant));
+    assert!((156.25..=168.75).contains(&formant));
     let input = view.read_with(cx, |v, _| {
         v.numbers[&NumberField::FormantShift].input.clone()
     });
@@ -1570,7 +1570,8 @@ fn voice_sliders_and_numeric_arrows_stay_synchronized(cx: &mut TestAppContext) {
             .parse::<f64>()
             .unwrap()
     });
-    assert!((number - formant - 0.01).abs() < 1e-8);
+    // Percent mode uses the Pitch-style free step of 1 when arrows have no fixed step.
+    assert!((number - formant - 1.).abs() < 1e-8);
     let slider = view.read_with(cx, |v, cx| {
         v.numbers[&NumberField::FormantShift]
             .slider

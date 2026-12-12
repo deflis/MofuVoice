@@ -257,7 +257,7 @@ impl SettingsView {
             let draft = self.draft(cx);
             (draft.number_text(field).to_string(), draft.pitch_unit)
         };
-        let displayed = if field == NumberField::Pitch && pitch_unit == PitchUnit::Percent {
+        let displayed = if Self::uses_percent_display(field, pitch_unit) {
             voice::display_percent(&text)
         } else {
             text.clone()
@@ -439,7 +439,7 @@ impl SettingsView {
             let draft = self.draft(cx);
             (draft.number_text(field).to_string(), draft.pitch_unit)
         };
-        let displayed = if field == NumberField::Pitch && pitch_unit == PitchUnit::Percent {
+        let displayed = if Self::uses_percent_display(field, pitch_unit) {
             voice::display_percent(&text)
         } else {
             text
@@ -480,12 +480,15 @@ impl SettingsView {
         if !self.editable_number(field, cx) {
             return;
         }
-        // Ignore programmatic display rounding echoing back unchanged percent pitch text.
+        // Ignore programmatic display rounding echoing back unchanged percent text.
         let draft = self.draft(cx);
-        if field == NumberField::Pitch
-            && draft.pitch_unit == PitchUnit::Percent
-            && draft.pitch_exact_semitones.is_some()
-            && text == voice::display_percent(&draft.pitch)
+        if Self::uses_percent_display(field, draft.pitch_unit)
+            && match field {
+                NumberField::Pitch => draft.pitch_exact_semitones.is_some(),
+                NumberField::FormantShift => draft.formant_exact_semitones.is_some(),
+                _ => false,
+            }
+            && text == voice::display_percent(draft.number_text(field))
         {
             return;
         }
@@ -536,8 +539,7 @@ impl SettingsView {
                 && !value
                 && m.draft.pitch_algorithm != PitchAlgorithm::StftAsym
             {
-                m.draft
-                    .set_number_text(NumberField::FormantShift, "0".into());
+                m.draft.set_formant_shift_semitones(0.0);
             }
             m.clear_feedback();
         });
@@ -679,6 +681,69 @@ impl SettingsView {
         self.finish_edit(window, cx);
     }
 
+    fn uses_percent_display(field: NumberField, unit: PitchUnit) -> bool {
+        matches!(field, NumberField::Pitch | NumberField::FormantShift)
+            && unit == PitchUnit::Percent
+    }
+
+    fn convert_display_semitones(
+        unit: PitchUnit,
+        text: &str,
+        exact: Option<f64>,
+        missing: &str,
+        validate: impl FnOnce(f64) -> Result<f64, String>,
+    ) -> Result<f64, String> {
+        if unit == PitchUnit::Percent {
+            if let Some(exact) = exact {
+                return Ok(exact);
+            }
+            text.parse::<f64>()
+                .ok()
+                .filter(|n| n.is_finite())
+                .ok_or_else(|| missing.to_string())
+                .and_then(crate::gui::draft::percent_to_semitones)
+        } else {
+            text.parse::<f64>()
+                .ok()
+                .filter(|n| n.is_finite())
+                .ok_or_else(|| missing.to_string())
+                .and_then(validate)
+        }
+    }
+
+    fn apply_unit_display(
+        &self,
+        field: NumberField,
+        unit: PitchUnit,
+        text: &str,
+        slider_value: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(control) = self.numbers.get(&field) else {
+            return;
+        };
+        let displayed = if Self::uses_percent_display(field, unit) {
+            voice::display_percent(text)
+        } else {
+            text.to_string()
+        };
+        control
+            .input
+            .update(cx, |s, cx| s.set_value(displayed, window, cx));
+        if let Some(slider) = &control.slider {
+            let spec = numbers::slider(field, unit).unwrap();
+            slider.update(cx, |s, cx| {
+                *s = SliderState::new()
+                    .min(spec.min)
+                    .max(spec.max)
+                    .step(spec.step)
+                    .default_value(slider_value);
+                cx.notify();
+            });
+        }
+    }
+
     pub(super) fn set_pitch_unit(
         &mut self,
         unit: PitchUnit,
@@ -691,73 +756,84 @@ impl SettingsView {
         if unit == self.draft(cx).pitch_unit {
             return;
         }
+        let previous = self.draft(cx).pitch_unit;
         let draft = self.draft(cx).clone();
-        let converted = if draft.pitch_unit == PitchUnit::Percent {
-            if let Some(exact) = draft.pitch_exact_semitones {
-                Ok(exact)
-            } else {
-                draft
-                    .pitch
-                    .parse::<f64>()
-                    .ok()
-                    .filter(|n| n.is_finite())
-                    .ok_or_else(|| "声の高さの値を入力してから単位を変更してください。".to_string())
-                    .and_then(crate::gui::draft::percent_to_semitones)
-            }
-        } else {
-            draft
-                .pitch
-                .parse::<f64>()
-                .ok()
-                .filter(|n| n.is_finite())
-                .ok_or_else(|| "声の高さの値を入力してから単位を変更してください。".to_string())
-                .and_then(|n| {
-                    crate::pitch::pitch_ratio(n)
+        let converted = Self::convert_display_semitones(
+            previous,
+            &draft.pitch,
+            draft.pitch_exact_semitones,
+            "声の高さの値を入力してから単位を変更してください。",
+            |n| {
+                crate::pitch::pitch_ratio(n)
+                    .map(|_| n)
+                    .map_err(|error| error.to_string())
+            },
+        )
+        .and_then(|pitch| {
+            Self::convert_display_semitones(
+                previous,
+                &draft.formant_shift,
+                draft.formant_exact_semitones,
+                "フォルマントの値を入力してから単位を変更してください。",
+                |n| {
+                    crate::pitch::formant_ratio(n)
                         .map(|_| n)
                         .map_err(|error| error.to_string())
-                })
-        };
+                },
+            )
+            .map(|formant| (pitch, formant))
+        });
         match converted {
-            Ok(semitones) => {
-                let (pitch_text, exact, slider_value) = match unit {
+            Ok((pitch_semitones, formant_semitones)) => {
+                let (pitch_text, pitch_exact, pitch_slider) = match unit {
                     PitchUnit::Percent => {
-                        let pct = crate::gui::draft::semitones_to_percent(semitones);
-                        (pct.to_string(), Some(semitones), pct as f32)
+                        let pct = crate::gui::draft::semitones_to_percent(pitch_semitones);
+                        (pct.to_string(), Some(pitch_semitones), pct as f32)
                     }
-                    PitchUnit::Semitones => (semitones.to_string(), None, semitones as f32),
+                    PitchUnit::Semitones => {
+                        (pitch_semitones.to_string(), None, pitch_semitones as f32)
+                    }
+                };
+                let (formant_text, formant_exact, formant_slider) = match unit {
+                    PitchUnit::Percent => {
+                        let pct = crate::gui::draft::semitones_to_percent(formant_semitones);
+                        (pct.to_string(), Some(formant_semitones), pct as f32)
+                    }
+                    PitchUnit::Semitones => (
+                        formant_semitones.to_string(),
+                        None,
+                        formant_semitones as f32,
+                    ),
                 };
                 self.vm.update(cx, |m, _| {
                     m.draft.pitch_unit = unit;
                     m.draft.pitch = pitch_text.clone();
-                    m.draft.pitch_exact_semitones = exact;
+                    m.draft.pitch_exact_semitones = pitch_exact;
+                    m.draft.formant_shift = formant_text.clone();
+                    m.draft.formant_exact_semitones = formant_exact;
                     m.clear_feedback();
                 });
                 self.selects
                     .pitch_unit
                     .update(cx, |s, cx| s.set_selected_value(&unit, window, cx));
-                if let Some(control) = self.numbers.get(&NumberField::Pitch) {
-                    let displayed = match unit {
-                        PitchUnit::Percent => voice::display_percent(&pitch_text),
-                        PitchUnit::Semitones => pitch_text,
-                    };
-                    control
-                        .input
-                        .update(cx, |s, cx| s.set_value(displayed, window, cx));
-                    if let Some(slider) = &control.slider {
-                        let spec = numbers::slider(NumberField::Pitch, unit).unwrap();
-                        slider.update(cx, |s, cx| {
-                            *s = SliderState::new()
-                                .min(spec.min)
-                                .max(spec.max)
-                                .step(spec.step)
-                                .default_value(slider_value);
-                            cx.notify();
-                        });
-                    }
-                }
+                self.apply_unit_display(
+                    NumberField::Pitch,
+                    unit,
+                    &pitch_text,
+                    pitch_slider,
+                    window,
+                    cx,
+                );
+                self.apply_unit_display(
+                    NumberField::FormantShift,
+                    unit,
+                    &formant_text,
+                    formant_slider,
+                    window,
+                    cx,
+                );
             }
             Err(message) => {
-                let previous = self.draft(cx).pitch_unit;
                 self.selects
                     .pitch_unit
                     .update(cx, |s, cx| s.set_selected_value(&previous, window, cx));
@@ -803,8 +879,7 @@ impl SettingsView {
                 m.draft.preserve_formants = true;
             }
             if algorithm != PitchAlgorithm::StftAsym && !m.draft.preserve_formants {
-                m.draft
-                    .set_number_text(NumberField::FormantShift, "0".into());
+                m.draft.set_formant_shift_semitones(0.0);
             }
             m.clear_feedback();
         });
