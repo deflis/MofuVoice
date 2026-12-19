@@ -1,4 +1,4 @@
-use super::{CloseTarget, Operation, SettingsView};
+use super::{CloseTarget, Operation, SettingsModel, SettingsView};
 use crate::{
     backend::{BackendKind, DeviceChannels, DeviceSampleRates},
     cli::Options,
@@ -53,11 +53,16 @@ fn open_with_options(
     let (handle, view) = cx
         .update(|cx| {
             gpui_kit::open_window(super::window_options(), cx, |w, cx| {
-                cx.new(|cx| SettingsView::new(model.clone(), options, w, cx))
+                let window_handle = w.window_handle();
+                let vm = cx.new(|cx| {
+                    SettingsModel::new(model.clone(), options.clone(), window_handle, cx)
+                });
+                vm.update(cx, |m, cx| m.publish_host(cx));
+                cx.new(|cx| SettingsView::new(vm, w, cx))
             })
         })
         .unwrap();
-    model.update(cx, |m, _| m.settings = Some((handle, view.clone())));
+    model.update(cx, |m, _| m.settings = Some(handle));
     (model, handle, view)
 }
 
@@ -94,10 +99,12 @@ pub(super) fn set_number(
     window
         .update(cx, |_, w, cx| {
             view.update(cx, |v, cx| {
-                v.draft.set_number_text(field, text.into());
+                v.vm.update(cx, |m, _| {
+                    m.draft.set_number_text(field, text.into());
+                });
                 v.sync_number_widgets(field, w, cx);
                 w.refresh();
-                v.notify_host(cx);
+                v.vm.update(cx, |m, cx| m.publish_host(cx));
                 cx.notify();
             })
         })
@@ -115,9 +122,11 @@ fn set_toggle(
     window
         .update(cx, |_, w, cx| {
             view.update(cx, |v, cx| {
-                v.draft.set_toggle(field, value);
+                v.vm.update(cx, |m, _| {
+                    m.draft.set_toggle(field, value);
+                });
                 w.refresh();
-                v.notify_host(cx);
+                v.vm.update(cx, |m, cx| m.publish_host(cx));
                 cx.notify();
             })
         })
@@ -126,7 +135,7 @@ fn set_toggle(
 }
 
 pub(super) fn cleanup(model: Entity<AppModel>, window: AnyWindowHandle, cx: &mut TestAppContext) {
-    model.update(cx, |m, _| m.settings = None);
+    model.update(cx, |m, cx| m.clear_settings_host(cx));
     window.update(cx, |_, w, _| w.remove_window()).unwrap();
 }
 
@@ -189,7 +198,10 @@ fn failed_device_discovery_replaces_pending_status(cx: &mut TestAppContext) {
         cx.notify();
     });
     view.update(cx, |v, cx| {
-        v.operation = Some(Operation::Save);
+        v.vm.update(cx, |m, cx| {
+            m.operation = Some(Operation::Save);
+            m.publish_host(cx);
+        });
         cx.notify();
     });
     window
@@ -199,7 +211,10 @@ fn failed_device_discovery_replaces_pending_status(cx: &mut TestAppContext) {
         })
         .unwrap();
     view.update(cx, |v, cx| {
-        v.operation = Some(Operation::Discover);
+        v.vm.update(cx, |m, cx| {
+            m.operation = Some(Operation::Discover);
+            m.publish_host(cx);
+        });
         cx.notify();
     });
     window
@@ -209,8 +224,11 @@ fn failed_device_discovery_replaces_pending_status(cx: &mut TestAppContext) {
         })
         .unwrap();
     view.update(cx, |v, cx| {
-        v.operation = None;
-        v.device_error = "device disconnected".into();
+        v.vm.update(cx, |m, cx| {
+            m.operation = None;
+            m.device_error = "device disconnected".into();
+            m.publish_host(cx);
+        });
         cx.notify();
     });
     window
@@ -255,15 +273,15 @@ fn changing_eq_band_count_preserves_other_drafts_and_manual_gate_threshold(
                 .unwrap();
             cx.run_until_parked();
             assert_eq!(
-                view.read_with(cx, |v, _| v
-                    .draft
+                view.read_with(cx, |v, cx| v
+                    .draft(cx)
                     .number_text(NumberField::GateThresholdDb)
                     .to_string()),
                 "-35"
             );
             assert_eq!(
-                view.read_with(cx, |v, _| v
-                    .draft
+                view.read_with(cx, |v, cx| v
+                    .draft(cx)
                     .number_text(NumberField::Pitch)
                     .to_string()),
                 "7.50"
@@ -278,7 +296,7 @@ fn changing_eq_band_count_preserves_other_drafts_and_manual_gate_threshold(
         })
         .unwrap();
     assert_eq!(
-        view.read_with(cx, |v, _| v.options().unwrap().gate_threshold),
+        view.read_with(cx, |v, cx| v.options(cx).unwrap().gate_threshold),
         crate::gate::GateThreshold::Db(-35.)
     );
     cleanup(model, window, cx);
@@ -333,7 +351,7 @@ fn settings_close_can_be_retried_after_another_device_operation(cx: &mut TestApp
         cx.notify();
     });
     cx.run_until_parked();
-    assert!(view.read_with(cx, |v, _| v.error.is_some()));
+    assert!(view.read_with(cx, |v, cx| v.vm.read(cx).error.is_some()));
     assert!(!dir.join("settings.ini").exists());
     view.update(cx, |v, cx| v.save(CloseTarget::Settings, cx));
     cx.run_until_parked();
@@ -444,7 +462,7 @@ fn live_save_admission_uses_the_pinned_opening_stopping_and_inspect_snapshot(
             set_number(&view, window, NumberField::Pitch, "6", cx);
             view.update(cx, |v, cx| v.save(CloseTarget::None, cx));
             cx.run_until_parked();
-            assert!(view.read_with(cx, |v, _| v.error.is_some()));
+            assert!(view.read_with(cx, |v, cx| v.vm.read(cx).error.is_some()));
             set_number(
                 &view,
                 window,
@@ -455,13 +473,13 @@ fn live_save_admission_uses_the_pinned_opening_stopping_and_inspect_snapshot(
             if persisted == "none" {
                 view.update(cx, |v, cx| v.save(CloseTarget::None, cx));
                 cx.run_until_parked();
-                assert!(view.read_with(cx, |v, _| v.error.is_some()));
+                assert!(view.read_with(cx, |v, cx| v.vm.read(cx).error.is_some()));
                 assert!(!path.exists());
                 let section = model.read_with(cx, |m, _| m.preferences.section);
                 model.update(cx, |m, _| m.preferences.section = Section::NoiseGate);
                 view.update(cx, |v, cx| v.close_requested(cx));
                 cx.run_until_parked();
-                assert!(view.read_with(cx, |v, _| v.error.is_some()));
+                assert!(view.read_with(cx, |v, cx| v.vm.read(cx).error.is_some()));
                 assert!(model.read_with(cx, |m, _| m.settings.is_some()));
                 assert!(
                     !path.exists(),
@@ -473,7 +491,7 @@ fn live_save_admission_uses_the_pinned_opening_stopping_and_inspect_snapshot(
                 model.update(cx, |m, _| m.preferences.section = Section::NoiseGate);
                 view.update(cx, |v, cx| v.save(CloseTarget::None, cx));
                 cx.run_until_parked();
-                assert!(view.read_with(cx, |v, _| v.error.is_none()));
+                assert!(view.read_with(cx, |v, cx| v.vm.read(cx).error.is_none()));
                 assert_eq!(
                     crate::gui_settings::load(&path)
                         .unwrap()
@@ -495,7 +513,7 @@ fn live_save_admission_uses_the_pinned_opening_stopping_and_inspect_snapshot(
                     assert_eq!(written.options.pitch.semitones, options.pitch.semitones);
                     assert_eq!(written.options.device, options.device);
                 } else {
-                    assert!(view.read_with(cx, |v, _| v.error.is_some()));
+                    assert!(view.read_with(cx, |v, cx| v.vm.read(cx).error.is_some()));
                     assert_eq!(
                         crate::gui_settings::load(&path)
                             .unwrap()
@@ -631,7 +649,12 @@ fn normal_save_and_settings_close_persist_and_ack_via_the_session_worker(cx: &mu
             && m.preferences.language == language
             && m.preferences.section == Section::Overview));
         assert_eq!(
-            view.read_with(cx, |v, _| v.draft.to_options().unwrap().pitch.semitones),
+            view.read_with(cx, |v, cx| v
+                .draft(cx)
+                .to_options()
+                .unwrap()
+                .pitch
+                .semitones),
             3.0
         );
     }
@@ -736,8 +759,8 @@ fn normal_save_and_settings_close_persist_and_ack_via_the_session_worker(cx: &mu
                     v.toggle_details(Section::Devices, window, cx);
                     assert!(window.try_find("details-content").is_none());
                     v.discover(cx);
-                    assert!(v.discovery_deferred.is_some());
-                    assert!(!v.pending());
+                    assert!(v.vm.read(cx).discovery_deferred.is_some());
+                    assert!(!v.pending(cx));
                 });
             })
             .unwrap();
@@ -894,12 +917,12 @@ fn deferred_close_keeps_the_window_and_draft_when_saving_fails(cx: &mut TestAppC
     });
     cx.run_until_parked();
     assert!(model.read_with(cx, |m, _| m.settings.is_some() && !m.busy));
-    assert!(view.read_with(cx, |v, _| v.error.is_some()
-        && v.close == CloseTarget::None
-        && !v.pending()));
+    assert!(view.read_with(cx, |v, cx| v.vm.read(cx).error.is_some()
+        && v.vm.read(cx).close == CloseTarget::None
+        && !v.pending(cx)));
     assert_eq!(
-        view.read_with(cx, |v, _| v
-            .draft
+        view.read_with(cx, |v, cx| v
+            .draft(cx)
             .number_text(NumberField::Pitch)
             .to_string()),
         "6.5"
@@ -999,8 +1022,8 @@ fn input_survives_redraw_and_navigation_and_saves_to_shared_model(cx: &mut TestA
         .unwrap();
     cx.run_until_parked();
     assert_eq!(
-        view.read_with(cx, |v, _| v
-            .draft
+        view.read_with(cx, |v, cx| v
+            .draft(cx)
             .number_text(NumberField::Pitch)
             .to_string()),
         "7.5"
@@ -1017,7 +1040,7 @@ fn input_survives_redraw_and_navigation_and_saves_to_shared_model(cx: &mut TestA
     cx.run_until_parked();
     window.update(cx, |_, w, cx| w.render_frame(cx)).unwrap();
     assert_eq!(
-        view.read_with(cx, |v, _| v.options().unwrap().pitch.semitones),
+        view.read_with(cx, |v, cx| v.options(cx).unwrap().pitch.semitones),
         7.5
     );
     view.update(cx, |v, cx| v.save(CloseTarget::None, cx));
@@ -1031,7 +1054,7 @@ fn input_survives_redraw_and_navigation_and_saves_to_shared_model(cx: &mut TestA
             .semitones,
         7.5
     );
-    model.update(cx, |m, _| m.settings = None);
+    model.update(cx, |m, cx| m.clear_settings_host(cx));
     window.update(cx, |_, w, _| w.remove_window()).unwrap();
     std::fs::remove_dir_all(directory).unwrap();
 }
@@ -1047,10 +1070,10 @@ fn failed_save_keeps_the_draft_and_cancels_application_close(cx: &mut TestAppCon
         m.request_quit(cx);
     });
     cx.run_until_parked();
-    assert!(view.read_with(cx, |v, _| v.error.is_some() && !v.pending()));
+    assert!(view.read_with(cx, |v, cx| v.vm.read(cx).error.is_some() && !v.pending(cx)));
     assert_eq!(
-        view.read_with(cx, |v, _| v
-            .draft
+        view.read_with(cx, |v, cx| v
+            .draft(cx)
             .number_text(NumberField::Pitch)
             .to_string()),
         "8"
@@ -1058,7 +1081,7 @@ fn failed_save_keeps_the_draft_and_cancels_application_close(cx: &mut TestAppCon
     assert!(model.read_with(cx, |m, _| !m.closing
         && !m.quit_requested
         && m.saved.pitch.semitones == 0.));
-    model.update(cx, |m, _| m.settings = None);
+    model.update(cx, |m, cx| m.clear_settings_host(cx));
     window.update(cx, |_, w, _| w.remove_window()).unwrap();
     std::fs::remove_file(directory).unwrap();
 }
@@ -1087,7 +1110,7 @@ fn application_close_activates_settings_when_draft_is_invalid(cx: &mut TestAppCo
     cx.run_until_parked();
 
     assert_eq!(cx.update(|cx| cx.active_window()), Some(settings));
-    assert!(view.read_with(cx, |v, _| v.error.is_some()));
+    assert!(view.read_with(cx, |v, cx| v.vm.read(cx).error.is_some()));
     assert!(model.read_with(cx, |m, _| !m.quit_requested && !m.closing));
     cleanup(model, settings, cx);
     main.update(cx, |_, window, _| window.remove_window())
@@ -1104,7 +1127,7 @@ fn settings_window_is_reused_and_can_be_closed_and_reopened(cx: &mut TestAppCont
         m.open_settings(Some(Section::InputEq), cx);
     });
     assert_eq!(
-        model.read_with(cx, |m, _| m.settings.as_ref().unwrap().0),
+        model.read_with(cx, |m, _| m.settings.as_ref().copied().unwrap()),
         first
     );
     assert_eq!(
@@ -1120,9 +1143,9 @@ fn settings_window_is_reused_and_can_be_closed_and_reopened(cx: &mut TestAppCont
         m.open_settings(Some(Section::Voice), cx);
     });
     cx.run_until_parked();
-    let second = model.read_with(cx, |m, _| m.settings.as_ref().unwrap().0);
+    let second = model.read_with(cx, |m, _| m.settings.as_ref().copied().unwrap());
     assert_ne!(first, second);
-    model.update(cx, |m, _| m.settings = None);
+    model.update(cx, |m, cx| m.clear_settings_host(cx));
     second.update(cx, |_, w, _| w.remove_window()).unwrap();
     std::fs::remove_dir_all(directory).unwrap();
 }
@@ -1140,8 +1163,8 @@ fn eq_simple_slider_and_details_share_values_and_reset_preserves_shape(cx: &mut 
         let q_field = NumberField::EqBand(kind, 0, EqBandField::Q);
         let output_field = NumberField::EqOutputDb(kind);
         drag_slider(window, gain_field, 0.75, cx);
-        let gain = view.read_with(cx, |v, _| {
-            v.draft.number_text(gain_field).parse::<f64>().unwrap()
+        let gain = view.read_with(cx, |v, cx| {
+            v.draft(cx).number_text(gain_field).parse::<f64>().unwrap()
         });
         assert!(gain > 3. && gain <= 12., "{gain}");
         window
@@ -1155,7 +1178,7 @@ fn eq_simple_slider_and_details_share_values_and_reset_preserves_shape(cx: &mut 
             .unwrap();
         cx.run_until_parked();
         assert_eq!(
-            view.read_with(cx, |v, _| v.draft.eq(kind).mode),
+            view.read_with(cx, |v, cx| v.draft(cx).eq(kind).mode),
             UiMode::Pro
         );
         set_number(&view, window, freq_field, "420", cx);
@@ -1176,23 +1199,26 @@ fn eq_simple_slider_and_details_share_values_and_reset_preserves_shape(cx: &mut 
             .unwrap();
         cx.run_until_parked();
         assert_eq!(
-            view.read_with(cx, |v, _| v.draft.number_text(gain_field).to_string()),
+            view.read_with(cx, |v, cx| v.draft(cx).number_text(gain_field).to_string()),
             "0"
         );
         assert_eq!(
-            view.read_with(cx, |v, _| v.draft.number_text(output_field).to_string()),
+            view.read_with(cx, |v, cx| v
+                .draft(cx)
+                .number_text(output_field)
+                .to_string()),
             "0"
         );
         assert_eq!(
-            view.read_with(cx, |v, _| v.draft.number_text(freq_field).to_string()),
+            view.read_with(cx, |v, cx| v.draft(cx).number_text(freq_field).to_string()),
             "420"
         );
         assert_eq!(
-            view.read_with(cx, |v, _| v.draft.number_text(q_field).to_string()),
+            view.read_with(cx, |v, cx| v.draft(cx).number_text(q_field).to_string()),
             "1.8"
         );
         assert_eq!(
-            view.read_with(cx, |v, _| v.draft.eq(kind).mode),
+            view.read_with(cx, |v, cx| v.draft(cx).eq(kind).mode),
             UiMode::Pro
         );
         window
@@ -1221,13 +1247,16 @@ fn deesser_simple_amount_preserves_custom_details_and_reset_preserves_mode(
         .update(cx, |_, w, cx| click_in_content(w, "details:deesser", cx))
         .unwrap();
     cx.run_until_parked();
-    assert_eq!(view.read_with(cx, |v, _| v.draft.deesser_mode), UiMode::Pro);
+    assert_eq!(
+        view.read_with(cx, |v, cx| v.draft(cx).deesser_mode),
+        UiMode::Pro
+    );
     set_number(&view, window, NumberField::DeesserFrequencyHz, "7200", cx);
     window
         .update(cx, |_, w, cx| click_in_content(w, "details:deesser", cx))
         .unwrap();
     cx.run_until_parked();
-    assert!(view.read_with(cx, |v, _| v.deesser_custom()));
+    assert!(view.read_with(cx, |v, cx| v.deesser_custom(cx)));
     window
         .update(cx, |_, w, cx| {
             scroll_in_content(w, "slider:/deesser/rangeDb", cx)
@@ -1235,15 +1264,15 @@ fn deesser_simple_amount_preserves_custom_details_and_reset_preserves_mode(
         .unwrap();
     drag_slider(window, NumberField::DeesserRangeDb, 0.8, cx);
     assert_eq!(
-        view.read_with(cx, |v, _| v
-            .draft
+        view.read_with(cx, |v, cx| v
+            .draft(cx)
             .number_text(NumberField::DeesserFrequencyHz)
             .to_string()),
         "7200"
     );
     assert!(
-        view.read_with(cx, |v, _| v
-            .draft
+        view.read_with(cx, |v, cx| v
+            .draft(cx)
             .number_text(NumberField::DeesserRangeDb)
             .parse::<f64>()
             .unwrap())
@@ -1267,8 +1296,11 @@ fn deesser_simple_amount_preserves_custom_details_and_reset_preserves_mode(
         })
         .unwrap();
     cx.run_until_parked();
-    assert!(!view.read_with(cx, |v, _| v.deesser_custom()));
-    assert_eq!(view.read_with(cx, |v, _| v.draft.deesser_mode), UiMode::Pro);
+    assert!(!view.read_with(cx, |v, cx| v.deesser_custom(cx)));
+    assert_eq!(
+        view.read_with(cx, |v, cx| v.draft(cx).deesser_mode),
+        UiMode::Pro
+    );
     window
         .update(cx, |_, w, cx| click_in_content(w, "details:deesser", cx))
         .unwrap();
@@ -1292,23 +1324,23 @@ fn pitch_percent_converts_formant_units_and_keeps_an_unfinished_other_field(
         .unwrap();
     cx.run_until_parked();
     assert_eq!(
-        view.read_with(cx, |v, _| v
-            .draft
+        view.read_with(cx, |v, cx| v
+            .draft(cx)
             .number_text(NumberField::Pitch)
             .parse::<f64>()
             .unwrap()),
         200.
     );
-    let formant_percent = view.read_with(cx, |v, _| {
-        v.draft
+    let formant_percent = view.read_with(cx, |v, cx| {
+        v.draft(cx)
             .number_text(NumberField::FormantShift)
             .parse::<f64>()
             .unwrap()
     });
     assert!((formant_percent - crate::gui::draft::semitones_to_percent(3.)).abs() < 1e-10);
     assert_eq!(
-        view.read_with(cx, |v, _| v
-            .draft
+        view.read_with(cx, |v, cx| v
+            .draft(cx)
             .number_text(NumberField::CompressorRatio)
             .to_string()),
         "-"
@@ -1327,15 +1359,15 @@ fn pitch_percent_converts_formant_units_and_keeps_an_unfinished_other_field(
         .unwrap();
     cx.run_until_parked();
     assert_eq!(
-        view.read_with(cx, |v, _| v
-            .draft
+        view.read_with(cx, |v, cx| v
+            .draft(cx)
             .number_text(NumberField::Pitch)
             .to_string()),
         "100"
     );
     assert_eq!(
-        view.read_with(cx, |v, _| v
-            .draft
+        view.read_with(cx, |v, cx| v
+            .draft(cx)
             .number_text(NumberField::FormantShift)
             .to_string()),
         "100"
@@ -1373,7 +1405,12 @@ fn stft_asym_settings_remain_editable_while_running(cx: &mut TestAppContext) {
             })
             .unwrap();
         assert_eq!(
-            view.read_with(cx, |v, _| v.draft.to_options().unwrap().pitch.stft_mode),
+            view.read_with(cx, |v, cx| v
+                .draft(cx)
+                .to_options()
+                .unwrap()
+                .pitch
+                .stft_mode),
             mode
         );
     }
@@ -1384,7 +1421,7 @@ fn stft_asym_settings_remain_editable_while_running(cx: &mut TestAppContext) {
                 assert!(v.editable_select(SelectField::StftMode, cx));
                 assert!(!v.editable_select(SelectField::SampleRate, cx));
                 v.set_stft_mode(StftMode::AFull, w, cx);
-                assert_eq!(v.draft.stft_mode, StftMode::AFull);
+                assert_eq!(v.draft(cx).stft_mode, StftMode::AFull);
             });
         })
         .unwrap();
@@ -1405,7 +1442,7 @@ fn voice_dependencies_and_hidden_manual_threshold_match_react(cx: &mut TestAppCo
         })
         .unwrap();
     cx.run_until_parked();
-    assert!(view.read_with(cx, |v, _| v.draft.preserve_formants));
+    assert!(view.read_with(cx, |v, cx| v.draft(cx).preserve_formants));
     assert!(!view.read_with(cx, |v, cx| v
         .editable_toggle(ToggleField::PreserveFormants, cx)));
     set_toggle(&view, window, ToggleField::NoiseGateEnabled, true, cx);
@@ -1441,8 +1478,8 @@ fn invalid_numeric_draft_disables_simple_slider_and_save_locks_details(cx: &mut 
     set_number(&view, window, NumberField::DeesserRangeDb, "-", cx);
     drag_slider(window, NumberField::DeesserRangeDb, 0.9, cx);
     assert_eq!(
-        view.read_with(cx, |v, _| v
-            .draft
+        view.read_with(cx, |v, cx| v
+            .draft(cx)
             .number_text(NumberField::DeesserRangeDb)
             .to_string()),
         "-"
@@ -1473,8 +1510,8 @@ fn invalid_numeric_draft_disables_simple_slider_and_save_locks_details(cx: &mut 
         .unwrap();
     cx.run_until_parked();
     assert_eq!(
-        view.read_with(cx, |v, _| v
-            .draft
+        view.read_with(cx, |v, cx| v
+            .draft(cx)
             .number_text(NumberField::DeesserRangeDb)
             .to_string()),
         "-"
@@ -1495,8 +1532,8 @@ fn voice_sliders_and_numeric_arrows_stay_synchronized(cx: &mut TestAppContext) {
     let dir = directory();
     let (model, window, view) = open(cx, &dir);
     drag_slider(window, NumberField::Pitch, 0.75, cx);
-    let pitch = view.read_with(cx, |v, _| {
-        v.draft
+    let pitch = view.read_with(cx, |v, cx| {
+        v.draft(cx)
             .number_text(NumberField::Pitch)
             .parse::<f64>()
             .unwrap()
@@ -1509,8 +1546,8 @@ fn voice_sliders_and_numeric_arrows_stay_synchronized(cx: &mut TestAppContext) {
         .unwrap();
     cx.run_until_parked();
     drag_slider(window, NumberField::FormantShift, 0.75, cx);
-    let formant = view.read_with(cx, |v, _| {
-        v.draft
+    let formant = view.read_with(cx, |v, cx| {
+        v.draft(cx)
             .number_text(NumberField::FormantShift)
             .parse::<f64>()
             .unwrap()
@@ -1527,8 +1564,8 @@ fn voice_sliders_and_numeric_arrows_stay_synchronized(cx: &mut TestAppContext) {
         })
         .unwrap();
     cx.run_until_parked();
-    let number = view.read_with(cx, |v, _| {
-        v.draft
+    let number = view.read_with(cx, |v, cx| {
+        v.draft(cx)
             .number_text(NumberField::FormantShift)
             .parse::<f64>()
             .unwrap()
@@ -1570,16 +1607,16 @@ fn level_resets_are_independent_and_window_choices_follow_analysis(cx: &mut Test
         .unwrap();
     cx.run_until_parked();
     assert_eq!(
-        view.read_with(cx, |v, _| v
-            .draft
+        view.read_with(cx, |v, cx| v
+            .draft(cx)
             .number_text(NumberField::LevelTargetDb)
             .parse::<f64>()
             .unwrap()),
         -20.
     );
     assert_eq!(
-        view.read_with(cx, |v, _| v
-            .draft
+        view.read_with(cx, |v, cx| v
+            .draft(cx)
             .number_text(NumberField::PostCompressorThresholdDb)
             .to_string()),
         "-22"
@@ -1592,15 +1629,15 @@ fn level_resets_are_independent_and_window_choices_follow_analysis(cx: &mut Test
         .unwrap();
     cx.run_until_parked();
     assert_eq!(
-        view.read_with(cx, |v, _| v
-            .draft
+        view.read_with(cx, |v, cx| v
+            .draft(cx)
             .number_text(NumberField::PostCompressorThresholdDb)
             .parse::<f64>()
             .unwrap()),
         -12.
     );
-    assert!(view.read_with(cx, |v, _| v.draft.level_enabled));
-    assert!(view.read_with(cx, |v, _| v.draft.post_compressor_enabled));
+    assert!(view.read_with(cx, |v, cx| v.draft(cx).level_enabled));
+    assert!(view.read_with(cx, |v, cx| v.draft(cx).post_compressor_enabled));
     window
         .update(cx, |_, w, cx| {
             view.update(cx, |v, cx| {
@@ -1610,7 +1647,10 @@ fn level_resets_are_independent_and_window_choices_follow_analysis(cx: &mut Test
         })
         .unwrap();
     cx.run_until_parked();
-    assert_eq!(view.read_with(cx, |v, _| v.draft.synthesis_window), 1024);
+    assert_eq!(
+        view.read_with(cx, |v, cx| v.draft(cx).synthesis_window),
+        1024
+    );
     navigate(&model, window, Section::Voice, cx);
     window
         .update(cx, |_, w, cx| click_in_content(w, "details:voice", cx))
@@ -1685,23 +1725,32 @@ fn detailed_values_survive_disk_save_and_reopen_in_the_simple_page(cx: &mut Test
         m.open_settings(Some(Section::InputEq), cx);
     });
     cx.run_until_parked();
-    let (reopened, editor) = model.read_with(cx, |m, _| m.settings.as_ref().unwrap().clone());
     assert_eq!(
-        editor.read_with(cx, |v, _| v
-            .draft
-            .number_text(NumberField::EqBand(EqKind::Input, 0, EqBandField::Q))
-            .parse::<f64>()
-            .unwrap()),
+        model.read_with(cx, |m, _| m.preferences.section),
+        Section::InputEq
+    );
+    let reopened = model.read_with(cx, |m, _| m.settings.as_ref().copied().unwrap());
+    cleanup(model, reopened, cx);
+
+    let (model, window, editor) = open_with_options(cx, &dir, saved);
+    navigate(&model, window, Section::InputEq, cx);
+    assert_eq!(
+        editor.read_with(cx, |v, cx| {
+            v.draft(cx)
+                .number_text(NumberField::EqBand(EqKind::Input, 0, EqBandField::Q))
+                .parse::<f64>()
+                .unwrap()
+        }),
         1.7
     );
-    reopened
+    window
         .update(cx, |_, w, cx| {
             w.render_frame(cx);
             assert!(w.find("slider:/inputEq/bands/0/gainDb").visible());
             assert!(w.try_find("field:/inputEq/bands/0/frequency").is_none());
         })
         .unwrap();
-    cleanup(model, reopened, cx);
+    cleanup(model, window, cx);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -1728,8 +1777,8 @@ fn changing_theme_preserves_inline_input_and_updates_existing_and_new_windows(
         cx.run_until_parked();
         window.update(cx, |_, w, cx| w.render_frame(cx)).unwrap();
         assert_eq!(
-            view.read_with(cx, |v, _| v
-                .draft
+            view.read_with(cx, |v, cx| v
+                .draft(cx)
                 .number_text(NumberField::DeesserFrequencyHz)
                 .to_string()),
             "6500"
@@ -1773,17 +1822,17 @@ fn pitch_unit_switch_rejects_out_of_range_semitones(cx: &mut TestAppContext) {
             .unwrap();
         cx.run_until_parked();
         assert_eq!(
-            view.read_with(cx, |v, _| v.draft.pitch_unit),
+            view.read_with(cx, |v, cx| v.draft(cx).pitch_unit),
             PitchUnit::Semitones
         );
         assert_eq!(
-            view.read_with(cx, |v, _| v
-                .draft
+            view.read_with(cx, |v, cx| v
+                .draft(cx)
                 .number_text(NumberField::Pitch)
                 .to_string()),
             invalid
         );
-        assert!(view.read_with(cx, |v, _| v.error.is_some()));
+        assert!(view.read_with(cx, |v, cx| v.vm.read(cx).error.is_some()));
     }
     cleanup(model, window, cx);
 }
@@ -1796,7 +1845,8 @@ fn invalid_draft_can_be_discarded_on_quit(cx: &mut TestAppContext) {
 
     model.update(cx, |m, cx| m.request_quit(cx));
     cx.run_until_parked();
-    assert!(view.read_with(cx, |v, _| v.discard_target == CloseTarget::Application));
+    assert!(view.read_with(cx, |v, cx| v.vm.read(cx).discard_target
+        == CloseTarget::Application));
     assert!(model.read_with(cx, |m, _| !m.closing && !m.quit_requested));
 
     view.update(cx, |v, cx| v.discard_and_close(cx));
@@ -1815,8 +1865,8 @@ fn close_retries_after_explicit_save_failure(cx: &mut TestAppContext) {
 
     view.update(cx, |v, cx| v.save(CloseTarget::None, cx));
     cx.run_until_parked();
-    assert!(view.read_with(cx, |v, _| {
-        v.error.is_some() && v.discard_target == CloseTarget::None
+    assert!(view.read_with(cx, |v, cx| {
+        v.vm.read(cx).error.is_some() && v.vm.read(cx).discard_target == CloseTarget::None
     }));
 
     std::fs::remove_file(&dir).unwrap();
@@ -1846,10 +1896,9 @@ fn unmodified_settings_close_skips_disk_write_and_failed_close_allows_discard(
     view.update(cx, |v, cx| v.save(CloseTarget::Settings, cx));
     cx.run_until_parked();
     assert!(model.read_with(cx, |m, _| m.settings.is_some()));
-    assert!(
-        view.read_with(cx, |v, _| v.discard_target == CloseTarget::Settings
-            && v.error.is_some())
-    );
+    assert!(view.read_with(cx, |v, cx| v.vm.read(cx).discard_target
+        == CloseTarget::Settings
+        && v.vm.read(cx).error.is_some()));
 
     view.update(cx, |v, cx| v.discard_and_close(cx));
     cx.run_until_parked();
@@ -1861,7 +1910,8 @@ fn unmodified_settings_close_skips_disk_write_and_failed_close_allows_discard(
     view.update(cx, |v, cx| v.save(CloseTarget::Application, cx));
     cx.run_until_parked();
     assert!(model.read_with(cx, |m, _| !m.closing));
-    assert!(view.read_with(cx, |v, _| v.discard_target == CloseTarget::Application));
+    assert!(view.read_with(cx, |v, cx| v.vm.read(cx).discard_target
+        == CloseTarget::Application));
 
     view.update(cx, |v, cx| v.discard_and_close(cx));
     cx.run_until_parked();
@@ -1874,15 +1924,25 @@ fn unmodified_settings_close_skips_disk_write_and_failed_close_allows_discard(
 fn pitch_unit_and_eq_band_edits_clear_saved_notice(cx: &mut TestAppContext) {
     let dir = directory();
     let (model, window, view) = open(cx, &dir);
-    view.update(cx, |v, _| v.notice = "設定を保存しました。".into());
+    view.update(cx, |v, cx| {
+        v.vm.update(cx, |m, cx| {
+            m.notice = "設定を保存しました。".into();
+            m.publish_host(cx);
+        });
+    });
     window
         .update(cx, |_, w, cx| {
             view.update(cx, |v, cx| v.set_pitch_unit(PitchUnit::Percent, w, cx))
         })
         .unwrap();
-    assert!(view.read_with(cx, |v, _| v.notice.is_empty()));
+    assert!(view.read_with(cx, |v, cx| v.vm.read(cx).notice.is_empty()));
 
-    view.update(cx, |v, _| v.notice = "設定を保存しました。".into());
+    view.update(cx, |v, cx| {
+        v.vm.update(cx, |m, cx| {
+            m.notice = "設定を保存しました。".into();
+            m.publish_host(cx);
+        });
+    });
     window
         .update(cx, |_, w, cx| {
             view.update(cx, |v, cx| {
@@ -1890,7 +1950,7 @@ fn pitch_unit_and_eq_band_edits_clear_saved_notice(cx: &mut TestAppContext) {
             })
         })
         .unwrap();
-    assert!(view.read_with(cx, |v, _| v.notice.is_empty()));
+    assert!(view.read_with(cx, |v, cx| v.vm.read(cx).notice.is_empty()));
     cleanup(model, window, cx);
 }
 
@@ -1935,15 +1995,18 @@ fn missing_device_and_unavailable_input_channel_are_labeled(cx: &mut TestAppCont
         })
         .unwrap();
     view.update(cx, |v, cx| {
-        v.rates = Some(DeviceSampleRates {
-            channels: vec![DeviceChannels {
-                sample_rate: 48000,
-                input: 2,
-                output: 2,
-            }],
-            input: vec![48000],
-            output: vec![48000],
-            common: vec![48000],
+        v.vm.update(cx, |m, cx| {
+            m.rates = Some(DeviceSampleRates {
+                channels: vec![DeviceChannels {
+                    sample_rate: 48000,
+                    input: 2,
+                    output: 2,
+                }],
+                input: vec![48000],
+                output: vec![48000],
+                common: vec![48000],
+            });
+            m.publish_host(cx);
         });
         cx.notify();
     });
@@ -1988,20 +2051,24 @@ fn initial_device_choices_do_not_duplicate_empty_default_and_backend_switch_clea
     window
         .update(cx, |_, w, cx| {
             view.update(cx, |v, cx| {
-                v.draft.set_device(DeviceSlot::Input, "Old Mic".into());
+                v.vm.update(cx, |m, cx| {
+                    m.draft.set_device(DeviceSlot::Input, "Old Mic".into());
+                    m.publish_host(cx);
+                });
+
                 v.refresh_choices(w, cx);
             });
         })
         .unwrap();
-    let current_backend = view.read_with(cx, |v, _| v.draft.backend);
+    let current_backend = view.read_with(cx, |v, cx| v.draft(cx).backend);
     window
         .update(cx, |_, w, cx| {
             view.update(cx, |v, cx| v.set_backend(current_backend, w, cx));
         })
         .unwrap();
-    view.read_with(cx, |v, _| {
-        assert!(!v.pending());
-        assert_eq!(v.draft.device(DeviceSlot::Input), "Old Mic");
+    view.read_with(cx, |v, cx| {
+        assert!(!v.pending(cx));
+        assert_eq!(v.draft(cx).device(DeviceSlot::Input), "Old Mic");
         assert_eq!(
             v.selects.device(DeviceSlot::Input).items.as_slice(),
             &[String::new(), "Old Mic".into()]
@@ -2015,13 +2082,13 @@ fn initial_device_choices_do_not_duplicate_empty_default_and_backend_switch_clea
             });
         })
         .unwrap();
-    view.read_with(cx, |v, _| {
-        assert_eq!(v.device_error, "discovery failed");
+    view.read_with(cx, |v, cx| {
+        assert_eq!(v.vm.read(cx).device_error, "discovery failed");
         for slot in DeviceSlot::ALL {
             let select = v.selects.device(slot);
             assert_eq!(select.items.as_slice(), &[String::new()]);
             assert_eq!(select.missing, None);
-            assert_eq!(v.draft.device(slot), "");
+            assert_eq!(v.draft(cx).device(slot), "");
         }
     });
     cleanup(model, window, cx);
@@ -2031,12 +2098,15 @@ fn initial_device_choices_do_not_duplicate_empty_default_and_backend_switch_clea
 fn asio_discovery_ignores_unused_cpal_output_and_preview_devices(cx: &mut TestAppContext) {
     let dir = directory();
     let (model, window, view) = open(cx, &dir);
-    view.update(cx, |v, _| {
-        v.draft.set_device(DeviceSlot::Input, "ASIO Driver".into());
-        v.draft
-            .set_device(DeviceSlot::Output, "Old CPAL Out".into());
-        v.draft
-            .set_device(DeviceSlot::Preview, "Old CPAL Preview".into());
+    view.update(cx, |v, cx| {
+        v.vm.update(cx, |m, cx| {
+            m.draft.set_device(DeviceSlot::Input, "ASIO Driver".into());
+            m.draft
+                .set_device(DeviceSlot::Output, "Old CPAL Out".into());
+            m.draft
+                .set_device(DeviceSlot::Preview, "Old CPAL Preview".into());
+            m.publish_host(cx);
+        });
     });
     window
         .update(cx, |_, w, cx| {
@@ -2056,8 +2126,8 @@ fn asio_discovery_ignores_unused_cpal_output_and_preview_devices(cx: &mut TestAp
             });
         })
         .unwrap();
-    view.read_with(cx, |v, _| {
-        assert!(v.device_error.is_empty());
+    view.read_with(cx, |v, cx| {
+        assert!(v.vm.read(cx).device_error.is_empty());
         for slot in DeviceSlot::ALL {
             assert_eq!(v.selects.device(slot).missing, None);
         }
@@ -2069,8 +2139,11 @@ fn asio_discovery_ignores_unused_cpal_output_and_preview_devices(cx: &mut TestAp
 fn missing_device_message_is_not_overwritten_by_rate_lookup_failure(cx: &mut TestAppContext) {
     let dir = directory();
     let (model, window, view) = open(cx, &dir);
-    view.update(cx, |v, _| {
-        v.draft.set_device(DeviceSlot::Input, "MissingMic".into());
+    view.update(cx, |v, cx| {
+        v.vm.update(cx, |m, cx| {
+            m.draft.set_device(DeviceSlot::Input, "MissingMic".into());
+            m.publish_host(cx);
+        });
     });
     window
         .update(cx, |_, w, cx| {
@@ -2090,9 +2163,9 @@ fn missing_device_message_is_not_overwritten_by_rate_lookup_failure(cx: &mut Tes
             });
         })
         .unwrap();
-    view.read_with(cx, |v, _| {
+    view.read_with(cx, |v, cx| {
         assert_eq!(
-            v.device_error,
+            v.vm.read(cx).device_error,
             "設定された音声デバイスが見つかりません。接続とデバイス選択を確認してください。"
         );
     });
@@ -2104,7 +2177,12 @@ fn closing_disables_settings_navigation_and_overview_stage_buttons(cx: &mut Test
     let dir = directory();
     let (model, window, view) = open(cx, &dir);
     navigate(&model, window, Section::Overview, cx);
-    view.update(cx, |v, _| v.discard_target = CloseTarget::Settings);
+    view.update(cx, |v, cx| {
+        v.vm.update(cx, |m, cx| {
+            m.discard_target = CloseTarget::Settings;
+            m.publish_host(cx);
+        });
+    });
     window
         .update(cx, |_, w, cx| {
             w.render_frame(cx);
@@ -2116,9 +2194,15 @@ fn closing_disables_settings_navigation_and_overview_stage_buttons(cx: &mut Test
         model.read_with(cx, |m, _| m.preferences.section),
         Section::InputEq
     );
-    assert!(view.read_with(cx, |v, _| v.discard_target == CloseTarget::None));
+    assert!(view.read_with(cx, |v, cx| v.vm.read(cx).discard_target
+        == CloseTarget::None));
 
-    view.update(cx, |v, _| v.discard_target = CloseTarget::Settings);
+    view.update(cx, |v, cx| {
+        v.vm.update(cx, |m, cx| {
+            m.discard_target = CloseTarget::Settings;
+            m.publish_host(cx);
+        });
+    });
     window
         .update(cx, |_, w, cx| {
             w.render_frame(cx);
@@ -2130,7 +2214,8 @@ fn closing_disables_settings_navigation_and_overview_stage_buttons(cx: &mut Test
         model.read_with(cx, |m, _| m.preferences.section),
         Section::Overview
     );
-    assert!(view.read_with(cx, |v, _| v.discard_target == CloseTarget::None));
+    assert!(view.read_with(cx, |v, cx| v.vm.read(cx).discard_target
+        == CloseTarget::None));
 
     model.update(cx, |m, cx| {
         m.quit_requested = true;
@@ -2186,15 +2271,18 @@ fn out_of_range_input_and_output_channels_still_offer_valid_device_channels(
         })
         .unwrap();
     view.update(cx, |v, cx| {
-        v.rates = Some(DeviceSampleRates {
-            channels: vec![DeviceChannels {
-                sample_rate: 48000,
-                input: 2,
-                output: 2,
-            }],
-            input: vec![48000],
-            output: vec![48000],
-            common: vec![48000],
+        v.vm.update(cx, |m, cx| {
+            m.rates = Some(DeviceSampleRates {
+                channels: vec![DeviceChannels {
+                    sample_rate: 48000,
+                    input: 2,
+                    output: 2,
+                }],
+                input: vec![48000],
+                output: vec![48000],
+                common: vec![48000],
+            });
+            m.publish_host(cx);
         });
         cx.notify();
     });
@@ -2217,7 +2305,7 @@ fn out_of_range_input_and_output_channels_still_offer_valid_device_channels(
         })
         .unwrap();
     cx.run_until_parked();
-    assert_eq!(view.read_with(cx, |v, _| v.draft.input_channel), 1);
+    assert_eq!(view.read_with(cx, |v, cx| v.draft(cx).input_channel), 1);
     cleanup(model, window, cx);
 }
 
@@ -2227,9 +2315,13 @@ fn asio_unselected_shows_rate_hint_and_preview_device_change_skips_rediscovery(
 ) {
     let dir = directory();
     let (model, window, view) = open(cx, &dir);
-    view.update(cx, |v, _| {
-        v.draft.backend = BackendKind::Asio;
-        v.draft.device.clear();
+    view.update(cx, |v, cx| {
+        v.vm.update(cx, |m, cx| {
+            m.draft.backend = BackendKind::Asio;
+            m.draft.device.clear();
+            m.publish_host(cx);
+        });
+        cx.notify();
     });
     navigate(&model, window, Section::Devices, cx);
     window
@@ -2240,16 +2332,19 @@ fn asio_unselected_shows_rate_hint_and_preview_device_change_skips_rediscovery(
         .unwrap();
 
     view.update(cx, |v, cx| {
-        v.draft.backend = BackendKind::Cpal;
-        v.rates = Some(DeviceSampleRates {
-            channels: vec![DeviceChannels {
-                sample_rate: 48000,
-                input: 2,
-                output: 2,
-            }],
-            input: vec![48000],
-            output: vec![48000],
-            common: vec![48000],
+        v.vm.update(cx, |m, cx| {
+            m.draft.backend = BackendKind::Cpal;
+            m.rates = Some(DeviceSampleRates {
+                channels: vec![DeviceChannels {
+                    sample_rate: 48000,
+                    input: 2,
+                    output: 2,
+                }],
+                input: vec![48000],
+                output: vec![48000],
+                common: vec![48000],
+            });
+            m.publish_host(cx);
         });
         cx.notify();
     });
@@ -2260,10 +2355,10 @@ fn asio_unselected_shows_rate_hint_and_preview_device_change_skips_rediscovery(
             });
         })
         .unwrap();
-    view.read_with(cx, |v, _| {
-        assert!(!v.pending());
-        assert!(v.rates.is_some());
-        assert_eq!(v.draft.device(DeviceSlot::Preview), "Headphones");
+    view.read_with(cx, |v, cx| {
+        assert!(!v.pending(cx));
+        assert!(v.vm.read(cx).rates.is_some());
+        assert_eq!(v.draft(cx).device(DeviceSlot::Preview), "Headphones");
     });
     cleanup(model, window, cx);
 }
@@ -2288,12 +2383,12 @@ fn unsaved_settings_draft_blocks_audio_start(cx: &mut TestAppContext) {
     set_number(&view, window, NumberField::Pitch, "200", cx);
     cx.run_until_parked();
     assert!(model.read_with(cx, |m, cx| {
-        m.has_unsaved_audio_draft(cx) && !m.can_start(cx)
+        m.has_unsaved_audio_draft() && !m.can_start(cx)
     }));
     view.update(cx, |v, cx| v.save(CloseTarget::None, cx));
     cx.run_until_parked();
     assert!(model.read_with(cx, |m, cx| {
-        !m.has_unsaved_audio_draft(cx) && m.can_start(cx) && m.saved.pitch.semitones == 12.
+        !m.has_unsaved_audio_draft() && m.can_start(cx) && m.saved.pitch.semitones == 12.
     }));
     cleanup(model, window, cx);
 }
@@ -2312,7 +2407,7 @@ fn percent_pitch_unmodified_open_does_not_block_audio_start(cx: &mut TestAppCont
     };
     let (model, window, _view) = open_with_options(cx, &dir, options);
     assert!(model.read_with(cx, |m, cx| {
-        !m.has_unsaved_audio_draft(cx) && m.can_start(cx)
+        !m.has_unsaved_audio_draft() && m.can_start(cx)
     }));
     cleanup(model, window, cx);
 }
@@ -2321,41 +2416,46 @@ fn percent_pitch_unmodified_open_does_not_block_audio_start(cx: &mut TestAppCont
 fn asio_unsupported_sample_rate_rejects_options(cx: &mut TestAppContext) {
     let dir = directory();
     let (model, window, view) = open(cx, &dir);
-    view.update(cx, |v, _| {
-        v.draft.backend = BackendKind::Asio;
-        v.draft.sample_rate = 44100;
-        v.rates = Some(DeviceSampleRates {
-            channels: vec![DeviceChannels {
-                sample_rate: 48000,
-                input: 2,
-                output: 2,
-            }],
-            input: vec![48000],
-            output: vec![48000],
-            common: vec![48000],
+    view.update(cx, |v, cx| {
+        v.vm.update(cx, |m, cx| {
+            m.draft.backend = BackendKind::Asio;
+            m.draft.sample_rate = 44100;
+            m.rates = Some(DeviceSampleRates {
+                channels: vec![DeviceChannels {
+                    sample_rate: 48000,
+                    input: 2,
+                    output: 2,
+                }],
+                input: vec![48000],
+                output: vec![48000],
+                common: vec![48000],
+            });
+            m.rate_source = Some(crate::gui::model::DiscoveredRates {
+                backend: BackendKind::Asio,
+                input: m.draft.device.clone(),
+                output: m.draft.output_device.clone(),
+                resolved: BackendKind::Asio,
+                rates: m.rates.clone().unwrap(),
+            });
+            m.publish_host(cx);
         });
-        v.rate_source = Some(crate::gui::model::DiscoveredRates {
-            backend: BackendKind::Asio,
-            input: v.draft.device.clone(),
-            output: v.draft.output_device.clone(),
-            resolved: BackendKind::Asio,
-            rates: v.rates.clone().unwrap(),
-        });
+        cx.notify();
     });
-    let error = view.read_with(cx, |v, _| v.options().unwrap_err());
+    let error = view.read_with(cx, |v, cx| v.options(cx).unwrap_err());
     assert_eq!(error.field, Some(ErrorField::SampleRate));
     assert_eq!(
         model.read_with(cx, |m, cx| m.start_blocked_message(cx)),
         Some("選択中のサンプルレートには対応していません。")
     );
     assert!(model.read_with(cx, |m, cx| {
-        m.has_unsaved_audio_draft(cx) && !m.can_start(cx)
+        m.has_unsaved_audio_draft() && !m.can_start(cx)
     }));
 
     view.update(cx, |v, cx| v.save(CloseTarget::Settings, cx));
-    assert!(view.read_with(cx, |v, _| v.discard_target == CloseTarget::Settings));
+    assert!(view.read_with(cx, |v, cx| v.vm.read(cx).discard_target
+        == CloseTarget::Settings));
 
-    let saved = view.read_with(cx, |v, _| v.draft.to_options().unwrap());
+    let saved = view.read_with(cx, |v, cx| v.draft(cx).to_options().unwrap());
     model.update(cx, |m, _| {
         m.saved = saved.clone();
         m.persisted = Some(crate::gui::model::PersistedSnapshot::new(
@@ -2386,18 +2486,22 @@ fn opening_details_clears_discard_target_and_notice_when_switching_mode(cx: &mut
         cx,
     );
     navigate(&model, window, Section::InputEq, cx);
-    view.update(cx, |v, _| {
-        v.discard_target = CloseTarget::Settings;
-        v.notice = "設定を保存しました。".into();
+    view.update(cx, |v, cx| {
+        v.vm.update(cx, |m, cx| {
+            m.discard_target = CloseTarget::Settings;
+            m.notice = "設定を保存しました。".into();
+            m.publish_host(cx);
+        });
+        cx.notify();
     });
     window
         .update(cx, |_, w, cx| click_in_content(w, "details:inputEq", cx))
         .unwrap();
     cx.run_until_parked();
-    view.read_with(cx, |v, _| {
-        assert_eq!(v.draft.eq(EqKind::Input).mode, UiMode::Pro);
-        assert!(v.discard_target == CloseTarget::None);
-        assert!(v.notice.is_empty());
+    view.read_with(cx, |v, cx| {
+        assert_eq!(v.draft(cx).eq(EqKind::Input).mode, UiMode::Pro);
+        assert!(v.vm.read(cx).discard_target == CloseTarget::None);
+        assert!(v.vm.read(cx).notice.is_empty());
     });
     window
         .update(cx, |_, w, cx| click_in_content(w, "details:inputEq", cx))
@@ -2413,8 +2517,8 @@ fn simple_slider_is_reachable_by_tab_and_arrows_change_value(cx: &mut TestAppCon
     set_toggle(&view, window, ToggleField::DeesserEnabled, true, cx);
     navigate(&model, window, Section::Deesser, cx);
     let field = NumberField::DeesserRangeDb;
-    let before = view.read_with(cx, |v, _| {
-        v.draft.number_text(field).parse::<f64>().unwrap()
+    let before = view.read_with(cx, |v, cx| {
+        v.draft(cx).number_text(field).parse::<f64>().unwrap()
     });
     let focus = view.read_with(cx, |v, _| {
         v.numbers[&field]
@@ -2441,8 +2545,8 @@ fn simple_slider_is_reachable_by_tab_and_arrows_change_value(cx: &mut TestAppCon
         })
         .unwrap();
     cx.run_until_parked();
-    let after = view.read_with(cx, |v, _| {
-        v.draft.number_text(field).parse::<f64>().unwrap()
+    let after = view.read_with(cx, |v, cx| {
+        v.draft(cx).number_text(field).parse::<f64>().unwrap()
     });
     assert!(after > before, "before={before} after={after}");
 
@@ -2459,7 +2563,7 @@ fn simple_slider_is_reachable_by_tab_and_arrows_change_value(cx: &mut TestAppCon
         .unwrap();
     cx.run_until_parked();
     assert_eq!(
-        view.read_with(cx, |v, _| v.draft.number_text(field).to_string()),
+        view.read_with(cx, |v, cx| v.draft(cx).number_text(field).to_string()),
         "-"
     );
     cleanup(model, window, cx);
@@ -2472,8 +2576,8 @@ fn simple_slider_thumb_click_focuses_and_arrows_change_value(cx: &mut TestAppCon
     set_toggle(&view, window, ToggleField::DeesserEnabled, true, cx);
     navigate(&model, window, Section::Deesser, cx);
     let field = NumberField::DeesserRangeDb;
-    let before = view.read_with(cx, |v, _| {
-        v.draft.number_text(field).parse::<f64>().unwrap()
+    let before = view.read_with(cx, |v, cx| {
+        v.draft(cx).number_text(field).parse::<f64>().unwrap()
     });
     let focus = view.read_with(cx, |v, _| {
         v.numbers[&field]
@@ -2502,8 +2606,8 @@ fn simple_slider_thumb_click_focuses_and_arrows_change_value(cx: &mut TestAppCon
         })
         .unwrap();
     cx.run_until_parked();
-    let after = view.read_with(cx, |v, _| {
-        v.draft.number_text(field).parse::<f64>().unwrap()
+    let after = view.read_with(cx, |v, cx| {
+        v.draft(cx).number_text(field).parse::<f64>().unwrap()
     });
     assert!(after > before, "before={before} after={after}");
     cleanup(model, window, cx);
@@ -2559,12 +2663,12 @@ fn blocked_simple_slider_skips_tab_allows_leave_and_ignores_click(cx: &mut TestA
         .unwrap();
     cx.run_until_parked();
     assert_eq!(
-        view.read_with(cx, |v, _| v.draft.number_text(field).to_string()),
+        view.read_with(cx, |v, cx| v.draft(cx).number_text(field).to_string()),
         "-"
     );
     drag_slider(window, field, 0.9, cx);
     assert_eq!(
-        view.read_with(cx, |v, _| v.draft.number_text(field).to_string()),
+        view.read_with(cx, |v, cx| v.draft(cx).number_text(field).to_string()),
         "-"
     );
     cleanup(model, window, cx);
@@ -2581,7 +2685,11 @@ fn set_device_missing_detection_uses_discovered_across_alias_and_missing_round_t
     window
         .update(cx, |_, w, cx| {
             view.update(cx, |v, cx| {
-                v.draft.backend = BackendKind::Cpal;
+                v.vm.update(cx, |m, cx| {
+                    m.draft.backend = BackendKind::Cpal;
+                    m.publish_host(cx);
+                });
+
                 v.apply_discovery(
                     Ok((
                         DeviceChoices {
@@ -2604,11 +2712,11 @@ fn set_device_missing_detection_uses_discovered_across_alias_and_missing_round_t
             });
         })
         .unwrap();
-    view.read_with(cx, |v, _| {
+    view.read_with(cx, |v, cx| {
         let select = v.selects.device(DeviceSlot::Preview);
         assert_eq!(select.discovered.as_slice(), &[labeled.to_string()]);
         assert_eq!(select.missing, None);
-        assert!(v.device_error.is_empty());
+        assert!(v.vm.read(cx).device_error.is_empty());
         assert_eq!(
             select.items.as_slice(),
             &[String::new(), labeled.into(), "Headphones".into()]
@@ -2622,9 +2730,9 @@ fn set_device_missing_detection_uses_discovered_across_alias_and_missing_round_t
             });
         })
         .unwrap();
-    view.read_with(cx, |v, _| {
+    view.read_with(cx, |v, cx| {
         assert_eq!(v.selects.device(DeviceSlot::Preview).missing, None);
-        assert!(v.device_error.is_empty());
+        assert!(v.vm.read(cx).device_error.is_empty());
     });
     window
         .update(cx, |_, w, cx| {
@@ -2634,9 +2742,9 @@ fn set_device_missing_detection_uses_discovered_across_alias_and_missing_round_t
             });
         })
         .unwrap();
-    view.read_with(cx, |v, _| {
+    view.read_with(cx, |v, cx| {
         assert_eq!(v.selects.device(DeviceSlot::Preview).missing, None);
-        assert!(v.device_error.is_empty());
+        assert!(v.vm.read(cx).device_error.is_empty());
     });
 
     // Missing preview must leave items after switching away, and stay missing if reselected.
@@ -2647,10 +2755,10 @@ fn set_device_missing_detection_uses_discovered_across_alias_and_missing_round_t
             });
         })
         .unwrap();
-    view.read_with(cx, |v, _| {
+    view.read_with(cx, |v, cx| {
         let select = v.selects.device(DeviceSlot::Preview);
         assert_eq!(select.missing.as_deref(), Some("OldHeadphones"));
-        assert_eq!(v.device_error, missing_msg);
+        assert_eq!(v.vm.read(cx).device_error, missing_msg);
         assert_eq!(
             select.items.as_slice(),
             &[String::new(), labeled.into(), "OldHeadphones".into()]
@@ -2663,10 +2771,10 @@ fn set_device_missing_detection_uses_discovered_across_alias_and_missing_round_t
             });
         })
         .unwrap();
-    view.read_with(cx, |v, _| {
+    view.read_with(cx, |v, cx| {
         let select = v.selects.device(DeviceSlot::Preview);
         assert_eq!(select.missing, None);
-        assert!(v.device_error.is_empty());
+        assert!(v.vm.read(cx).device_error.is_empty());
         assert_eq!(select.items.as_slice(), &[String::new(), labeled.into()]);
         assert!(!select.items.iter().any(|item| item == "OldHeadphones"));
     });
@@ -2677,12 +2785,12 @@ fn set_device_missing_detection_uses_discovered_across_alias_and_missing_round_t
             });
         })
         .unwrap();
-    view.read_with(cx, |v, _| {
+    view.read_with(cx, |v, cx| {
         assert_eq!(
             v.selects.device(DeviceSlot::Preview).missing.as_deref(),
             Some("OldHeadphones")
         );
-        assert_eq!(v.device_error, missing_msg);
+        assert_eq!(v.vm.read(cx).device_error, missing_msg);
     });
     cleanup(model, window, cx);
 }
@@ -2693,7 +2801,7 @@ fn chain_navigation_follows_processing_order_and_can_toggle_another_section(
 ) {
     let (model, window, view) = open(cx, &directory());
     let field = ToggleField::NoiseGateEnabled;
-    let initial = view.read_with(cx, |v, _| v.draft.toggle(field));
+    let initial = view.read_with(cx, |v, cx| v.draft(cx).toggle(field));
     let toggle = SharedString::from(format!("chain-toggle:{}", field.id()));
     window
         .update(cx, |_, w, cx| {
@@ -2712,7 +2820,10 @@ fn chain_navigation_follows_processing_order_and_can_toggle_another_section(
         model.read_with(cx, |m, _| m.preferences.section),
         Section::Voice
     );
-    assert_ne!(view.read_with(cx, |v, _| v.draft.toggle(field)), initial);
+    assert_ne!(
+        view.read_with(cx, |v, cx| v.draft(cx).toggle(field)),
+        initial
+    );
     model.update(cx, |m, cx| {
         m.saving = true;
         cx.notify();
@@ -2727,13 +2838,19 @@ fn chain_navigation_follows_processing_order_and_can_toggle_another_section(
         model.read_with(cx, |m, _| m.preferences.section),
         Section::Voice
     );
-    assert_ne!(view.read_with(cx, |v, _| v.draft.toggle(field)), initial);
+    assert_ne!(
+        view.read_with(cx, |v, cx| v.draft(cx).toggle(field)),
+        initial
+    );
     model.update(cx, |m, cx| {
         m.saving = false;
         cx.notify();
     });
     window.update(cx, |_, w, cx| w.click(toggle, cx)).unwrap();
-    assert_eq!(view.read_with(cx, |v, _| v.draft.toggle(field)), initial);
+    assert_eq!(
+        view.read_with(cx, |v, cx| v.draft(cx).toggle(field)),
+        initial
+    );
     cleanup(model, window, cx);
 }
 
@@ -2850,11 +2967,11 @@ fn inline_details_scroll_below_the_fixed_preview_and_collapse_when_disabled(
                     assert_eq!(w.find(plot.clone()).bounds(), bounds);
                 }
                 if section == Section::InputEq {
-                    let original = view.read(cx).draft.input_eq.bands.len();
+                    let original = view.read(cx).draft(cx).input_eq.bands.len();
                     click_in_content(w, "add-band", cx);
-                    assert_eq!(view.read(cx).draft.input_eq.bands.len(), original + 1);
+                    assert_eq!(view.read(cx).draft(cx).input_eq.bands.len(), original + 1);
                     click_in_content(w, "remove-band", cx);
-                    assert_eq!(view.read(cx).draft.input_eq.bands.len(), original);
+                    assert_eq!(view.read(cx).draft(cx).input_eq.bands.len(), original);
                 }
                 click_in_content(w, button.clone(), cx);
                 w.render_frame(cx);
@@ -2872,7 +2989,11 @@ fn inline_details_scroll_below_the_fixed_preview_and_collapse_when_disabled(
             assert!(w.find("section-plot:deesser:0").visible());
         })
         .unwrap();
-    assert!(!view.read_with(cx, |v, _| v.expanded_details.contains(&Section::Deesser)));
+    assert!(!view.read_with(cx, |v, cx| v
+        .vm
+        .read(cx)
+        .expanded_details
+        .contains(&Section::Deesser)));
     cleanup(model, window, cx);
 }
 
@@ -2889,10 +3010,10 @@ fn unsaved_sample_rate_and_pitch_changes_keep_every_section_preview_visible(
                 v.set_sample_rate(44_100, w, cx);
                 assert!(v.section_preview(Section::Voice, cx).is_err());
                 v.set_pitch_algorithm(PitchAlgorithm::TdPsola, w, cx);
-                assert_eq!(v.base.sample_rate, 48_000);
-                assert_eq!(v.base.pitch.algorithm, PitchAlgorithm::StftAsym);
-                assert_eq!(v.draft.sample_rate, 44_100);
-                assert_eq!(v.draft.pitch_algorithm, PitchAlgorithm::TdPsola);
+                assert_eq!(v.vm.read(cx).base.sample_rate, 48_000);
+                assert_eq!(v.vm.read(cx).base.pitch.algorithm, PitchAlgorithm::StftAsym);
+                assert_eq!(v.draft(cx).sample_rate, 44_100);
+                assert_eq!(v.draft(cx).pitch_algorithm, PitchAlgorithm::TdPsola);
             })
         })
         .unwrap();
@@ -2974,10 +3095,10 @@ fn minimum_size_keeps_preview_and_english_chain_visible_with_keyboard_editable_e
         })
         .unwrap();
     cx.run_until_parked();
-    view.read_with(cx, |v, _| {
-        assert!(v.draft.number_text(gain).parse::<f64>().unwrap() > 0.);
-        assert!(v.draft.number_text(frequency).parse::<f64>().unwrap() > 250.);
-        assert!(v.expanded_details.contains(&Section::InputEq));
+    view.read_with(cx, |v, cx| {
+        assert!(v.draft(cx).number_text(gain).parse::<f64>().unwrap() > 0.);
+        assert!(v.draft(cx).number_text(frequency).parse::<f64>().unwrap() > 250.);
+        assert!(v.vm.read(cx).expanded_details.contains(&Section::InputEq));
     });
     cleanup(model, window, cx);
 }
@@ -3001,14 +3122,14 @@ fn hpf_preview_ignores_incomplete_inactive_eq_while_save_still_validates_it(
 
     view.read_with(cx, |v, cx| {
         let options = v
-            .draft
+            .draft(cx)
             .to_stage_options(crate::audio::FilterStage::InputEq)
             .unwrap();
         assert!(options.rumble_filter);
         assert!(!options.input_eq.enabled);
         assert!(!v.section_preview(Section::InputEq, cx).unwrap().graphs[0].dimmed);
         assert_eq!(
-            v.draft.to_options().unwrap_err().field,
+            v.draft(cx).to_options().unwrap_err().field,
             Some(ErrorField::Number(field))
         );
     });

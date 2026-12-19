@@ -8,11 +8,11 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.model.read(cx).dsp_locked() {
+        if self.model(cx).dsp_locked() {
             return;
         }
         if add {
-            let Some(index) = self.draft.add_eq_band(kind) else {
+            let Some(index) = self.vm.update(cx, |m, _| m.draft.add_eq_band(kind)) else {
                 return;
             };
             for field in EqBandField::ALL {
@@ -21,7 +21,7 @@ impl SettingsView {
                 self.numbers.insert(id, control);
             }
         } else {
-            let Some(removed) = self.draft.remove_eq_band(kind) else {
+            let Some(removed) = self.vm.update(cx, |m, _| m.draft.remove_eq_band(kind)) else {
                 return;
             };
             for field in EqBandField::ALL {
@@ -29,11 +29,11 @@ impl SettingsView {
                     .remove(&NumberField::EqBand(kind, removed, field));
             }
         }
-        self.error = None;
-        self.notice.clear();
-        self.discard_target = CloseTarget::None;
+        self.vm.update(cx, |m, cx| {
+            m.clear_feedback();
+            m.publish_host(cx);
+        });
         window.refresh();
-        self.notify_host(cx);
         cx.notify();
     }
 }
@@ -52,8 +52,9 @@ mod tests {
         let dir = directory();
         let (model, window, view) = open(cx, &dir);
         set_number(&view, window, NumberField::Pitch, "", cx);
-        let initial_count =
-            view.read_with(cx, |v, _| v.draft.eq(EqKind::PostConversion).bands.len());
+        let initial_count = view.read_with(cx, |v, cx| {
+            v.draft(cx).eq(EqKind::PostConversion).bands.len()
+        });
         let band_q = NumberField::EqBand(EqKind::PostConversion, initial_count, EqBandField::Q);
 
         window
@@ -64,13 +65,19 @@ mod tests {
             })
             .unwrap();
         assert_eq!(
-            view.read_with(cx, |v, _| v.draft.eq(EqKind::PostConversion).bands.len()),
+            view.read_with(cx, |v, cx| v
+                .draft(cx)
+                .eq(EqKind::PostConversion)
+                .bands
+                .len()),
             initial_count + 1
         );
         set_number(&view, window, band_q, "", cx);
         view.update(cx, |v, cx| v.save(CloseTarget::None, cx));
         assert_eq!(
-            view.read_with(cx, |v, _| v.error.as_ref().and_then(|e| e.field)),
+            view.read_with(cx, |v, cx| {
+                v.vm.read(cx).error.as_ref().and_then(|e| e.field)
+            }),
             Some(ErrorField::Number(band_q))
         );
         window
@@ -81,18 +88,20 @@ mod tests {
             })
             .unwrap();
 
-        view.read_with(cx, |v, _| {
+        view.read_with(cx, |v, cx| {
             assert_eq!(
-                v.draft.eq(EqKind::PostConversion).bands.len(),
+                v.draft(cx).eq(EqKind::PostConversion).bands.len(),
                 initial_count
             );
             assert!(!v.numbers.contains_key(&band_q));
-            assert_eq!(v.draft.number_text(NumberField::Pitch), "");
-            assert!(v.error.is_none());
+            assert_eq!(v.draft(cx).number_text(NumberField::Pitch), "");
+            assert!(v.vm.read(cx).error.is_none());
         });
         view.update(cx, |v, cx| v.save(CloseTarget::None, cx));
         assert_eq!(
-            view.read_with(cx, |v, _| v.error.as_ref().and_then(|e| e.field)),
+            view.read_with(cx, |v, cx| {
+                v.vm.read(cx).error.as_ref().and_then(|e| e.field)
+            }),
             Some(ErrorField::Number(NumberField::Pitch))
         );
         cleanup(model, window, cx);

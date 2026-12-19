@@ -10,39 +10,44 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) {
         if section == Section::Devices {
-            if self.model.update(cx, |m, _| m.device_operation_locked()) {
+            let app = self.vm.read(cx).model.clone();
+            if app.update(cx, |m, _| m.device_operation_locked()) {
                 return;
             }
-        } else if self.model.read(cx).dsp_locked() {
+        } else if self.model(cx).dsp_locked() {
             return;
         }
-        if self.expanded_details.remove(&section) {
+        let collapsed = self
+            .vm
+            .update(cx, |m, _| m.expanded_details.remove(&section));
+        if collapsed {
             window.refresh();
             cx.notify();
             return;
         }
-        if !self.draft.section_enabled(section) {
+        if !self.draft(cx).section_enabled(section) {
             return;
         }
-        self.expanded_details.insert(section);
-        let mode_changed = if let Some(kind) = EqKind::from_section(section) {
-            let eq = self.draft.eq_mut(kind);
-            if eq.mode != UiMode::Pro {
-                eq.mode = UiMode::Pro;
-                true
-            } else {
-                false
+        let mode_changed = self.vm.update(cx, |m, _| {
+            m.expanded_details.insert(section);
+            if let Some(kind) = EqKind::from_section(section) {
+                let eq = m.draft.eq_mut(kind);
+                if eq.mode != UiMode::Pro {
+                    eq.mode = UiMode::Pro;
+                    return true;
+                }
+            } else if section == Section::Deesser && m.draft.deesser_mode != UiMode::Pro {
+                m.draft.deesser_mode = UiMode::Pro;
+                return true;
             }
-        } else if section == Section::Deesser && self.draft.deesser_mode != UiMode::Pro {
-            self.draft.deesser_mode = UiMode::Pro;
-            true
-        } else {
             false
-        };
+        });
         if mode_changed {
-            self.discard_target = CloseTarget::None;
-            self.notice.clear();
-            self.notify_host(cx);
+            self.vm.update(cx, |m, cx| {
+                m.discard_target = CloseTarget::None;
+                m.notice.clear();
+                m.publish_host(cx);
+            });
         }
         window.refresh();
         cx.notify();
@@ -66,7 +71,7 @@ impl SettingsView {
             .flex()
             .flex_col()
             .gap_3();
-        let model = self.model.read(cx);
+        let model = self.model(cx);
         match section {
             Section::Devices => {
                 body = body
@@ -74,9 +79,9 @@ impl SettingsView {
                     .child(self.render_number(NumberField::Frames, FieldStyle::Number, window, cx));
             }
             Section::Voice => {
-                let algorithm = self.draft.pitch_algorithm;
+                let algorithm = self.draft(cx).pitch_algorithm;
                 let vocoder =
-                    voice::uses_vocoder(algorithm, self.draft.parse_formant_semitones().ok());
+                    voice::uses_vocoder(algorithm, self.draft(cx).parse_formant_semitones().ok());
                 let psola = voice::uses_psola(algorithm);
                 if algorithm != PitchAlgorithm::StftAsym {
                     body = body.child(self.render_select(SelectField::MathPrecision, cx));
@@ -153,7 +158,7 @@ impl SettingsView {
             }
             Section::InputEq | Section::PreConversionEq | Section::PostConversionEq => {
                 let kind = EqKind::from_section(section).expect("EQ section");
-                let eq = self.draft.eq(kind);
+                let eq = self.draft(cx).eq(kind);
                 body = body.child(model.text(
                     "ピーキングEQです。Q値が小さいほど広い帯域に、大きいほど狭い帯域に効きます。",
                 ));
@@ -244,98 +249,102 @@ impl SettingsView {
         cx: &App,
     ) -> AnyElement {
         Button::new(SharedString::from(format!("reset:{}", target.id())))
-            .label(self.model.read(cx).text(label))
+            .label(self.model(cx).text(label))
             .disabled(
-                self.model.read(cx).dsp_locked() || !self.draft.section_enabled(target.section()),
+                self.model(cx).dsp_locked() || !self.draft(cx).section_enabled(target.section()),
             )
             .on_click(move |_, w, cx| owner.update(cx, |v, cx| v.reset(target, w, cx)))
             .into_any_element()
     }
 
     pub(super) fn reset(&mut self, target: ResetTarget, w: &mut Window, cx: &mut Context<Self>) {
-        if self.model.read(cx).dsp_locked() {
+        if self.model(cx).dsp_locked() {
             return;
         }
         let defaults = Options::default();
-        match target {
-            ResetTarget::Voice => {
-                match self.draft.pitch_unit {
-                    PitchUnit::Percent => {
-                        self.draft.pitch = "100".into();
-                        self.draft.pitch_exact_semitones = Some(0.0);
+        let sync_fields = self.vm.update(cx, |m, _| {
+            let mut sync = Vec::new();
+            match target {
+                ResetTarget::Voice => {
+                    match m.draft.pitch_unit {
+                        PitchUnit::Percent => {
+                            m.draft.pitch = "100".into();
+                            m.draft.pitch_exact_semitones = Some(0.0);
+                        }
+                        PitchUnit::Semitones => {
+                            m.draft.pitch = "0".into();
+                            m.draft.pitch_exact_semitones = None;
+                        }
                     }
-                    PitchUnit::Semitones => {
-                        self.draft.pitch = "0".into();
-                        self.draft.pitch_exact_semitones = None;
+                    m.draft.set_formant_shift_semitones(0.0);
+                    sync.extend([NumberField::Pitch, NumberField::FormantShift]);
+                }
+                ResetTarget::VoiceWindows => {
+                    m.draft.analysis_window = defaults.pitch.windows.analysis;
+                    m.draft.synthesis_window = defaults.pitch.windows.synthesis;
+                }
+                ResetTarget::PsolaWindows => {
+                    m.draft.psola_analysis_window = defaults.pitch.psola_windows.analysis;
+                    m.draft.psola_synthesis_window = defaults.pitch.psola_windows.synthesis;
+                }
+                ResetTarget::Deesser => {
+                    let d = defaults.deesser_parameters;
+                    for (field, value) in [
+                        (NumberField::DeesserFrequencyHz, d.frequency_hz),
+                        (NumberField::DeesserThresholdDb, d.threshold_db),
+                        (NumberField::DeesserRangeDb, d.range_db),
+                        (NumberField::DeesserAttackMs, d.attack_ms),
+                        (NumberField::DeesserReleaseMs, d.release_ms),
+                    ] {
+                        m.draft.set_number_text(field, value.to_string());
+                        sync.push(field);
                     }
                 }
-                self.sync_number_widgets(NumberField::Pitch, w, cx);
-                self.draft.set_formant_shift_semitones(0.0);
-                self.sync_number_widgets(NumberField::FormantShift, w, cx);
-            }
-            ResetTarget::VoiceWindows => {
-                self.draft.analysis_window = defaults.pitch.windows.analysis;
-                self.draft.synthesis_window = defaults.pitch.windows.synthesis;
-            }
-            ResetTarget::PsolaWindows => {
-                self.draft.psola_analysis_window = defaults.pitch.psola_windows.analysis;
-                self.draft.psola_synthesis_window = defaults.pitch.psola_windows.synthesis;
-            }
-            ResetTarget::Deesser => {
-                let d = defaults.deesser_parameters;
-                for (field, value) in [
-                    (NumberField::DeesserFrequencyHz, d.frequency_hz),
-                    (NumberField::DeesserThresholdDb, d.threshold_db),
-                    (NumberField::DeesserRangeDb, d.range_db),
-                    (NumberField::DeesserAttackMs, d.attack_ms),
-                    (NumberField::DeesserReleaseMs, d.release_ms),
-                ] {
-                    self.draft.set_number_text(field, value.to_string());
-                    self.sync_number_widgets(field, w, cx);
+                ResetTarget::AutoLevel => {
+                    let l = defaults.level;
+                    for (field, value) in [
+                        (NumberField::LevelTargetDb, l.target_db),
+                        (NumberField::LevelMaxGainDb, l.max_gain_db),
+                        (NumberField::LevelFloorDb, l.floor_db),
+                        (NumberField::LevelResponseMs, l.response_ms),
+                    ] {
+                        m.draft.set_number_text(field, value.to_string());
+                        sync.push(field);
+                    }
+                }
+                ResetTarget::PostCompressor => {
+                    let l = defaults.level;
+                    for (field, value) in [
+                        (NumberField::PostCompressorThresholdDb, l.threshold_db),
+                        (NumberField::PostCompressorRatio, l.ratio),
+                        (NumberField::PostCompressorAttackMs, l.attack_ms),
+                        (NumberField::PostCompressorReleaseMs, l.release_ms),
+                    ] {
+                        m.draft.set_number_text(field, value.to_string());
+                        sync.push(field);
+                    }
+                }
+                ResetTarget::Eq(kind) => {
+                    let band_count = m.draft.eq(kind).bands.len();
+                    for index in 0..band_count {
+                        let field = NumberField::EqBand(kind, index, EqBandField::GainDb);
+                        m.draft.set_number_text(field, "0".into());
+                        sync.push(field);
+                    }
+                    let output = NumberField::EqOutputDb(kind);
+                    m.draft.set_number_text(output, "0".into());
+                    sync.push(output);
                 }
             }
-            ResetTarget::AutoLevel => {
-                let l = defaults.level;
-                for (field, value) in [
-                    (NumberField::LevelTargetDb, l.target_db),
-                    (NumberField::LevelMaxGainDb, l.max_gain_db),
-                    (NumberField::LevelFloorDb, l.floor_db),
-                    (NumberField::LevelResponseMs, l.response_ms),
-                ] {
-                    self.draft.set_number_text(field, value.to_string());
-                    self.sync_number_widgets(field, w, cx);
-                }
-            }
-            ResetTarget::PostCompressor => {
-                let l = defaults.level;
-                for (field, value) in [
-                    (NumberField::PostCompressorThresholdDb, l.threshold_db),
-                    (NumberField::PostCompressorRatio, l.ratio),
-                    (NumberField::PostCompressorAttackMs, l.attack_ms),
-                    (NumberField::PostCompressorReleaseMs, l.release_ms),
-                ] {
-                    self.draft.set_number_text(field, value.to_string());
-                    self.sync_number_widgets(field, w, cx);
-                }
-            }
-            ResetTarget::Eq(kind) => {
-                let band_count = self.draft.eq(kind).bands.len();
-                for index in 0..band_count {
-                    let field = NumberField::EqBand(kind, index, EqBandField::GainDb);
-                    self.draft.set_number_text(field, "0".into());
-                    self.sync_number_widgets(field, w, cx);
-                }
-                let output = NumberField::EqOutputDb(kind);
-                self.draft.set_number_text(output, "0".into());
-                self.sync_number_widgets(output, w, cx);
-            }
+            m.clear_feedback();
+            sync
+        });
+        for field in sync_fields {
+            self.sync_number_widgets(field, w, cx);
         }
         self.refresh_choices(w, cx);
-        self.error = None;
-        self.notice.clear();
-        self.discard_target = CloseTarget::None;
         w.refresh();
-        self.notify_host(cx);
+        self.vm.update(cx, |m, cx| m.publish_host(cx));
         cx.notify();
     }
 }
