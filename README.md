@@ -42,7 +42,7 @@
 
 ## クイックスタート
 
-現在は正式リリース前のため、**[GitHub Releases](https://github.com/deflis/MofuVoice/releases)** にはまだ公開配布物がありません。アプリの入手方法と詳細手順は **[導入・セットアップガイド](docs/setup.md)** を参照してください。
+アプリの入手は **[GitHub Releases](https://github.com/deflis/MofuVoice/releases)**（または未公開時の Actions Artifacts）から行います。詳細手順は **[導入・セットアップガイド](docs/setup.md)** を参照してください。
 
 1. **[導入・セットアップガイド](docs/setup.md#アプリの入手方法)** に沿ってアプリを入手・起動します。
 2. **「設定」** → **「音声デバイス」** でマイクと出力先を選び、**「設定を保存」** → **「音声を開始」** で原音が聞こえることを確認します。
