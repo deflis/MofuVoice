@@ -6,6 +6,6 @@ mpmath==1.4.1
 networkx==3.7
 setuptools==84.2.1
 sympy==1.14.0
-torch==2.15.0+cpu
+torch==2.16.0
 torchaudio==2.11.1+cpu
 typing-extensions==4.16.0
