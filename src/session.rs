@@ -245,13 +245,6 @@ impl Session {
         self.mute.toggle()
     }
     #[cfg(feature = "desktop")]
-    pub(crate) fn set_censor_key(&self, held: bool) {
-        self.mute
-            .censor_key_held
-            .store(held && self.info().phase == "running", Ordering::Relaxed);
-    }
-
-    #[cfg(feature = "desktop")]
     pub(crate) fn set_censor_button(&self, held: bool) {
         self.mute
             .censor_button_held

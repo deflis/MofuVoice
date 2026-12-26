@@ -1,4 +1,5 @@
 //! Global shortcuts for mute and the censor tone.
+use crate::mute::Mute;
 use global_hotkey::{
     hotkey::{Code, HotKey, Modifiers},
     GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
@@ -23,14 +24,16 @@ struct HotkeyState {
 pub struct AudioHotkeys {
     stop: Arc<AtomicBool>,
     worker: Mutex<Option<JoinHandle<()>>>,
+    events: Mutex<Option<JoinHandle<()>>>,
     /// Held on macOS where the manager must live on the main thread.
     _main_thread: Option<HotkeyState>,
-    mute_id: u32,
     censor_id: Option<u32>,
 }
 
 impl AudioHotkeys {
-    pub fn start() -> Result<Self, String> {
+    /// Registers the shortcuts and applies their events to `output` as they arrive,
+    /// so a short hold is never collapsed by UI polling.
+    pub fn start(output: Arc<Mute>) -> Result<Self, String> {
         let modifiers = Some(Modifiers::CONTROL | Modifiers::SHIFT);
         let mute = HotKey::new(modifiers, Code::KeyM);
         let censor = HotKey::new(modifiers, Code::KeyB);
@@ -38,11 +41,13 @@ impl AudioHotkeys {
         #[cfg(target_os = "macos")]
         {
             let (state, censor_id) = register(mute, censor)?;
+            let stop = Arc::new(AtomicBool::new(false));
+            let events = spawn_event_thread(&stop, output, mute_id, censor_id)?;
             return Ok(Self {
-                stop: Arc::new(AtomicBool::new(false)),
+                stop,
                 worker: Mutex::new(None),
+                events: Mutex::new(Some(events)),
                 _main_thread: Some(state),
-                mute_id,
                 censor_id,
             });
         }
@@ -65,13 +70,23 @@ impl AudioHotkeys {
                 })
                 .map_err(|error| format!("Mute hotkey thread: {error}"))?;
             match ready_rx.recv_timeout(Duration::from_secs(2)) {
-                Ok(Ok(censor_id)) => Ok(Self {
-                    stop,
-                    worker: Mutex::new(Some(worker)),
-                    _main_thread: None,
-                    mute_id,
-                    censor_id,
-                }),
+                Ok(Ok(censor_id)) => {
+                    let events = match spawn_event_thread(&stop, output, mute_id, censor_id) {
+                        Ok(events) => events,
+                        Err(error) => {
+                            stop.store(true, Ordering::Release);
+                            let _ = worker.join();
+                            return Err(error);
+                        }
+                    };
+                    Ok(Self {
+                        stop,
+                        worker: Mutex::new(Some(worker)),
+                        events: Mutex::new(Some(events)),
+                        _main_thread: None,
+                        censor_id,
+                    })
+                }
                 Ok(Err(error)) => {
                     let _ = worker.join();
                     Err(error)
@@ -88,28 +103,46 @@ impl AudioHotkeys {
     pub fn censor_available(&self) -> bool {
         self.censor_id.is_some()
     }
-
-    pub fn poll(&self) -> (bool, Option<bool>) {
-        let mut mute = false;
-        let mut censor = None;
-        while let Ok(event) = GlobalHotKeyEvent::receiver().try_recv() {
-            if event.state == HotKeyState::Pressed {
-                mute |= event.id == self.mute_id;
-            }
-            if Some(event.id) == self.censor_id {
-                censor = Some(event.state == HotKeyState::Pressed);
-            }
-        }
-        (mute, censor)
-    }
 }
 
 impl Drop for AudioHotkeys {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        if let Some(worker) = self.worker.lock().expect("hotkey worker lock").take() {
-            let _ = worker.join();
+        for handle in [&self.worker, &self.events] {
+            if let Some(thread) = handle.lock().expect("hotkey thread lock").take() {
+                let _ = thread.join();
+            }
         }
+    }
+}
+
+fn spawn_event_thread(
+    stop: &Arc<AtomicBool>,
+    output: Arc<Mute>,
+    mute_id: u32,
+    censor_id: Option<u32>,
+) -> Result<JoinHandle<()>, String> {
+    let stop = Arc::clone(stop);
+    thread::Builder::new()
+        .name("audio-hotkey-events".into())
+        .spawn(move || {
+            let receiver = GlobalHotKeyEvent::receiver();
+            while !stop.load(Ordering::Acquire) {
+                if let Ok(event) = receiver.recv_timeout(Duration::from_millis(50)) {
+                    apply_event(&output, event, mute_id, censor_id);
+                }
+            }
+        })
+        .map_err(|error| format!("Hotkey event thread: {error}"))
+}
+
+fn apply_event(output: &Mute, event: GlobalHotKeyEvent, mute_id: u32, censor_id: Option<u32>) {
+    if event.id == mute_id && event.state == HotKeyState::Pressed {
+        output.toggle();
+    } else if Some(event.id) == censor_id {
+        output
+            .censor_key_held
+            .store(event.state == HotKeyState::Pressed, Ordering::Relaxed);
     }
 }
 
@@ -147,5 +180,71 @@ fn pump_hotkey_messages(stop: &AtomicBool) {
 fn pump_hotkey_messages(stop: &AtomicBool) {
     while !stop.load(Ordering::Acquire) {
         thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MUTE: u32 = 1;
+    const CENSOR: u32 = 2;
+
+    fn event(id: u32, state: HotKeyState) -> GlobalHotKeyEvent {
+        GlobalHotKeyEvent { id, state }
+    }
+
+    #[test]
+    fn short_censor_hold_reaches_output_before_release() {
+        let output = Mute::shared();
+        apply_event(
+            &output,
+            event(CENSOR, HotKeyState::Pressed),
+            MUTE,
+            Some(CENSOR),
+        );
+        assert!(output.censor_key_held.load(Ordering::Relaxed));
+        apply_event(
+            &output,
+            event(CENSOR, HotKeyState::Released),
+            MUTE,
+            Some(CENSOR),
+        );
+        assert!(!output.censor_key_held.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn mute_toggles_on_press_only() {
+        let output = Mute::shared();
+        apply_event(
+            &output,
+            event(MUTE, HotKeyState::Pressed),
+            MUTE,
+            Some(CENSOR),
+        );
+        assert!(output.muted());
+        apply_event(
+            &output,
+            event(MUTE, HotKeyState::Released),
+            MUTE,
+            Some(CENSOR),
+        );
+        assert!(output.muted());
+        apply_event(
+            &output,
+            event(MUTE, HotKeyState::Pressed),
+            MUTE,
+            Some(CENSOR),
+        );
+        assert!(!output.muted());
+    }
+
+    #[test]
+    fn unregistered_censor_and_foreign_ids_are_ignored() {
+        let output = Mute::shared();
+        apply_event(&output, event(CENSOR, HotKeyState::Pressed), MUTE, None);
+        apply_event(&output, event(99, HotKeyState::Pressed), MUTE, Some(CENSOR));
+        assert!(!output.censor_key_held.load(Ordering::Relaxed));
+        assert!(!output.muted());
     }
 }

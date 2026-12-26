@@ -26,9 +26,7 @@ impl Mute {
     }
 
     pub fn toggle(&self) -> bool {
-        let next = !self.muted();
-        self.set_muted(next);
-        next
+        !self.muted.fetch_xor(true, Ordering::AcqRel)
     }
 }
 

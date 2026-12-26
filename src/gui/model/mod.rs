@@ -297,7 +297,8 @@ impl AppModel {
     ) -> Self {
         let session = Arc::new(Mutex::new(Session::new()));
         let poll_session = session.clone();
-        let (hotkey, hotkey_error) = match AudioHotkeys::start() {
+        let output = session.lock().expect("session control lock").mute_handle();
+        let (hotkey, hotkey_error) = match AudioHotkeys::start(output) {
             Ok(hotkey) => (Some(hotkey), None),
             Err(error) => (None, Some(error)),
         };
@@ -315,24 +316,10 @@ impl AppModel {
                 Ok(None) => continue,
                 Err(_) => break,
             };
-            let (hotkey_toggle, hotkey_censor) = this
-                .update(cx, |m, _| {
-                    m.hotkeys
-                        .as_ref()
-                        .map(AudioHotkeys::poll)
-                        .unwrap_or_default()
-                })
-                .unwrap_or_default();
             let session = poll_session.clone();
             let snapshot = executor
                 .spawn(async move {
                     let mut s = session.lock().expect("session control lock");
-                    if hotkey_toggle {
-                        s.toggle_mute();
-                    }
-                    if let Some(held) = hotkey_censor {
-                        s.set_censor_key(held);
-                    }
                     (s.poll(), s.info(), s.status(), s.log_info(), s.muted())
                 })
                 .await;
