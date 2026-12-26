@@ -3,12 +3,13 @@ use super::{AppModel, DeviceWarning};
 use crate::backend;
 use gpui_kit::*;
 
-/// Closed command set for start/stop/mute. Views call [`AppModel::dispatch`].
+/// Closed command set for start/stop/mute and censor tone. Views call [`AppModel::dispatch`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TransportCommand {
     Start { inspect: bool },
     Stop,
     ToggleMute,
+    HoldCensorTone(bool),
 }
 
 impl AppModel {
@@ -95,6 +96,14 @@ impl AppModel {
             TransportCommand::Start { inspect } => self.start(inspect, cx),
             TransportCommand::Stop => self.stop(cx),
             TransportCommand::ToggleMute => self.toggle_mute(cx),
+            TransportCommand::HoldCensorTone(held) => {
+                if !held || !self.shutting_down() {
+                    self.session
+                        .lock()
+                        .expect("session control lock")
+                        .set_censor_button(held);
+                }
+            }
         }
     }
 }

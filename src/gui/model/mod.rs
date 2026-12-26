@@ -5,7 +5,7 @@ mod transport;
 
 pub use transport::TransportCommand;
 
-use super::{draft::Generation, hotkey::MuteHotkey, preferences::Preferences};
+use super::{draft::Generation, hotkey::AudioHotkeys, preferences::Preferences};
 use crate::{
     audio::{DspChain, DspSettings},
     backend,
@@ -278,10 +278,16 @@ pub struct AppModel {
     pub log_window: Option<AnyWindowHandle>,
     pub spectrum_window: Option<AnyWindowHandle>,
     pub generation: Generation,
-    _hotkey: Option<MuteHotkey>,
+    hotkeys: Option<AudioHotkeys>,
     _poll: Task<()>,
 }
 impl AppModel {
+    pub fn censor_hotkey_available(&self) -> bool {
+        self.hotkeys
+            .as_ref()
+            .is_some_and(AudioHotkeys::censor_available)
+    }
+
     pub fn new(
         saved: Options,
         persisted: Option<PersistedSnapshot>,
@@ -291,7 +297,8 @@ impl AppModel {
     ) -> Self {
         let session = Arc::new(Mutex::new(Session::new()));
         let poll_session = session.clone();
-        let (hotkey, hotkey_error) = match MuteHotkey::start() {
+        let output = session.lock().expect("session control lock").mute_handle();
+        let (hotkey, hotkey_error) = match AudioHotkeys::start(output) {
             Ok(hotkey) => (Some(hotkey), None),
             Err(error) => (None, Some(error)),
         };
@@ -309,18 +316,10 @@ impl AppModel {
                 Ok(None) => continue,
                 Err(_) => break,
             };
-            let hotkey_toggle = this
-                .update(cx, |m, _| {
-                    m._hotkey.as_ref().is_some_and(|h| h.poll_toggle())
-                })
-                .unwrap_or(false);
             let session = poll_session.clone();
             let snapshot = executor
                 .spawn(async move {
                     let mut s = session.lock().expect("session control lock");
-                    if hotkey_toggle {
-                        s.toggle_mute();
-                    }
                     (s.poll(), s.info(), s.status(), s.log_info(), s.muted())
                 })
                 .await;
@@ -392,7 +391,7 @@ impl AppModel {
             log_window: None,
             spectrum_window: None,
             generation: Generation::default(),
-            _hotkey: hotkey,
+            hotkeys: hotkey,
             _poll: poll,
         }
     }

@@ -135,6 +135,8 @@ impl Session {
         if self.poll() || crate::live_dsp::native_resources_retained() {
             return Err("Audio is already active or native resources are still held".into());
         }
+        self.mute.censor_key_held.store(false, Ordering::Relaxed);
+        self.mute.censor_button_held.store(false, Ordering::Relaxed);
         self.run = Some(run.clone());
         let shared = WorkerState {
             status: self.status.clone(),
@@ -241,6 +243,12 @@ impl Session {
     }
     pub fn toggle_mute(&self) -> bool {
         self.mute.toggle()
+    }
+    #[cfg(feature = "desktop")]
+    pub(crate) fn set_censor_button(&self, held: bool) {
+        self.mute
+            .censor_button_held
+            .store(held && self.info().phase == "running", Ordering::Relaxed);
     }
     pub fn mute_handle(&self) -> Arc<Mute> {
         Arc::clone(&self.mute)
