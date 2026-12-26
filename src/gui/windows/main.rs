@@ -1,5 +1,5 @@
 use crate::gui::{
-    hotkey::MUTE_HOTKEY_LABEL,
+    hotkey::{CENSOR_HOTKEY_LABEL, MUTE_HOTKEY_LABEL},
     layout,
     model::{AppModel, TransportCommand},
     preferences::{Language, Section},
@@ -34,11 +34,19 @@ pub struct MainView {
     last_auto_resized_height: Option<Pixels>,
     _observe: Subscription,
     _appearance: Subscription,
+    _activation: Subscription,
 }
 impl MainView {
     pub fn new(model: Entity<AppModel>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let appearance = crate::gui::theme::observe(window, cx);
         let observe = cx.observe(&model, |_, _, cx| cx.notify());
+        let activation = cx.observe_window_activation(window, |view, window, cx| {
+            if !window.is_window_active() {
+                view.model.update(cx, |m, cx| {
+                    m.dispatch(TransportCommand::HoldCensorTone(false), cx)
+                });
+            }
+        });
         Self {
             model,
             scroll_handle: ScrollHandle::new(),
@@ -47,6 +55,7 @@ impl MainView {
             last_auto_resized_height: None,
             _observe: observe,
             _appearance: appearance,
+            _activation: activation,
         }
     }
 
@@ -298,6 +307,55 @@ impl Render for MainView {
                                             })
                                         })),
                                 ),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|v, _, _, cx| {
+                                            v.model.update(cx, |m, cx| {
+                                                m.dispatch(
+                                                    TransportCommand::HoldCensorTone(true),
+                                                    cx,
+                                                )
+                                            })
+                                        }),
+                                    )
+                                    .capture_any_mouse_up(cx.listener(
+                                        |v, event: &MouseUpEvent, _, cx| {
+                                            if event.button == MouseButton::Left {
+                                                v.model.update(cx, |m, cx| {
+                                                    m.dispatch(
+                                                        TransportCommand::HoldCensorTone(false),
+                                                        cx,
+                                                    )
+                                                });
+                                            }
+                                        },
+                                    ))
+                                    .on_mouse_up_out(
+                                        MouseButton::Left,
+                                        cx.listener(|v, _, _, cx| {
+                                            v.model.update(cx, |m, cx| {
+                                                m.dispatch(
+                                                    TransportCommand::HoldCensorTone(false),
+                                                    cx,
+                                                )
+                                            });
+                                        }),
+                                    )
+                                    .child(
+                                        primary_button(
+                                            "censor-tone",
+                                            if m.censor_hotkey_available() {
+                                                format!("{} {CENSOR_HOTKEY_LABEL}", t("ピー音"))
+                                            } else {
+                                                t("ピー音")
+                                            },
+                                        )
+                                        .disabled(m.shutting_down() || m.info.phase != "running"),
+                                    ),
                             ),
                     ),
             )
